@@ -107,7 +107,7 @@
       }
 
       function formatMarkdownLink(title, url) {
-        var safeTitle = String(title || url || '').replace(/[\r\n]+/g, ' ').split('[').join('\\[').split(']').join('\\]');
+        var safeTitle = String(title || url || '').replace(/[\r\n]+/g, ' ').split('\\').join('\\\\').split('[').join('\\[').split(']').join('\\]');
         var safeUrl = String(url || '').trim().split('(').join('%28').split(')').join('%29').replace(/\s+/g, '%20');
         return '[' + safeTitle + '](' + safeUrl + ')';
       }
@@ -311,6 +311,24 @@
         });
       }
 
+      function setSelectValue(id, rawValue, fallback) {
+        var el = document.getElementById(id);
+        if (!el) return '';
+        var candidate = rawValue != null ? String(rawValue) : '';
+        var hasOption = Array.prototype.some.call(el.options, function (opt) {
+          return opt.value === candidate;
+        });
+        if (hasOption) {
+          el.value = candidate;
+          return candidate;
+        }
+        if (fallback != null && fallback !== '') {
+          el.value = fallback;
+          return el.value;
+        }
+        return el.value;
+      }
+
       function updateUrlState(replace) {
         if (suppressUrlSync) return;
         var params = new URLSearchParams();
@@ -320,6 +338,10 @@
         if (state.mode === 'deep') {
           var depth = document.getElementById('opt-depth').value;
           if (depth && depth !== 'advanced') params.set('depth', depth);
+          var countEl = document.getElementById('opt-count');
+          if (countEl && countEl.value && countEl.value !== '5') params.set('count', countEl.value);
+          var tokEl = document.getElementById('opt-tokens');
+          if (tokEl && tokEl.value && tokEl.value !== '3000') params.set('tokens', tokEl.value);
           var siteInput = document.getElementById('opt-site');
           var siteVal = siteInput ? siteInput.value.trim() : '';
           if (siteVal) params.set('site', siteVal);
@@ -328,6 +350,8 @@
           var trEl = document.getElementById('classic-time-range');
           var trVal = trEl ? trEl.value : '';
           if (trVal) params.set('time_range', trVal);
+          var cCountEl = document.getElementById('classic-count');
+          if (cCountEl && cCountEl.value && cCountEl.value !== '10') params.set('count', cCountEl.value);
           if (state.classicPage > 1) params.set('page', String(state.classicPage));
         }
 
@@ -348,22 +372,30 @@
 
       window.addEventListener('popstate', function () {
         var p = new URLSearchParams(window.location.search);
-        var q = p.get('q') || '';
-        var m = p.get('mode') || 'deep';
+        var q = p.get('q') || p.get('url') || '';
+        var rawMode = (p.get('mode') || '').trim().toLowerCase();
+        var savedPrefMode = safeGetStorage('sxng_pref_mode', null);
+        var m = rawMode || (savedPrefMode && ['deep', 'classic', 'balanced'].indexOf(savedPrefMode) !== -1 ? savedPrefMode : 'deep');
+        var rawDepth = (p.get('depth') || '').trim().toLowerCase();
+        var depth = ['advanced', 'code', 'basic', 'fast', 'balanced'].indexOf(rawDepth) !== -1 ? rawDepth : (m === 'balanced' ? 'balanced' : 'advanced');
+        if (m === 'balanced') m = 'deep';
+        if (['deep', 'classic', 'agent', 'settings'].indexOf(m) === -1) m = 'deep';
         var cat = p.get('category') || p.get('categories') || '';
         var tr = p.get('time_range') || '';
-        var pg = parseInt(p.get('page') || '1', 10) || 1;
-        var depth = p.get('depth') || 'advanced';
+        var pg = parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1;
         var site = p.get('site') || '';
+        var popCount = p.get('count') || p.get('max_results') || safeGetStorage('sxng_pref_count', null);
+        var popTok = p.get('tokens') || p.get('max_tokens') || safeGetStorage('sxng_pref_tokens', null);
 
         document.getElementById('q').value = q;
-        document.getElementById('opt-depth').value = depth;
+        setSelectValue('opt-depth', depth, 'advanced');
+        setSelectValue('opt-count', popCount, '5');
+        setSelectValue('classic-count', popCount, '10');
+        setSelectValue('opt-tokens', popTok, '3000');
         if (document.getElementById('opt-site')) {
           document.getElementById('opt-site').value = site;
         }
-        if (document.getElementById('classic-time-range')) {
-          document.getElementById('classic-time-range').value = tr;
-        }
+        setSelectValue('classic-time-range', tr, '');
         state.classicCategory = cat;
         state.classicTimeRange = tr;
         state.classicPage = pg;
@@ -703,7 +735,9 @@
           var depthVal = document.getElementById('opt-depth').value;
           runBtn.innerHTML = (depthVal === 'fast')
             ? (icon('zap') + '<span>Fast Search</span>')
-            : (icon('sparkles') + '<span>Deep Search</span>');
+            : (depthVal === 'balanced'
+              ? (icon('sparkles') + '<span>Retrieval Search</span>')
+              : (icon('sparkles') + '<span>Deep Search</span>'));
         }
       }
 
@@ -895,9 +929,9 @@
 
         // 4. Tokenize links BEFORE bold/italic so URLs containing '*' cannot be corrupted
         var linkTokens = [];
-        fullHtml = fullHtml.replace(/\[((?:\\\]|[^\]])+)\]\((https?:\/\/[^\s\)\"\'\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
+        fullHtml = fullHtml.replace(/\[((?:\\.|[^\]\\])+)\]\((https?:\/\/[^\s\)\"\'\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
           var cleanUrl = safeHttpUrl(rawUrl.replace(/&amp;/g, '&'));
-          var displayLabel = label.replace(/\\([\[\]])/g, '$1')
+          var displayLabel = label.replace(/\\([\\\[\]])/g, '$1')
             .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
             .replace(/\*([^*]+)\*/g, '<em>$1</em>');
           if (cleanUrl === '#') {
@@ -1212,6 +1246,59 @@
         });
       }
 
+      function normalizeSearchResponse(res, fallbackDepth, query) {
+        var rawItems = Array.isArray(res && res.results) ? res.results : [];
+        var normalizedItems = rawItems.map(function (it) {
+          var copy = {};
+          for (var k in it) {
+            if (Object.prototype.hasOwnProperty.call(it, k)) copy[k] = it[k];
+          }
+          if ((!copy.highlights || !copy.highlights.length) && Array.isArray(it.evidence) && it.evidence.length) {
+            copy.highlights = it.evidence
+              .map(function (ev) {
+                var txt = ev && (ev.text || ev.quote || '');
+                if (!txt) return '';
+                return (ev.heading && ev.heading !== 'General') ? ('[' + ev.heading + '] ' + txt) : txt;
+              })
+              .filter(Boolean);
+            if (copy.is_scraped === undefined) {
+              copy.is_scraped = true;
+            }
+          }
+          if (!copy.content && it.snippet) {
+            copy.content = it.snippet;
+          }
+          if (!copy.source && !copy.engine && Array.isArray(it.engines) && it.engines.length) {
+            copy.source = it.engines.join(', ');
+          }
+          return copy;
+        });
+
+        var md = (res && res.markdown) || '';
+        var promptText = (res && res.rag_prompt) || '';
+        if (!promptText && md) {
+          promptText = '以下のWeb検索結果（引用番号 [1]〜）を根拠として、質問に正確かつ詳細に回答してください。\n\n## 質問\n' + (query || '') + '\n\n## 検索コンテキスト\n' + md;
+        }
+        var searchMeta = (res && res.search && typeof res.search === 'object') ? res.search : {};
+        var queryMeta = (res && res.query && typeof res.query === 'object') ? res.query : {};
+        var scrapedCount = (res && res.scraped_count != null)
+          ? res.scraped_count
+          : normalizedItems.filter(function (it) { return Boolean(it.is_scraped); }).length;
+
+        return {
+          items: normalizedItems,
+          markdown: md,
+          prompt: promptText,
+          depthLabel: (res && res.search_depth) || searchMeta.mode || fallbackDepth,
+          intentLabel: queryMeta.intent || (res && res.intent) || 'general',
+          resultsCount: (res && res.results_count != null) ? res.results_count : normalizedItems.length,
+          scrapedCount: scrapedCount,
+          estimatedTokens: (res && res.estimated_tokens != null) ? res.estimated_tokens : estimateTokens(md),
+          elapsedMs: (res && res.elapsed_ms != null) ? res.elapsed_ms : (searchMeta.elapsed_ms || 0),
+          partial: Boolean((res && res.partial) || searchMeta.partial)
+        };
+      }
+
       function runUnifiedSearch(query) {
         cancelPendingRequest();
         currentAbortController = new AbortController();
@@ -1236,11 +1323,15 @@
           max_results: count,
           max_tokens: String(maxTok)
         });
+        if (depth === 'balanced') params.set('mode', 'balanced');
         if (siteVal) params.set('site', siteVal);
 
         var url = '/deep_search?' + params.toString();
         var origin = window.location.origin;
-        state.curlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '" --data-urlencode "depth=' + escapeShellDoubleQuoted(depth) + '" --data-urlencode "format=markdown"';
+        var curlModeArg = (depth === 'balanced')
+          ? ' --data-urlencode "mode=balanced"'
+          : ' --data-urlencode "depth=' + escapeShellDoubleQuoted(depth) + '"';
+        state.curlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '"' + curlModeArg + ' --data-urlencode "format=markdown"';
 
         fetchJson(url, { signal: signal })
           .then(function (res) {
@@ -1252,22 +1343,25 @@
               container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
               return;
             }
+            var norm = normalizeSearchResponse(res, depth, query);
             state.lastData = res;
-            state.markdown = res.markdown || '';
-            state.prompt = res.rag_prompt || '';
+            state.markdown = norm.markdown;
+            state.prompt = norm.prompt;
             state.jsonStr = JSON.stringify(res, null, 2);
 
             var badges = document.getElementById('telemetry-badges');
             if (telBar) telBar.classList.add('visible');
             if (badges) {
+              var partialBadge = norm.partial ? '<span class="pill" style="color:var(--amber);">部分結果</span>' : '';
               badges.innerHTML =
-                '<span class="pill pill-accent">' + escapeHtml(res.search_depth || depth) + ' (' + escapeHtml(res.intent || 'general') + ')</span>' +
-                '<span class="pill pill-emerald">' + escapeHtml(res.results_count || 0) + '件 (本文抽出: ' + escapeHtml(res.scraped_count || 0) + '件)</span>' +
-                '<span class="pill">~' + escapeHtml(res.estimated_tokens || 0) + ' tokens</span>' +
-                '<span class="pill">' + escapeHtml(res.elapsed_ms || 0) + ' ms</span>';
+                '<span class="pill pill-accent">' + escapeHtml(norm.depthLabel) + ' (' + escapeHtml(norm.intentLabel) + ')</span>' +
+                '<span class="pill pill-emerald">' + escapeHtml(norm.resultsCount) + '件 (本文抽出: ' + escapeHtml(norm.scrapedCount) + '件)</span>' +
+                partialBadge +
+                '<span class="pill">~' + escapeHtml(norm.estimatedTokens) + ' tokens</span>' +
+                '<span class="pill">' + escapeHtml(norm.elapsedMs) + ' ms</span>';
             }
 
-            renderSearchResults(res.results || [], query);
+            renderSearchResults(norm.items, query);
             updateContextView();
             updateUrlState(false);
           })
@@ -2340,13 +2434,13 @@
 
       function applySearchPreferenceControls(countVal, tokVal) {
         if (countVal) {
-          if (document.getElementById('pref-default-count')) document.getElementById('pref-default-count').value = countVal;
-          if (document.getElementById('opt-count')) document.getElementById('opt-count').value = countVal;
-          if (document.getElementById('classic-count')) document.getElementById('classic-count').value = countVal;
+          setSelectValue('pref-default-count', countVal);
+          setSelectValue('opt-count', countVal);
+          setSelectValue('classic-count', countVal);
         }
         if (tokVal) {
-          if (document.getElementById('pref-default-tokens')) document.getElementById('pref-default-tokens').value = tokVal;
-          if (document.getElementById('opt-tokens')) document.getElementById('opt-tokens').value = tokVal;
+          setSelectValue('pref-default-tokens', tokVal);
+          setSelectValue('opt-tokens', tokVal);
         }
       }
 
@@ -2357,10 +2451,10 @@
         var tok = safeGetStorage('sxng_pref_tokens', null);
         var ac = safeGetStorage('sxng_pref_autocomplete', null);
 
-        if (mode && document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = mode;
-        if (ss && document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = ss;
+        if (mode) setSelectValue('pref-default-mode', mode);
+        if (ss) setSelectValue('pref-safesearch', ss);
         applySearchPreferenceControls(count, tok);
-        if (ac && document.getElementById('pref-autocomplete')) document.getElementById('pref-autocomplete').value = ac;
+        if (ac) setSelectValue('pref-autocomplete', ac);
       }
       loadGeneralPreferences();
 
@@ -2616,22 +2710,20 @@
         }
       });
 
-      // Restore user preferences from localStorage
+      // Parse initial URL parameters and reconcile with saved user preferences
+      var urlParams = new URLSearchParams(window.location.search);
+      var rawInitMode = (urlParams.get('mode') || '').trim().toLowerCase();
+      var rawInitDepth = (urlParams.get('depth') || '').trim().toLowerCase();
+
       var savedMode = safeGetStorage('sxng_pref_mode', null);
       if (savedMode && ['deep', 'classic', 'balanced'].indexOf(savedMode) !== -1) {
-        document.getElementById('pref-default-mode').value = savedMode;
-        if (!window.location.search) {
-          setMode(savedMode === 'balanced' ? 'deep' : savedMode, true);
-        }
+        setSelectValue('pref-default-mode', savedMode, 'deep');
       }
       var savedCount = safeGetStorage('sxng_pref_count', null);
       var savedTok = safeGetStorage('sxng_pref_tokens', null);
       applySearchPreferenceControls(savedCount, savedTok);
 
-      // Parse initial URL parameters
-      var urlParams = new URLSearchParams(window.location.search);
-      var initMode = urlParams.get('mode');
-      var initDepth = urlParams.get('depth');
+      var initDepth = ['advanced', 'code', 'basic', 'fast', 'balanced'].indexOf(rawInitDepth) !== -1 ? rawInitDepth : '';
       var initCat = urlParams.get('category') || urlParams.get('categories');
       var initTimeRange = urlParams.get('time_range');
       var initPage = parseInt(urlParams.get('page') || urlParams.get('pageno'), 10) || 1;
@@ -2644,21 +2736,18 @@
         document.getElementById('opt-site').value = initSite;
       }
       if (initCount) {
-        if (document.getElementById('opt-count')) document.getElementById('opt-count').value = initCount;
-        if (document.getElementById('classic-count')) document.getElementById('classic-count').value = initCount;
+        setSelectValue('opt-count', initCount);
+        setSelectValue('classic-count', initCount);
       }
-      if (initTokens && document.getElementById('opt-tokens')) {
-        document.getElementById('opt-tokens').value = initTokens;
+      if (initTokens) {
+        setSelectValue('opt-tokens', initTokens);
       }
-
-      if (initDepth && ['advanced', 'code', 'basic', 'fast'].indexOf(initDepth) !== -1) {
-        document.getElementById('opt-depth').value = initDepth;
+      if (initDepth) {
+        setSelectValue('opt-depth', initDepth, 'advanced');
       }
       if (initTimeRange && ['day', 'week', 'month', 'year'].indexOf(initTimeRange) !== -1) {
         state.classicTimeRange = initTimeRange;
-        if (document.getElementById('classic-time-range')) {
-          document.getElementById('classic-time-range').value = initTimeRange;
-        }
+        setSelectValue('classic-time-range', initTimeRange, '');
       }
       if (initCat) {
         state.classicCategory = initCat;
@@ -2671,8 +2760,17 @@
       if (initPage > 1) {
         state.classicPage = initPage;
       }
-      if (initMode && ['deep', 'classic', 'agent', 'settings'].indexOf(initMode) !== -1) {
-        setMode(initMode, true);
+      var effectiveInitMode = rawInitMode;
+      if (!effectiveInitMode && savedMode && ['deep', 'classic', 'balanced'].indexOf(savedMode) !== -1) {
+        effectiveInitMode = savedMode;
+      }
+      if (effectiveInitMode === 'balanced') {
+        if (!initDepth) {
+          setSelectValue('opt-depth', 'balanced', 'advanced');
+        }
+        setMode('deep', true);
+      } else if (effectiveInitMode && ['deep', 'classic', 'agent', 'settings'].indexOf(effectiveInitMode) !== -1) {
+        setMode(effectiveInitMode, true);
       }
       if (initQ) {
         document.getElementById('q').value = initQ;

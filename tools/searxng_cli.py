@@ -17,9 +17,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
-import json
 import os
 import sys
+from typing import Any
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -368,6 +368,11 @@ def _print_output(text: str) -> None:
         print(text.encode(encoding, errors="replace").decode(encoding))
 
 
+def _print_json(data: Any) -> None:
+    """Print JSON safely with non-finite floats sanitized (RFC 8259)."""
+    _print_output(searxng_client.dump_json_safe(data, indent=2))
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     """Handle 'search' subcommand (routes to unified_search when URL/deep/filter options are used)."""
     mode = getattr(args, "mode", "auto") or "auto"
@@ -400,7 +405,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             timeout=args.timeout,
         )
         if args.as_json or getattr(args, "as_ai", False):
-            _print_output(json.dumps(res, ensure_ascii=False, indent=2))
+            _print_json(res)
         else:
             _print_output(searxng_client.format_markdown(res))
         return 1 if res.get("error") else 0
@@ -425,7 +430,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             timeout=args.timeout,
         )
         if args.as_json:
-            _print_output(json.dumps(res, ensure_ascii=False, indent=2))
+            _print_json(res)
         else:
             _print_output(searxng_client.format_markdown(res))
         return 1 if res.get("error") else 0
@@ -441,7 +446,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         timeout=args.timeout,
     )
     if args.as_json:
-        _print_output(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
     else:
         _print_output(searxng_client.format_search_markdown(res))
 
@@ -461,7 +466,7 @@ def cmd_scrape(args: argparse.Namespace) -> int:
             timeout=args.timeout,
         )
         if args.as_json:
-            _print_output(json.dumps(res, ensure_ascii=False, indent=2))
+            _print_json(res)
         else:
             _print_output(searxng_client.format_markdown(res))
         return 1 if res.get("error") else 0
@@ -473,7 +478,7 @@ def cmd_scrape(args: argparse.Namespace) -> int:
         timeout=args.timeout,
     )
     if args.as_json:
-        _print_output(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
     else:
         _print_output(searxng_client.format_scrape_markdown(res))
 
@@ -500,7 +505,7 @@ def cmd_deep(args: argparse.Namespace) -> int:
         timeout=args.timeout,
     )
     if args.as_json:
-        _print_output(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
     else:
         _print_output(searxng_client.format_deep_search_markdown(res))
 
@@ -525,7 +530,7 @@ def cmd_retrieval(args: argparse.Namespace) -> int:
         timeout=args.timeout,
     )
     if args.as_json:
-        _print_output(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
     else:
         _print_output(searxng_client.format_markdown(res))
 
@@ -544,7 +549,7 @@ def cmd_health(args: argparse.Namespace) -> int:
             "status": status_msg,
             "base_url": (args.base_url or searxng_client.get_base_url()),
         }
-        _print_output(json.dumps(out, ensure_ascii=False, indent=2))
+        _print_json(out)
     else:
         icon = "✅" if is_healthy else "❌"
         _print_output(f"{icon} {status_msg}")

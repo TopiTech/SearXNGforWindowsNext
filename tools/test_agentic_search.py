@@ -1142,6 +1142,43 @@ class TestAgenticSearchRegressionFixes(unittest.TestCase):
         split_long = extractor.split_passages(long_block, min_chars=5, max_chars=50)
         self.assertTrue(all(len(p) <= 50 for p in split_long))
 
+    def test_domain_scorer_ignores_bool_and_overflow_scores(self) -> None:
+        scorer = agentic_search.DomainScorer()
+        scored = scorer.score_results(
+            [
+                {"url": "https://example.com/a", "title": "Bool True", "score": True},
+                {"url": "https://example.com/b", "title": "Huge Int", "score": 10**400},
+                {"url": "https://example.com/c", "title": "None", "score": None},
+            ]
+        )
+        self.assertEqual(len(scored), 3)
+        # Bool True must NOT act as numeric 1.0 boost relative to None (both rank linearly from position)
+        self.assertGreater(scored[0].score, scored[1].score)
+        self.assertAlmostEqual(scored[0].score, 1.0)
+        self.assertAlmostEqual(scored[1].score, 1.0 - (1 / 3) * 0.7)
+
+    def test_speculative_fetcher_queued_workers_observe_remaining_deadline(self) -> None:
+        observed_timeouts: list[float] = []
+
+        def slow_scrape(url: str, **kwargs: Any) -> dict[str, Any]:
+            t = float(kwargs.get("timeout", 99.0))
+            observed_timeouts.append(t)
+            time.sleep(0.12)
+            return {"content": "ok"}
+
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=slow_scrape, max_workers=1)
+        items = [
+            agentic_search.SearchResultItem(
+                title=f"P{i}", url=f"https://example.com/{i}", domain="example.com", content=""
+            )
+            for i in range(4)
+        ]
+        res = fetcher.fetch_pages(items, max_fetch=4, timeout=0.20)
+        self.assertGreaterEqual(len(observed_timeouts), 1)
+        self.assertTrue(all(t <= 0.21 for t in observed_timeouts))
+        # Later queued items should fail with timeout once wall-clock budget expires
+        self.assertTrue(any(it.scrape_error == "Scrape timed out" for it in res))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -206,17 +206,39 @@ def disable_engine_in_text(yaml_content, engine_name):
     be ``inactive`` so it is removed from the available engine list and cannot
     cause a startup failure.
     """
-    # Locate exactly one YAML sequence item at a time.  The previous pattern
-    # treated every indented line as part of the first item, so a list of engine
-    # entries became one giant block and the first ``disabled`` field could be
-    # changed instead of the missing engine's field.
+    # Scope strictly to the top-level ``engines:`` block so preceding lists
+    # (e.g. a 0-indented sequence) do not poison ``root_item_indent`` and
+    # subsequent sections containing ``- name: ...`` are never touched.
     lines = yaml_content.splitlines(keepends=True)
+    engines_start_idx: int | None = None
+    engines_indent = 0
+    for idx, line in enumerate(lines):
+        eng_match = re.match(r"^([ \t]*)engines\s*:(?:[ \t]*(?:#[^\r\n]*)?)?(?:\r?\n)?$", line)
+        if eng_match:
+            engines_start_idx = idx + 1
+            engines_indent = len(eng_match.group(1))
+            break
+    if engines_start_idx is None:
+        return yaml_content
+
+    section_end = len(lines)
+    for idx in range(engines_start_idx, len(lines)):
+        cand = lines[idx]
+        cand_stripped = cand.strip()
+        if not cand_stripped or cand_stripped.startswith("#"):
+            continue
+        cand_indent = len(cand) - len(cand.lstrip(" \t"))
+        if cand_indent < engines_indent or (cand_indent == engines_indent and not cand.lstrip(" \t").startswith("-")):
+            section_end = idx
+            break
+
     item_pattern = re.compile(
         r"^(?P<indent>[ \t]*)-[ \t]*(?:name:\s*(?P<name>[^\r\n]*)|(?P<other>[^\r\n]*))(?:\r?\n)?$"
     )
     root_item_indent: int | None = None
 
-    for start, line in enumerate(lines):
+    for start in range(engines_start_idx, section_end):
+        line = lines[start]
         item_match = item_pattern.match(line)
         if not item_match:
             continue
@@ -228,7 +250,7 @@ def disable_engine_in_text(yaml_content, engine_name):
             # Skip nested sequence items (e.g., categories: - web)
             continue
         end = start + 1
-        while end < len(lines):
+        while end < section_end:
             candidate = lines[end]
             if re.match(rf"^{re.escape(item_indent)}-\s+", candidate):
                 break
@@ -238,10 +260,21 @@ def disable_engine_in_text(yaml_content, engine_name):
                     break
             end += 1
 
+        block = "".join(lines[start:end])
+        block_lines = block.splitlines(keepends=True)
+        child_indent = None
+        for child_line in block_lines[1:]:
+            if child_line.strip() and not child_line.lstrip().startswith("#"):
+                child_indent = child_line[: len(child_line) - len(child_line.lstrip(" \t"))]
+                if len(child_indent) > len(item_indent):
+                    break
+        if child_indent is None or len(child_indent) <= len(item_indent):
+            child_indent = item_indent + "  "
+
         raw_name = item_match.group("name")
         if raw_name is None:
-            # Look for a nested `name:` within this list item block
-            name_m = re.search(r"(?m)^[ \t]+name:\s*([^\r\n#]*)", "".join(lines[start:end]))
+            # Look for a direct-child `name:` within this list item block
+            name_m = re.search(rf"(?m)^{re.escape(child_indent)}name:\s*([^\r\n]*)", block)
             if name_m:
                 raw_name = name_m.group(1).strip()
 
@@ -255,21 +288,10 @@ def disable_engine_in_text(yaml_content, engine_name):
             except (yaml.YAMLError, ValueError, TypeError, AttributeError):
                 pass
         if parsed_name is None:
-            raw_uncommented = re.split(r"\s+#", raw_name.strip(), maxsplit=1)[0].strip()
+            raw_uncommented = _strip_yaml_comment(raw_name)
             parsed_name = _unquote(raw_uncommented)
         if parsed_name != engine_name:
             continue
-
-        block = "".join(lines[start:end])
-        block_lines = block.splitlines(keepends=True)
-        child_indent = None
-        for child_line in block_lines[1:]:
-            if child_line.strip() and not child_line.lstrip().startswith("#"):
-                child_indent = child_line[: len(child_line) - len(child_line.lstrip(" \t"))]
-                if len(child_indent) > len(item_indent):
-                    break
-        if child_indent is None or len(child_indent) <= len(item_indent):
-            child_indent = item_indent + "  "
 
         inactive_match = re.search(rf"(?m)^{re.escape(child_indent)}inactive:\s*([^\r\n]*)", block)
         if inactive_match:

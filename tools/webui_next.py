@@ -506,6 +506,16 @@ def _scrape_url_direct(
         return {"url": clean_url, "content": "", "error": f"取得失敗: {str(exc)[:120]}"}
 
 
+def _parse_valid_port(raw_port: str) -> int | None:
+    """Parse an ASCII TCP port string within 1..65535 without Overflow or digit-length DoS."""
+    clean = (raw_port or "").strip()
+    if clean.isascii() and clean.isdigit() and len(clean) <= 5:
+        port_num = int(clean)
+        if 1 <= port_num <= 65535:
+            return port_num
+    return None
+
+
 def _sanitize_local_base_url(base_url: str | None) -> str | None:
     """Restrict user-supplied base_url to local SearXNG URLs to prevent SSRF via HTTP fallback."""
     if not isinstance(base_url, str):
@@ -516,9 +526,10 @@ def _sanitize_local_base_url(base_url: str | None) -> str | None:
     configured = (os.environ.get("SEARXNG_BASE_URL") or "").strip().rstrip("/")
     port_raw = (os.environ.get("SEARXNG_PORT") or "").strip()
     allowed = {"http://127.0.0.1:8888", "http://localhost:8888"}
-    if port_raw.isdigit():
-        allowed.add(f"http://127.0.0.1:{port_raw}")
-        allowed.add(f"http://localhost:{port_raw}")
+    cfg_port = _parse_valid_port(port_raw)
+    if cfg_port is not None:
+        allowed.add(f"http://127.0.0.1:{cfg_port}")
+        allowed.add(f"http://localhost:{cfg_port}")
     if configured:
         allowed.add(configured)
     client_base = searxng_client.get_base_url()
@@ -648,8 +659,9 @@ def execute_server_deep_search(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run the unified Search & Scrape pipeline in-process with token & timing telemetry."""
-    depth = (search_depth or "advanced").strip().lower()
-    if depth not in ("basic", "advanced", "code", "fast"):
+    norm_mode = (str(mode).strip().lower() if mode is not None else "") or "auto"
+    depth = (str(search_depth).strip().lower() if search_depth is not None else "") or "advanced"
+    if depth not in ("basic", "advanced", "code", "fast", "balanced"):
         depth = "advanced"
 
     max_res = _parse_int(max_results, default=5, minimum=1, maximum=50)
@@ -699,7 +711,7 @@ def execute_server_deep_search(
         query=query,
         search_func=_s_func,
         scrape_func=_sc_func,
-        mode=mode,
+        mode=norm_mode,
         search_depth=depth,
         max_results=max_res,
         include_highlights=include_highlights,
@@ -1123,6 +1135,42 @@ def _clean_engine_names(raw: Any) -> list[str]:
     return names
 
 
+def _extract_yaml_scalar_name(raw_val: str) -> str:
+    """Extract an unquoted/quoted YAML scalar value while preserving `#` inside quotes."""
+    text = raw_val.strip()
+    if not text:
+        return ""
+    if text.startswith("'"):
+        idx = 1
+        out: list[str] = []
+        while idx < len(text):
+            ch = text[idx]
+            if ch == "'":
+                if idx + 1 < len(text) and text[idx + 1] == "'":
+                    out.append("'")
+                    idx += 2
+                    continue
+                return "".join(out).strip()
+            out.append(ch)
+            idx += 1
+        return text[1:].strip()
+    if text.startswith('"'):
+        idx = 1
+        out = []
+        while idx < len(text):
+            ch = text[idx]
+            if ch == "\\" and idx + 1 < len(text):
+                out.append(text[idx + 1])
+                idx += 2
+                continue
+            if ch == '"':
+                return "".join(out).strip()
+            out.append(ch)
+            idx += 1
+        return text[1:].strip()
+    return re.split(r"\s+#", text, maxsplit=1)[0].strip()
+
+
 def _format_yaml_engine_name(name: str) -> str:
     """Format an engine name for YAML emission, quoting only YAML-ambiguous scalars."""
     low = name.lower()
@@ -1223,48 +1271,134 @@ def sync_engines_to_settings_file_result(
             with open(settings_path, "r", encoding="utf-8") as f:
                 content = f.read()
 
-            engine_pat = re.compile(
-                r"(?m)(^[ \t]*-[ \t]*name:[ \t]*['\"]?([^'\"#\r\n]+?)['\"]?[ \t]*(?:#[^\r\n]*)?\r?\n)"
-                r"([\s\S]*?)(?=(?:^[ \t]*-[ \t]*name:)|(?:^[a-zA-Z0-9_]+:)|\Z)"
-            )
+            lines = content.splitlines(keepends=True)
+            line_ending = "\r\n" if "\r\n" in content else "\n"
+            engines_start_idx: int | None = None
+            engines_indent = 0
+            for idx, line in enumerate(lines):
+                eng_m = re.match(r"^([ \t]*)engines[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?)?(?:\r?\n)?$", line)
+                if eng_m:
+                    engines_start_idx = idx + 1
+                    engines_indent = len(eng_m.group(1))
+                    break
+
+            section_end = len(lines)
+            if engines_start_idx is not None:
+                for idx in range(engines_start_idx, len(lines)):
+                    cand = lines[idx]
+                    cand_stripped = cand.strip()
+                    if not cand_stripped or cand_stripped.startswith("#"):
+                        continue
+                    cand_indent = len(cand) - len(cand.lstrip(" \t"))
+                    if cand_indent < engines_indent or (
+                        cand_indent == engines_indent and not cand.lstrip(" \t").startswith("-")
+                    ):
+                        section_end = idx
+                        break
 
             found_engines: set[str] = set()
+            if engines_start_idx is not None:
+                item_pat = re.compile(r"^(?P<indent>[ \t]*)-[ \t]*(?P<rest>[^\r\n]*)(?P<eol>\r?\n)?$")
+                dis_value_re = r"(?:true|false|yes|no|on|off|0|1)(?=$|[ \t]+#|[ \t]*$)"
+                root_item_indent: int | None = None
+                out_lines: list[str] = list(lines[:engines_start_idx])
+                cursor = engines_start_idx
+                while cursor < section_end:
+                    item_m = item_pat.match(lines[cursor])
+                    if not item_m:
+                        out_lines.append(lines[cursor])
+                        cursor += 1
+                        continue
 
-            def replace_engine_block(match: re.Match[str]) -> str:
-                header = match.group(1)
-                name = match.group(2).strip()
-                body = match.group(3)
-                found_engines.add(name)
+                    item_indent = item_m.group("indent")
+                    if root_item_indent is None:
+                        root_item_indent = len(item_indent)
+                    elif len(item_indent) > root_item_indent:
+                        out_lines.append(lines[cursor])
+                        cursor += 1
+                        continue
 
-                target_disabled = None
-                if name in enabled_engines:
-                    target_disabled = False
-                elif name in disabled_engines:
-                    target_disabled = True
+                    end = cursor + 1
+                    while end < section_end:
+                        cand = lines[end]
+                        if re.match(rf"^{re.escape(item_indent)}-\s+", cand):
+                            break
+                        if cand.strip() and not cand.lstrip().startswith("#"):
+                            cand_indent = cand[: len(cand) - len(cand.lstrip(" \t"))]
+                            if len(cand_indent) <= len(item_indent):
+                                break
+                        end += 1
 
-                if target_disabled is None:
-                    return match.group(0)
+                    block_lines = list(lines[cursor:end])
+                    child_indent = None
+                    for child_line in block_lines[1:]:
+                        if child_line.strip() and not child_line.lstrip().startswith("#"):
+                            ci = child_line[: len(child_line) - len(child_line.lstrip(" \t"))]
+                            if len(ci) > len(item_indent):
+                                child_indent = ci
+                                break
+                    if child_indent is None:
+                        child_indent = item_indent + "  "
 
-                dis_pat = re.compile(
-                    r"(?m)^([ \t]*disabled[ \t]*:[ \t]*)(?:true|false|yes|no|on|off|0|1)(.*)$",
-                    re.IGNORECASE,
-                )
-                if dis_pat.search(body):
-                    new_val = "true" if target_disabled else "false"
-                    new_body = dis_pat.sub(rf"\g<1>{new_val}\g<2>", body)
-                    return header + new_body
-                else:
-                    indent_m = re.search(r"(?m)^([ \t]+)[a-zA-Z_]", body)
-                    if indent_m:
-                        indent = indent_m.group(1)
-                    else:
-                        dash_m = re.match(r"^([ \t]*)-[ \t]*", header)
-                        indent = (dash_m.group(1) + "  ") if dash_m else "    "
-                    line_ending = "\r\n" if "\r\n" in header else "\n"
-                    new_val = "true" if target_disabled else "false"
-                    return header + f"{indent}disabled: {new_val}{line_ending}" + body
+                    header_rest = item_m.group("rest") or ""
+                    header_name_m = re.match(r"^name[ \t]*:[ \t]*([^\r\n]*)", header_rest)
+                    raw_name: str | None = header_name_m.group(1) if header_name_m else None
+                    if raw_name is None:
+                        child_name_re = re.compile(rf"^{re.escape(child_indent)}name[ \t]*:[ \t]*([^\r\n]*)")
+                        for cl in block_lines[1:]:
+                            nm = child_name_re.match(cl)
+                            if nm:
+                                raw_name = nm.group(1)
+                                break
 
-            new_content = engine_pat.sub(replace_engine_block, content)
+                    parsed_name = _extract_yaml_scalar_name(raw_name) if raw_name else ""
+                    if parsed_name:
+                        found_engines.add(parsed_name)
+                        target_disabled: bool | None = None
+                        if parsed_name in enabled_engines:
+                            target_disabled = False
+                        elif parsed_name in disabled_engines:
+                            target_disabled = True
+
+                        if target_disabled is not None:
+                            new_val = "true" if target_disabled else "false"
+                            header_dis_re = re.compile(
+                                rf"^({re.escape(item_indent)}-[ \t]*disabled[ \t]*:[ \t]*){dis_value_re}([^\r\n]*?)(\r?\n?)$",
+                                re.IGNORECASE,
+                            )
+                            child_dis_re = re.compile(
+                                rf"^({re.escape(child_indent)}disabled[ \t]*:[ \t]*){dis_value_re}([^\r\n]*?)(\r?\n?)$",
+                                re.IGNORECASE,
+                            )
+                            replaced_dis = False
+                            if header_dis_re.match(block_lines[0]):
+                                block_lines[0] = header_dis_re.sub(
+                                    rf"\g<1>{new_val}\g<2>\g<3>", block_lines[0], count=1
+                                )
+                                replaced_dis = True
+                            if not replaced_dis:
+                                for b_idx in range(1, len(block_lines)):
+                                    if child_dis_re.match(block_lines[b_idx]):
+                                        block_lines[b_idx] = child_dis_re.sub(
+                                            rf"\g<1>{new_val}\g<2>\g<3>", block_lines[b_idx], count=1
+                                        )
+                                        replaced_dis = True
+                                        break
+                            if not replaced_dis:
+                                if not block_lines[0].endswith(("\n", "\r")):
+                                    block_lines[0] += line_ending
+                                block_lines.insert(1, f"{child_indent}disabled: {new_val}{line_ending}")
+
+                    out_lines.extend(block_lines)
+                    cursor = end
+
+                out_lines.extend(lines[section_end:])
+                sec_delta = len(out_lines) - len(lines)
+                section_end += sec_delta
+                new_content = "".join(out_lines)
+            else:
+                out_lines = list(lines)
+                new_content = content
 
             # Engines absent from the user config are supplied by SearXNG's default
             # settings and merged by name. Appending them with a guessed
@@ -1279,7 +1413,6 @@ def sync_engines_to_settings_file_result(
                 missing_overrides.setdefault(e, True)
             missing_overrides = {e: disabled for e, disabled in missing_overrides.items() if e not in found_engines}
             if missing_overrides:
-                line_ending = "\r\n" if "\r\n" in new_content else "\n"
                 to_insert = ""
                 for e, is_disabled in missing_overrides.items():
                     flag = "true" if is_disabled else "false"
@@ -1298,22 +1431,22 @@ def sync_engines_to_settings_file_result(
                     else:
                         to_insert += f"  - name: {yaml_name}{line_ending}    disabled: {flag}{line_ending}"
 
-                # 1) Existing `engines:` block (an optional inline comment is kept).
-                top_level_pat = re.compile(r"(?m)(^engines:[ \t]*(?:#[^\r\n]*)?\r?\n[\s\S]*?)(?=^[a-zA-Z0-9_]+:|\Z)")
-                m = top_level_pat.search(new_content)
-                if m:
-                    sec_end = m.end(1)
-                    # The section normally ends with a newline; add one only if
-                    # the file ends immediately after its last entry.
-                    prefix_newline = "" if new_content[:sec_end].endswith(("\n", "\r")) else line_ending
-                    new_content = new_content[:sec_end] + prefix_newline + to_insert + new_content[sec_end:]
+                if engines_start_idx is not None:
+                    # Insert at the end of the `engines:` block, before trailing blank lines.
+                    insert_idx = section_end
+                    while insert_idx > engines_start_idx and not out_lines[insert_idx - 1].strip():
+                        insert_idx -= 1
+                    prefix_text = "".join(out_lines[:insert_idx])
+                    suffix_text = "".join(out_lines[insert_idx:])
+                    prefix_newline = "" if prefix_text.endswith(("\n", "\r")) else line_ending
+                    new_content = prefix_text + prefix_newline + to_insert + suffix_text
                 else:
                     # 2) Inline empty list: replace it instead of adding a
                     # duplicate `engines:` key that would shadow existing data.
                     inline_empty_pat = re.compile(r"(?m)^engines:[ \t]*\[[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?\n?")
                     if inline_empty_pat.search(new_content):
                         new_content = inline_empty_pat.sub("engines:" + line_ending + to_insert, new_content, count=1)
-                    elif not re.search(r"(?m)^engines:", new_content):
+                    elif not re.search(r"(?m)^engines[ \t]*:", new_content):
                         # 3) Minimal `use_default_settings` config without an
                         # engines key: create a new top-level section so the
                         # override is actually persisted.
@@ -1748,7 +1881,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
 
   function estimateTokens(text) {
     if (!text) return 0;
-    var cjk = (text.match(/[\\u3000-\\u303f\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uff00-\\uffef]/g) || []).length;
+    var cjk = (text.match(/[\\u3000-\\u303f\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af\\uff00-\\uffef]/g) || []).length;
     var other = text.length - cjk;
     return Math.round(cjk / 1.5 + other / 4.0);
   }
@@ -1818,7 +1951,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
       .replace(/[\\r\\n]+/g, ' ')
       .replace(/\\\\/g, '\\\\\\\\')
       .replace(/\\[/g, '\\\\[')
-      .replace(/\\]/g, '\\\\\\]');
+      .replace(/\\]/g, '\\\\]');
     var safeUrl = String(url || '').trim().replace(/\\(/g, '%28').replace(/\\)/g, '%29').replace(/\\s+/g, '%20');
     return { title: safeTitle, url: safeUrl };
   }
@@ -3773,6 +3906,7 @@ footer.ws-footer {
             <label for="opt-depth">Depth:</label>
             <select id="opt-depth" class="opt-select">
               <option value="advanced" selected>Deep: Advanced (並列本文抽出 + BM25)</option>
+              <option value="balanced">Retrieval: Balanced (証拠パッセージ抽出 + RRF)</option>
               <option value="code">Deep: Code &amp; Docs (技術・GitHub優先)</option>
               <option value="basic">Basic (スニペット + ドメイン評価)</option>
               <option value="fast">Fast: json_lite (最速スニペットのみ)</option>
@@ -4229,7 +4363,7 @@ footer.ws-footer {
       }
 
       function formatMarkdownLink(title, url) {
-        var safeTitle = String(title || url || '').replace(/[\r\n]+/g, ' ').split('[').join('\\[').split(']').join('\\]');
+        var safeTitle = String(title || url || '').replace(/[\r\n]+/g, ' ').split('\\').join('\\\\').split('[').join('\\[').split(']').join('\\]');
         var safeUrl = String(url || '').trim().split('(').join('%28').split(')').join('%29').replace(/\s+/g, '%20');
         return '[' + safeTitle + '](' + safeUrl + ')';
       }
@@ -4433,6 +4567,24 @@ footer.ws-footer {
         });
       }
 
+      function setSelectValue(id, rawValue, fallback) {
+        var el = document.getElementById(id);
+        if (!el) return '';
+        var candidate = rawValue != null ? String(rawValue) : '';
+        var hasOption = Array.prototype.some.call(el.options, function (opt) {
+          return opt.value === candidate;
+        });
+        if (hasOption) {
+          el.value = candidate;
+          return candidate;
+        }
+        if (fallback != null && fallback !== '') {
+          el.value = fallback;
+          return el.value;
+        }
+        return el.value;
+      }
+
       function updateUrlState(replace) {
         if (suppressUrlSync) return;
         var params = new URLSearchParams();
@@ -4442,6 +4594,10 @@ footer.ws-footer {
         if (state.mode === 'deep') {
           var depth = document.getElementById('opt-depth').value;
           if (depth && depth !== 'advanced') params.set('depth', depth);
+          var countEl = document.getElementById('opt-count');
+          if (countEl && countEl.value && countEl.value !== '5') params.set('count', countEl.value);
+          var tokEl = document.getElementById('opt-tokens');
+          if (tokEl && tokEl.value && tokEl.value !== '3000') params.set('tokens', tokEl.value);
           var siteInput = document.getElementById('opt-site');
           var siteVal = siteInput ? siteInput.value.trim() : '';
           if (siteVal) params.set('site', siteVal);
@@ -4450,6 +4606,8 @@ footer.ws-footer {
           var trEl = document.getElementById('classic-time-range');
           var trVal = trEl ? trEl.value : '';
           if (trVal) params.set('time_range', trVal);
+          var cCountEl = document.getElementById('classic-count');
+          if (cCountEl && cCountEl.value && cCountEl.value !== '10') params.set('count', cCountEl.value);
           if (state.classicPage > 1) params.set('page', String(state.classicPage));
         }
 
@@ -4470,22 +4628,30 @@ footer.ws-footer {
 
       window.addEventListener('popstate', function () {
         var p = new URLSearchParams(window.location.search);
-        var q = p.get('q') || '';
-        var m = p.get('mode') || 'deep';
+        var q = p.get('q') || p.get('url') || '';
+        var rawMode = (p.get('mode') || '').trim().toLowerCase();
+        var savedPrefMode = safeGetStorage('sxng_pref_mode', null);
+        var m = rawMode || (savedPrefMode && ['deep', 'classic', 'balanced'].indexOf(savedPrefMode) !== -1 ? savedPrefMode : 'deep');
+        var rawDepth = (p.get('depth') || '').trim().toLowerCase();
+        var depth = ['advanced', 'code', 'basic', 'fast', 'balanced'].indexOf(rawDepth) !== -1 ? rawDepth : (m === 'balanced' ? 'balanced' : 'advanced');
+        if (m === 'balanced') m = 'deep';
+        if (['deep', 'classic', 'agent', 'settings'].indexOf(m) === -1) m = 'deep';
         var cat = p.get('category') || p.get('categories') || '';
         var tr = p.get('time_range') || '';
-        var pg = parseInt(p.get('page') || '1', 10) || 1;
-        var depth = p.get('depth') || 'advanced';
+        var pg = parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1;
         var site = p.get('site') || '';
+        var popCount = p.get('count') || p.get('max_results') || safeGetStorage('sxng_pref_count', null);
+        var popTok = p.get('tokens') || p.get('max_tokens') || safeGetStorage('sxng_pref_tokens', null);
 
         document.getElementById('q').value = q;
-        document.getElementById('opt-depth').value = depth;
+        setSelectValue('opt-depth', depth, 'advanced');
+        setSelectValue('opt-count', popCount, '5');
+        setSelectValue('classic-count', popCount, '10');
+        setSelectValue('opt-tokens', popTok, '3000');
         if (document.getElementById('opt-site')) {
           document.getElementById('opt-site').value = site;
         }
-        if (document.getElementById('classic-time-range')) {
-          document.getElementById('classic-time-range').value = tr;
-        }
+        setSelectValue('classic-time-range', tr, '');
         state.classicCategory = cat;
         state.classicTimeRange = tr;
         state.classicPage = pg;
@@ -4825,7 +4991,9 @@ footer.ws-footer {
           var depthVal = document.getElementById('opt-depth').value;
           runBtn.innerHTML = (depthVal === 'fast')
             ? (icon('zap') + '<span>Fast Search</span>')
-            : (icon('sparkles') + '<span>Deep Search</span>');
+            : (depthVal === 'balanced'
+              ? (icon('sparkles') + '<span>Retrieval Search</span>')
+              : (icon('sparkles') + '<span>Deep Search</span>'));
         }
       }
 
@@ -5017,9 +5185,9 @@ footer.ws-footer {
 
         // 4. Tokenize links BEFORE bold/italic so URLs containing '*' cannot be corrupted
         var linkTokens = [];
-        fullHtml = fullHtml.replace(/\[((?:\\\]|[^\]])+)\]\((https?:\/\/[^\s\)\"\'\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
+        fullHtml = fullHtml.replace(/\[((?:\\.|[^\]\\])+)\]\((https?:\/\/[^\s\)\"\'\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
           var cleanUrl = safeHttpUrl(rawUrl.replace(/&amp;/g, '&'));
-          var displayLabel = label.replace(/\\([\[\]])/g, '$1')
+          var displayLabel = label.replace(/\\([\\\[\]])/g, '$1')
             .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
             .replace(/\*([^*]+)\*/g, '<em>$1</em>');
           if (cleanUrl === '#') {
@@ -5334,6 +5502,59 @@ footer.ws-footer {
         });
       }
 
+      function normalizeSearchResponse(res, fallbackDepth, query) {
+        var rawItems = Array.isArray(res && res.results) ? res.results : [];
+        var normalizedItems = rawItems.map(function (it) {
+          var copy = {};
+          for (var k in it) {
+            if (Object.prototype.hasOwnProperty.call(it, k)) copy[k] = it[k];
+          }
+          if ((!copy.highlights || !copy.highlights.length) && Array.isArray(it.evidence) && it.evidence.length) {
+            copy.highlights = it.evidence
+              .map(function (ev) {
+                var txt = ev && (ev.text || ev.quote || '');
+                if (!txt) return '';
+                return (ev.heading && ev.heading !== 'General') ? ('[' + ev.heading + '] ' + txt) : txt;
+              })
+              .filter(Boolean);
+            if (copy.is_scraped === undefined) {
+              copy.is_scraped = true;
+            }
+          }
+          if (!copy.content && it.snippet) {
+            copy.content = it.snippet;
+          }
+          if (!copy.source && !copy.engine && Array.isArray(it.engines) && it.engines.length) {
+            copy.source = it.engines.join(', ');
+          }
+          return copy;
+        });
+
+        var md = (res && res.markdown) || '';
+        var promptText = (res && res.rag_prompt) || '';
+        if (!promptText && md) {
+          promptText = '以下のWeb検索結果（引用番号 [1]〜）を根拠として、質問に正確かつ詳細に回答してください。\n\n## 質問\n' + (query || '') + '\n\n## 検索コンテキスト\n' + md;
+        }
+        var searchMeta = (res && res.search && typeof res.search === 'object') ? res.search : {};
+        var queryMeta = (res && res.query && typeof res.query === 'object') ? res.query : {};
+        var scrapedCount = (res && res.scraped_count != null)
+          ? res.scraped_count
+          : normalizedItems.filter(function (it) { return Boolean(it.is_scraped); }).length;
+
+        return {
+          items: normalizedItems,
+          markdown: md,
+          prompt: promptText,
+          depthLabel: (res && res.search_depth) || searchMeta.mode || fallbackDepth,
+          intentLabel: queryMeta.intent || (res && res.intent) || 'general',
+          resultsCount: (res && res.results_count != null) ? res.results_count : normalizedItems.length,
+          scrapedCount: scrapedCount,
+          estimatedTokens: (res && res.estimated_tokens != null) ? res.estimated_tokens : estimateTokens(md),
+          elapsedMs: (res && res.elapsed_ms != null) ? res.elapsed_ms : (searchMeta.elapsed_ms || 0),
+          partial: Boolean((res && res.partial) || searchMeta.partial)
+        };
+      }
+
       function runUnifiedSearch(query) {
         cancelPendingRequest();
         currentAbortController = new AbortController();
@@ -5358,11 +5579,15 @@ footer.ws-footer {
           max_results: count,
           max_tokens: String(maxTok)
         });
+        if (depth === 'balanced') params.set('mode', 'balanced');
         if (siteVal) params.set('site', siteVal);
 
         var url = '/deep_search?' + params.toString();
         var origin = window.location.origin;
-        state.curlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '" --data-urlencode "depth=' + escapeShellDoubleQuoted(depth) + '" --data-urlencode "format=markdown"';
+        var curlModeArg = (depth === 'balanced')
+          ? ' --data-urlencode "mode=balanced"'
+          : ' --data-urlencode "depth=' + escapeShellDoubleQuoted(depth) + '"';
+        state.curlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '"' + curlModeArg + ' --data-urlencode "format=markdown"';
 
         fetchJson(url, { signal: signal })
           .then(function (res) {
@@ -5374,22 +5599,25 @@ footer.ws-footer {
               container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
               return;
             }
+            var norm = normalizeSearchResponse(res, depth, query);
             state.lastData = res;
-            state.markdown = res.markdown || '';
-            state.prompt = res.rag_prompt || '';
+            state.markdown = norm.markdown;
+            state.prompt = norm.prompt;
             state.jsonStr = JSON.stringify(res, null, 2);
 
             var badges = document.getElementById('telemetry-badges');
             if (telBar) telBar.classList.add('visible');
             if (badges) {
+              var partialBadge = norm.partial ? '<span class="pill" style="color:var(--amber);">部分結果</span>' : '';
               badges.innerHTML =
-                '<span class="pill pill-accent">' + escapeHtml(res.search_depth || depth) + ' (' + escapeHtml(res.intent || 'general') + ')</span>' +
-                '<span class="pill pill-emerald">' + escapeHtml(res.results_count || 0) + '件 (本文抽出: ' + escapeHtml(res.scraped_count || 0) + '件)</span>' +
-                '<span class="pill">~' + escapeHtml(res.estimated_tokens || 0) + ' tokens</span>' +
-                '<span class="pill">' + escapeHtml(res.elapsed_ms || 0) + ' ms</span>';
+                '<span class="pill pill-accent">' + escapeHtml(norm.depthLabel) + ' (' + escapeHtml(norm.intentLabel) + ')</span>' +
+                '<span class="pill pill-emerald">' + escapeHtml(norm.resultsCount) + '件 (本文抽出: ' + escapeHtml(norm.scrapedCount) + '件)</span>' +
+                partialBadge +
+                '<span class="pill">~' + escapeHtml(norm.estimatedTokens) + ' tokens</span>' +
+                '<span class="pill">' + escapeHtml(norm.elapsedMs) + ' ms</span>';
             }
 
-            renderSearchResults(res.results || [], query);
+            renderSearchResults(norm.items, query);
             updateContextView();
             updateUrlState(false);
           })
@@ -6462,13 +6690,13 @@ footer.ws-footer {
 
       function applySearchPreferenceControls(countVal, tokVal) {
         if (countVal) {
-          if (document.getElementById('pref-default-count')) document.getElementById('pref-default-count').value = countVal;
-          if (document.getElementById('opt-count')) document.getElementById('opt-count').value = countVal;
-          if (document.getElementById('classic-count')) document.getElementById('classic-count').value = countVal;
+          setSelectValue('pref-default-count', countVal);
+          setSelectValue('opt-count', countVal);
+          setSelectValue('classic-count', countVal);
         }
         if (tokVal) {
-          if (document.getElementById('pref-default-tokens')) document.getElementById('pref-default-tokens').value = tokVal;
-          if (document.getElementById('opt-tokens')) document.getElementById('opt-tokens').value = tokVal;
+          setSelectValue('pref-default-tokens', tokVal);
+          setSelectValue('opt-tokens', tokVal);
         }
       }
 
@@ -6479,10 +6707,10 @@ footer.ws-footer {
         var tok = safeGetStorage('sxng_pref_tokens', null);
         var ac = safeGetStorage('sxng_pref_autocomplete', null);
 
-        if (mode && document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = mode;
-        if (ss && document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = ss;
+        if (mode) setSelectValue('pref-default-mode', mode);
+        if (ss) setSelectValue('pref-safesearch', ss);
         applySearchPreferenceControls(count, tok);
-        if (ac && document.getElementById('pref-autocomplete')) document.getElementById('pref-autocomplete').value = ac;
+        if (ac) setSelectValue('pref-autocomplete', ac);
       }
       loadGeneralPreferences();
 
@@ -6738,22 +6966,20 @@ footer.ws-footer {
         }
       });
 
-      // Restore user preferences from localStorage
+      // Parse initial URL parameters and reconcile with saved user preferences
+      var urlParams = new URLSearchParams(window.location.search);
+      var rawInitMode = (urlParams.get('mode') || '').trim().toLowerCase();
+      var rawInitDepth = (urlParams.get('depth') || '').trim().toLowerCase();
+
       var savedMode = safeGetStorage('sxng_pref_mode', null);
       if (savedMode && ['deep', 'classic', 'balanced'].indexOf(savedMode) !== -1) {
-        document.getElementById('pref-default-mode').value = savedMode;
-        if (!window.location.search) {
-          setMode(savedMode === 'balanced' ? 'deep' : savedMode, true);
-        }
+        setSelectValue('pref-default-mode', savedMode, 'deep');
       }
       var savedCount = safeGetStorage('sxng_pref_count', null);
       var savedTok = safeGetStorage('sxng_pref_tokens', null);
       applySearchPreferenceControls(savedCount, savedTok);
 
-      // Parse initial URL parameters
-      var urlParams = new URLSearchParams(window.location.search);
-      var initMode = urlParams.get('mode');
-      var initDepth = urlParams.get('depth');
+      var initDepth = ['advanced', 'code', 'basic', 'fast', 'balanced'].indexOf(rawInitDepth) !== -1 ? rawInitDepth : '';
       var initCat = urlParams.get('category') || urlParams.get('categories');
       var initTimeRange = urlParams.get('time_range');
       var initPage = parseInt(urlParams.get('page') || urlParams.get('pageno'), 10) || 1;
@@ -6766,21 +6992,18 @@ footer.ws-footer {
         document.getElementById('opt-site').value = initSite;
       }
       if (initCount) {
-        if (document.getElementById('opt-count')) document.getElementById('opt-count').value = initCount;
-        if (document.getElementById('classic-count')) document.getElementById('classic-count').value = initCount;
+        setSelectValue('opt-count', initCount);
+        setSelectValue('classic-count', initCount);
       }
-      if (initTokens && document.getElementById('opt-tokens')) {
-        document.getElementById('opt-tokens').value = initTokens;
+      if (initTokens) {
+        setSelectValue('opt-tokens', initTokens);
       }
-
-      if (initDepth && ['advanced', 'code', 'basic', 'fast'].indexOf(initDepth) !== -1) {
-        document.getElementById('opt-depth').value = initDepth;
+      if (initDepth) {
+        setSelectValue('opt-depth', initDepth, 'advanced');
       }
       if (initTimeRange && ['day', 'week', 'month', 'year'].indexOf(initTimeRange) !== -1) {
         state.classicTimeRange = initTimeRange;
-        if (document.getElementById('classic-time-range')) {
-          document.getElementById('classic-time-range').value = initTimeRange;
-        }
+        setSelectValue('classic-time-range', initTimeRange, '');
       }
       if (initCat) {
         state.classicCategory = initCat;
@@ -6793,8 +7016,17 @@ footer.ws-footer {
       if (initPage > 1) {
         state.classicPage = initPage;
       }
-      if (initMode && ['deep', 'classic', 'agent', 'settings'].indexOf(initMode) !== -1) {
-        setMode(initMode, true);
+      var effectiveInitMode = rawInitMode;
+      if (!effectiveInitMode && savedMode && ['deep', 'classic', 'balanced'].indexOf(savedMode) !== -1) {
+        effectiveInitMode = savedMode;
+      }
+      if (effectiveInitMode === 'balanced') {
+        if (!initDepth) {
+          setSelectValue('opt-depth', 'balanced', 'advanced');
+        }
+        setMode('deep', true);
+      } else if (effectiveInitMode && ['deep', 'classic', 'agent', 'settings'].indexOf(effectiveInitMode) !== -1) {
+        setMode(effectiveInitMode, true);
       }
       if (initQ) {
         document.getElementById('q').value = initQ;
@@ -7079,16 +7311,19 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         if h.startswith("["):
             end = h.find("]")
             if end == -1:
-                return h, None
+                return "", None
             name = h[1:end]
             rest = h[end + 1 :]
-            if rest.startswith(":") and rest[1:].isdigit():
-                return name, int(rest[1:])
-            return name, None
+            if not rest:
+                return name, None
+            if rest.startswith(":"):
+                p = _parse_valid_port(rest[1:])
+                return (name, p) if p is not None else ("", None)
+            return "", None
         if h.count(":") == 1:
             name_part, port_part = h.rsplit(":", 1)
-            if port_part.isdigit():
-                return name_part, int(port_part)
+            p = _parse_valid_port(port_part)
+            return (name_part, p) if p is not None else ("", None)
         return h, None
 
     def _configured_base_origin() -> tuple[str, int | None, str]:
@@ -7142,8 +7377,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             # Loopback Host header omitted port (standard port or Flask test_client default)
             allowed_ports = {80, 443, 8888}
             cfg_port_raw = (os.environ.get("SEARXNG_PORT") or "").strip()
-            if cfg_port_raw.isdigit():
-                allowed_ports.add(int(cfg_port_raw))
+            cfg_port = _parse_valid_port(cfg_port_raw)
+            if cfg_port is not None:
+                allowed_ports.add(cfg_port)
             return o_port in allowed_ports
 
         # Non-loopback deployment: strictly require matching host & port (never accept loopback Origins)
@@ -7365,14 +7601,16 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                 return Response("### Error\n\nNo query provided.", status=400, mimetype="text/markdown")
             return jsonify({"error": "No query", "query": "", "results": []}), 400
 
-        mode = _first_present(request.values.get("mode"), payload.get("mode"), "auto")
-        depth = _first_present(
+        raw_mode = _first_present(request.values.get("mode"), payload.get("mode"), "auto")
+        mode = (str(raw_mode).strip().lower() if raw_mode is not None else "") or "auto"
+        raw_depth = _first_present(
             request.values.get("depth"),
             request.values.get("search_depth"),
             payload.get("search_depth"),
             payload.get("depth"),
             "advanced",
         )
+        depth = (str(raw_depth).strip().lower() if raw_depth is not None else "") or "advanced"
         raw_max_results = _first_present(
             request.values.get("max_results"),
             request.values.get("count"),
@@ -7503,7 +7741,8 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         if not isinstance(query, str) or not query.strip():
             return jsonify({"error": "No query", "schema_version": "1.0", "results": []}), 400
 
-        mode = _first_present(request.values.get("mode"), payload.get("mode"), "balanced")
+        raw_mode = _first_present(request.values.get("mode"), payload.get("mode"), "balanced")
+        mode = (str(raw_mode).strip().lower() if raw_mode is not None else "") or "balanced"
         raw_count = _first_present(
             request.values.get("count"),
             request.values.get("n"),

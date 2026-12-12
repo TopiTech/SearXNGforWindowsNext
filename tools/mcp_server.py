@@ -298,17 +298,7 @@ def log_debug(msg: str) -> None:
     sys.stderr.flush()
 
 
-def _sanitize_json_value(val: Any) -> Any:
-    """Replace non-finite floats with None so serialized JSON is always RFC 8259 compliant."""
-    if isinstance(val, float):
-        return val if math.isfinite(val) else None
-    if isinstance(val, dict):
-        return {k: _sanitize_json_value(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_sanitize_json_value(v) for v in val]
-    if isinstance(val, tuple):
-        return [_sanitize_json_value(v) for v in val]
-    return val
+_sanitize_json_value = searxng_client.sanitize_json_value
 
 
 def send_response(response: dict[str, Any]) -> None:

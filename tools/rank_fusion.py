@@ -63,7 +63,12 @@ class FusionConfig:
         k: float | None = None,
         consensus_weight: float | None = None,
     ) -> None:
-        raw_k = int(k) if k is not None else rrf_k
+        raw_k = rrf_k if isinstance(rrf_k, int) and not isinstance(rrf_k, bool) else 60
+        if k is not None and not isinstance(k, bool):
+            try:
+                raw_k = int(k)
+            except (ValueError, TypeError, OverflowError):
+                pass
         object.__setattr__(self, "rrf_k", max(1, raw_k))
         object.__setattr__(
             self,

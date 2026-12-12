@@ -730,9 +730,13 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
             "except _ScrapeBlockedError:\n"
             "_normalize_scrape_host\n"
             "return ordered_ips, host_clean, port, safe_url\n"
-            "stream('GET', safe_url, headers=headers)\n"
+            "stream('GET', safe_url, headers=headers, timeout=_hop_timeout)\n"
             "lacolhost.com\n"
             "_redirect_deadline\n"
+            "is_site_local\n"
+            "_wildcard_prefix_blocked\n"
+            "_hop_timeout\n"
+            "isascii\n"
         )
         self.assertEqual(self.fn(content, "webapp.py"), "ALREADY_APPLIED")
 
@@ -778,7 +782,7 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
         # DNS pin effective (Unicode dot / trailing dot / IDNA pin bypass).
         self.assertIn("_normalize_scrape_host", res)
         self.assertIn("return ordered_ips, host_clean, port, safe_url", res)
-        self.assertIn("stream('GET', safe_url, headers=headers)", res)
+        self.assertIn("active_client.stream('GET', safe_url, headers=headers, timeout=_hop_timeout)", res)
         self.assertIn("current_url = urllib.parse.urljoin(safe_url, location.strip())", res)
         # HTTPX trusts HTTP(S)_PROXY by default.  The scrape client must make
         # direct, DNS-pinned connections instead of delegating DNS to a proxy.
@@ -846,7 +850,9 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
 
         # The request must use the normalized safe_url (not the raw URL).
         self.assertIn("safe_ips, original_host, port, safe_url = _get_safe_ip_url(current_url)", res)
-        self.assertIn("with active_client.stream('GET', safe_url, headers=headers) as response:", res)
+        self.assertIn(
+            "with active_client.stream('GET', safe_url, headers=headers, timeout=_hop_timeout) as response:", res
+        )
         self.assertIn("current_url = urllib.parse.urljoin(safe_url, location.strip())", res)
         self.assertNotIn("stream('GET', current_url, headers=headers)", res)
 
@@ -1379,6 +1385,38 @@ class TestDisableMissingEngines(unittest.TestCase):
         res = self.mod.disable_engine_in_text(sample, "removed_engine")
         self.assertIn("inactive: true", res)
         self.assertIn("categories: general", res)
+
+    def test_disable_engine_scoped_to_engines_section_only(self):
+        # A 0-indented list before `engines:` must not hide indented engines,
+        # and a `- name: ...` entry in another top-level section must stay untouched.
+        sample = (
+            "prior_list:\n"
+            "- foo\n"
+            "- bar\n"
+            "engines:\n"
+            "  - name: google\n"
+            "    engine: google\n"
+            "  - engine: missing_mod\n"
+            "    headers:\n"
+            "      name: decoy_subkey\n"
+            "    name: missing_target\n"
+            "other_section:\n"
+            "  - name: outside_target\n"
+            "    enabled: true\n"
+        )
+        res = self.mod.disable_engine_in_text(sample, "missing_target")
+        self.assertIn(
+            "  - engine: missing_mod\n    headers:\n      name: decoy_subkey\n    name: missing_target\n    inactive: true\n",
+            res,
+        )
+        self.assertEqual(res.count("inactive: true"), 1)
+
+        unchanged = self.mod.disable_engine_in_text(sample, "outside_target")
+        self.assertEqual(unchanged, sample)
+
+        # Missing `engines:` section must be a clean no-op
+        no_engines = "other:\n  - name: missing_target\n"
+        self.assertEqual(self.mod.disable_engine_in_text(no_engines, "missing_target"), no_engines)
 
 
 class TestPatchSettingsYmlEdgeCases(unittest.TestCase):
@@ -4155,7 +4193,9 @@ class TestPatchHardeningM2(unittest.TestCase):
         with open(webapp_path, "r", encoding="utf-8") as f:
             content = f.read()
 
-        self.assertIn("candidate_v6 = label.replace('-', ':')", content)
+        self.assertIn("ip_v6 = ipaddress.IPv6Address(label.replace('-', ':'))", content)
+        self.assertIn("_wildcard_prefix_blocked", content)
+        self.assertIn("is_site_local", content)
         self.assertIn("socket.inet_aton(host_clean)", content)
         self.assertIn("prev_pin = getattr(_thread_local_dns, 'pin', None)", content)
 
@@ -4404,6 +4444,135 @@ class TestUnit4RegressionFixes(unittest.TestCase):
             with open(b1, encoding="utf-8") as fh1, open(b2, encoding="utf-8") as fh2:
                 self.assertEqual(fh1.read(), "one")
                 self.assertEqual(fh2.read(), "two")
+
+
+class TestReviewBatch3PatchFixes(unittest.TestCase):
+    """Regression coverage for Batch 3 SSRF wildcard, numeric hardening, and hop timeout fixes."""
+
+    @staticmethod
+    def _load_snippet(source: str, mod_name: str):
+        import importlib.util
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mod_path = os.path.join(tmpdir, f"{mod_name}.py")
+            with open(mod_path, "w", encoding="utf-8") as fh:
+                fh.write(source)
+            spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+    def test_scrape_helpers_block_site_local_wildcard_bypasses_and_non_ascii_digits(self):
+        content = "import warnings\nfrom flask import Flask\n\n@app.route('/search')\ndef search():\n    pass\n"
+        patched = apply_patches.patch_webapp_scrape_route(content, "webapp.py")
+        helpers_code = re_mod.search(
+            r"(def _is_reserved_scrape_host\(host\):.*?)(?=@app\.route\('/scrape')", patched, re_mod.DOTALL
+        )
+        self.assertIsNotNone(helpers_code)
+        assert helpers_code is not None
+
+        prelude = (
+            "import idna\nimport ipaddress\nimport socket\n"
+            "_RESERVED_TLDS = ('.localhost', '.local', '.internal', '.lan', '.home.arpa', '.arpa')\n"
+        )
+        mod_scrape = self._load_snippet(prelude + helpers_code.group(1), "_batch3_scrape_helpers")
+        is_blocked = mod_scrape._is_blocked_scrape_host
+        is_ip_blocked = mod_scrape._is_ip_blocked
+
+        # Deprecated site-local IPv6 (fec0::/10) must be blocked directly and in wildcard DNS
+        self.assertTrue(is_ip_blocked("fec0::1"))
+        self.assertTrue(is_blocked("fec0::1", resolve_dns=False))
+        self.assertTrue(is_blocked("fec0--1.sslip.io", resolve_dns=False))
+
+        # Multi-label and obfuscated wildcard DNS bypass vectors must fail closed
+        for bad_host in (
+            "8.8.8.8.0177.0.0.1.nip.io",
+            "8.8.8.8.0177-0-0-1.sslip.io",
+            "8.8.8.8.7f000001.nip.io",
+            "8.8.8.8.127.1.nip.io",
+            "app-10-0-0-1.xip.io",
+            "foo.nip.io",
+        ):
+            self.assertTrue(is_blocked(bad_host, resolve_dns=False), f"Expected blocked: {bad_host}")
+
+        # Public wildcard DNS remains allowed
+        self.assertFalse(is_blocked("8.8.8.8.nip.io", resolve_dns=False))
+        self.assertFalse(is_blocked("2001-4860-4860--8888.sslip.io", resolve_dns=False))
+
+        # Non-ASCII digits (superscript '²') must not impersonate ASCII numeric IPs
+        self.assertIsInstance(is_blocked("\u00b2", resolve_dns=False), bool)
+        self.assertIn("_hop_timeout = httpx.Timeout(", patched)
+        self.assertIn("timeout=_hop_timeout", patched)
+
+        # Deployed _read_scrape_response ignores non-ASCII digit Content-Length instead of treating '²' as bytes
+        resp_match = re_mod.search(
+            r"(def _read_scrape_response\(response, max_duration=15\.0\):.*?)(?=\n_scrape_client = None)",
+            patched,
+            re_mod.DOTALL,
+        )
+        self.assertIsNotNone(resp_match)
+        assert resp_match is not None
+        resp_prelude = (
+            "import math\nimport os\nimport time\n"
+            "_SCRAPE_MAX_RESPONSE_BYTES = 10\n"
+            "class _ScrapeResponseTooLargeError(Exception):\n    pass\n"
+        )
+        mod_read = self._load_snippet(resp_prelude + resp_match.group(1), "_batch3_read_resp")
+        read_resp = mod_read._read_scrape_response
+
+        class _FakeStreamResp:
+            encoding = "utf-8"
+
+            def __init__(self, cl: str, body: bytes):
+                self.headers = {"content-length": cl}
+                self._body = body
+
+            def iter_bytes(self):
+                yield self._body
+
+        # Non-ASCII digits bypass isascii() check without ValueError; giant ASCII int triggers size cap cleanly
+        self.assertEqual(read_resp(_FakeStreamResp("\u00b2", b"ok")), "ok")
+        with self.assertRaises(mod_read._ScrapeResponseTooLargeError):
+            read_resp(_FakeStreamResp("9" * 20, b"ok"))
+
+    def test_webutils_clean_score_and_online_retry_after_numeric_hardening(self):
+        webutils_patched = apply_patches.patch_webutils("def get_themes(p):\n    return []\n", "webutils.py")
+        score_match = re_mod.search(
+            r"    def _clean_score\(v\):.*?\n        except .*?\n            return 0", webutils_patched, re_mod.DOTALL
+        )
+        self.assertIsNotNone(score_match)
+        assert score_match is not None
+        score_src = "import math\n" + "\n".join(line[4:] for line in score_match.group(0).splitlines())
+        mod_score = self._load_snippet(score_src, "_batch3_clean_score")
+        clean_score = mod_score._clean_score
+        self.assertEqual(clean_score(True), 0)
+        self.assertEqual(clean_score(False), 0)
+        self.assertEqual(clean_score(10**400), 0)
+        self.assertEqual(clean_score(3.0), 3)
+
+        online_sample = (
+            "from searx.metrics.error_recorder import count_error\n"
+            "from .abstract import EngineProcessor, RequestParams\n"
+        )
+        online_patched = apply_patches.patch_online_captcha(online_sample, "online.py")
+        ra_match = re_mod.search(
+            r"def _parse_retry_after_header\(resp\).*?except Exception:\s+pass\s+return None",
+            online_patched,
+            re_mod.DOTALL,
+        )
+        self.assertIsNotNone(ra_match)
+        assert ra_match is not None
+        mod_ra = self._load_snippet(ra_match.group(0), "_batch3_retry_after")
+        parse_ra = mod_ra._parse_retry_after_header
+
+        class _FakeResp:
+            def __init__(self, val: str):
+                self.headers = {"Retry-After": val}
+
+        self.assertIsNone(parse_ra(_FakeResp("\u00b2")))
+        self.assertEqual(parse_ra(_FakeResp("9" * 50)), 900)
+        self.assertEqual(parse_ra(_FakeResp("42")), 42)
 
 
 if __name__ == "__main__":

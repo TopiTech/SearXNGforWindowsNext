@@ -714,6 +714,8 @@ def patch_webutils(content, path):
     if (
         "def get_json_lite_response" in content
         and "'score': _clean_score(d.get('score', 0))" in content
+        and "isinstance(v, bool)" in content
+        and "OverflowError" in content
         and "_get_box" in content
         and "_format_source" in content
         and ("hasattr(pub, 'isoformat')" in content or "sq, rc" in content)
@@ -740,14 +742,14 @@ def get_json_lite_response(sq: "SearchQuery", rc: "ResultContainer") -> str:
     import math
 
     def _clean_score(v):
-        if v is None:
+        if v is None or isinstance(v, bool):
             return 0
         try:
             f = float(v)
             if math.isnan(f) or math.isinf(f):
                 return 0
             return int(f) if f.is_integer() else f
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return 0
 
     def _format_source(d):
@@ -1272,6 +1274,10 @@ def patch_webapp_scrape_route(content, path):
         "except _ScrapeBlockedError:",
         "lacolhost.com",
         "_redirect_deadline",
+        "is_site_local",
+        "_wildcard_prefix_blocked",
+        "_hop_timeout",
+        "isascii",
     ]
     if all(anchor in content for anchor in required_anchors) and (
         "def pinned_dns(" not in content or "prev_pin = getattr(_thread_local_dns, 'pin', None)" in content
@@ -1424,17 +1430,19 @@ _SCRAPE_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 
 
 def _read_scrape_response(response, max_duration=15.0):
-    try:
-        env_dur = float(os.environ.get('SEARXNG_SCRAPE_MAX_DURATION', max_duration))
-        if math.isfinite(env_dur) and env_dur > 0:
-            max_duration = env_dur
-    except (ValueError, TypeError):
-        pass
+    raw_dur = os.environ.get('SEARXNG_SCRAPE_MAX_DURATION', max_duration)
+    if not isinstance(raw_dur, bool):
+        try:
+            env_dur = float(raw_dur)
+            if math.isfinite(env_dur) and env_dur > 0:
+                max_duration = env_dur
+        except (ValueError, TypeError, OverflowError):
+            pass
 
     content_length = response.headers.get('content-length')
     if content_length:
         cl_str = content_length.strip()
-        if cl_str.isdigit() and int(cl_str) > _SCRAPE_MAX_RESPONSE_BYTES:
+        if cl_str.isascii() and cl_str.isdigit() and (len(cl_str) > 15 or int(cl_str) > _SCRAPE_MAX_RESPONSE_BYTES):
             raise _ScrapeResponseTooLargeError()
 
     start_time = time.monotonic()
@@ -1590,35 +1598,138 @@ def _is_reserved_scrape_host(host):
     for loop_tld in ('.lvh.me', '.localtest.me', '.vcap.me', '.lacolhost.com', '.localh4.st', '.traefik.me'):
         if h == loop_tld.lstrip('.') or h.endswith(loop_tld):
             return True
+    def _wildcard_prefix_blocked(prefix_val):
+        import re as _re
+        if not prefix_val:
+            return True
+        ipv4_part = _re.compile(r'^(?:0[xX][0-9a-fA-F]+|\d{1,16})$')
+        hex8_pat = _re.compile(r'^[0-9a-fA-F]{8}$')
+
+        def _parse_v4(raw_ip):
+            try:
+                return ipaddress.IPv4Address(raw_ip)
+            except ValueError:
+                pass
+            try:
+                return ipaddress.IPv4Address(socket.inet_aton(raw_ip))
+            except (OSError, ValueError):
+                return None
+
+        matched_any = False
+        labels = [lbl for lbl in prefix_val.split('.') if lbl]
+        i = 0
+        while i < len(labels):
+            label = labels[i]
+            if '--' in label or label.count('-') >= 3:
+                try:
+                    ip_v6 = ipaddress.IPv6Address(label.replace('-', ':'))
+                    matched_any = True
+                    if _is_ip_blocked(ip_v6):
+                        return True
+                    i += 1
+                    continue
+                except ValueError:
+                    pass
+            if '-' in label:
+                parts = label.split('-')
+                if 2 <= len(parts) <= 4 and all(ipv4_part.fullmatch(p) for p in parts):
+                    ip_v4 = _parse_v4('.'.join(parts))
+                    if ip_v4 is None or _is_ip_blocked(ip_v4):
+                        return True
+                    matched_any = True
+                    i += 1
+                    continue
+                p_idx = 0
+                while p_idx < len(parts):
+                    matched_span = False
+                    for seg_len in range(4, 1, -1):
+                        sub = parts[p_idx : p_idx + seg_len]
+                        if len(sub) == seg_len and all(ipv4_part.fullmatch(p) for p in sub):
+                            ip_v4 = _parse_v4('.'.join(sub))
+                            if ip_v4 is None or _is_ip_blocked(ip_v4):
+                                return True
+                            matched_any = True
+                            p_idx += seg_len
+                            matched_span = True
+                            break
+                    if not matched_span:
+                        p_idx += 1
+                for sub_p in parts:
+                    if hex8_pat.fullmatch(sub_p):
+                        if _is_ip_blocked(ipaddress.IPv4Address(int(sub_p, 16))):
+                            return True
+                        matched_any = True
+                try:
+                    ip_v6 = ipaddress.IPv6Address(label.replace('-', ':'))
+                    matched_any = True
+                    if _is_ip_blocked(ip_v6):
+                        return True
+                except ValueError:
+                    pass
+                i += 1
+                continue
+            if ipv4_part.fullmatch(label):
+                run_end = i
+                while run_end < len(labels) and ipv4_part.fullmatch(labels[run_end]):
+                    run_end += 1
+                j = i
+                while j < run_end:
+                    span_len = run_end - j
+                    if span_len >= 4:
+                        ip_v4 = _parse_v4('.'.join(labels[j : j + 4]))
+                        if ip_v4 is None or _is_ip_blocked(ip_v4):
+                            return True
+                        matched_any = True
+                        j += 4
+                    elif span_len in (2, 3):
+                        ip_v4 = _parse_v4('.'.join(labels[j:run_end]))
+                        if ip_v4 is None or _is_ip_blocked(ip_v4):
+                            return True
+                        matched_any = True
+                        j = run_end
+                    else:
+                        tok = labels[j]
+                        if tok.lower().startswith(('0x', '0o', '0b')) or (tok.isascii() and tok.isdigit()):
+                            try:
+                                ip_int_val = int(tok, 0)
+                            except ValueError:
+                                ip_int_val = None
+                            if ip_int_val is not None and 0 <= ip_int_val <= 0xFFFFFFFF:
+                                if _is_ip_blocked(ipaddress.IPv4Address(ip_int_val)):
+                                    return True
+                                matched_any = True
+                            else:
+                                ip_v4 = _parse_v4(tok)
+                                if ip_v4 is None or _is_ip_blocked(ip_v4):
+                                    return True
+                                matched_any = True
+                        j += 1
+                i = run_end
+                continue
+            if hex8_pat.fullmatch(label):
+                if _is_ip_blocked(ipaddress.IPv4Address(int(label, 16))):
+                    return True
+                matched_any = True
+            elif label.lower().startswith(('0x', '0o', '0b')):
+                try:
+                    if len(label) > 64:
+                        return True
+                    ip_int_val = int(label, 0)
+                    if not (0 <= ip_int_val <= 0xFFFFFFFF) or _is_ip_blocked(ipaddress.IPv4Address(ip_int_val)):
+                        return True
+                    matched_any = True
+                except ValueError:
+                    return True
+            i += 1
+        return not matched_any
+
     for wc_tld in ('.nip.io', '.sslip.io', '.xip.io'):
         bare = wc_tld.lstrip('.')
         if h == bare:
             return True
         if h.endswith(wc_tld):
-            import re as _re
             prefix = h[: -len(wc_tld)]
-            matched_any = False
-            for m in _re.finditer(r'(?:^|[^0-9])(\d{1,3})[-.](\d{1,3})[-.](\d{1,3})[-.](\d{1,3})(?=[^0-9]|$)', prefix):
-                candidate_v4 = f'{m.group(1)}.{m.group(2)}.{m.group(3)}.{m.group(4)}'
-                try:
-                    ip_v4 = ipaddress.IPv4Address(candidate_v4)
-                    matched_any = True
-                    if _is_ip_blocked(ip_v4):
-                        return True
-                except ValueError:
-                    return True
-            if '--' in prefix or prefix.count('-') >= 2:
-                for label in prefix.split('.'):
-                    if '--' in label or label.count('-') >= 2:
-                        candidate_v6 = label.replace('-', ':')
-                        try:
-                            ip_v6 = ipaddress.IPv6Address(candidate_v6)
-                            matched_any = True
-                            if _is_ip_blocked(ip_v6):
-                                return True
-                        except ValueError:
-                            pass
-            if not matched_any:
+            if _wildcard_prefix_blocked(prefix):
                 return True
     return False
 
@@ -1636,6 +1747,7 @@ def _is_ip_blocked(ip):
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        or getattr(ip, 'is_site_local', False)
         or not ip.is_global
     ):
         return True
@@ -1687,7 +1799,8 @@ def _is_blocked_scrape_host(host, resolve_dns=True):
     except ValueError:
         if ':' in host_clean:
             return True
-        if host_clean.replace('.', '').isdigit():
+        dotless_host = host_clean.replace('.', '')
+        if dotless_host and dotless_host.isascii() and dotless_host.isdigit():
             matched_num = False
             try:
                 packed_ip = socket.inet_aton(host_clean)
@@ -1696,22 +1809,24 @@ def _is_blocked_scrape_host(host, resolve_dns=True):
                     return True
             except Exception:
                 pass
-            try:
-                ip_int = int(host_clean)
-                if 0 <= ip_int <= 0xFFFFFFFF:
-                    matched_num = True
-                    if _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
-                        return True
-            except Exception:
-                pass
+            if len(host_clean) <= 20:
+                try:
+                    ip_int = int(host_clean)
+                    if 0 <= ip_int <= 0xFFFFFFFF:
+                        matched_num = True
+                        if _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
+                            return True
+                except Exception:
+                    pass
             return True if not matched_num else False
         if host_clean.startswith(('0x', '0X', '0o', '0O', '0b', '0B')):
-            try:
-                ip_int = int(host_clean, 0)
-                if 0 <= ip_int <= 0xFFFFFFFF:
-                    return _is_ip_blocked(ipaddress.IPv4Address(ip_int))
-            except Exception:
-                pass
+            if len(host_clean) <= 64:
+                try:
+                    ip_int = int(host_clean, 0)
+                    if 0 <= ip_int <= 0xFFFFFFFF:
+                        return _is_ip_blocked(ipaddress.IPv4Address(ip_int))
+                except Exception:
+                    pass
             try:
                 packed_ip = socket.inet_aton(host_clean)
                 return _is_ip_blocked(ipaddress.IPv4Address(packed_ip))
@@ -1862,7 +1977,7 @@ def scrape():
                 if _is_ip_blocked(ip_direct):
                     raise _ScrapeBlockedError(f'Blocked: {host} is a private/reserved IP')
             except ValueError:
-                if host_clean.isdigit():
+                if host_clean.isascii() and host_clean.isdigit() and len(host_clean) <= 20:
                     try:
                         ip_int = int(host_clean)
                         if 0 <= ip_int <= 0xFFFFFFFF:
@@ -1882,7 +1997,7 @@ def scrape():
                         raise
                     except Exception:
                         pass
-                if host_clean.startswith(('0x', '0X', '0o', '0O', '0b', '0B')):
+                if host_clean.startswith(('0x', '0X', '0o', '0O', '0b', '0B')) and len(host_clean) <= 64:
                     try:
                         ip_int = int(host_clean, 0)
                         if 0 <= ip_int <= 0xFFFFFFFF:
@@ -1934,7 +2049,7 @@ def scrape():
         try:
             _env_dur = float(os.environ.get('SEARXNG_SCRAPE_MAX_DURATION', '15.0'))
             _redirect_budget = _env_dur if (math.isfinite(_env_dur) and _env_dur > 0) else 15.0
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             _redirect_budget = 15.0
         _redirect_deadline = time.monotonic() + _redirect_budget
         current_url = request_url
@@ -1949,13 +2064,24 @@ def scrape():
             safe_ips, original_host, port, safe_url = _get_safe_ip_url(current_url)
             headers = {'User-Agent': ua}
 
+            remaining_dur = _redirect_deadline - time.monotonic()
+            if remaining_dur <= 0:
+                raise httpx.TimeoutException('Scrape redirect deadline exceeded')
+
+            _hop_timeout = httpx.Timeout(
+                max(0.1, min(10.0, remaining_dur)),
+                connect=max(0.1, min(5.0, remaining_dur)),
+                read=max(0.1, min(10.0, remaining_dur)),
+                write=max(0.1, min(5.0, remaining_dur)),
+            )
+
             # Use thread-safe DNS Pinning context manager
             with pinned_dns(original_host, safe_ips, port):
                 # current_url was rebuilt with the normalized host, so the
                 # transport always looks up the exact pinned host. TLS verify
                 # still uses the host name, while the socket connects to the
                 # validated safe IP.
-                with active_client.stream('GET', safe_url, headers=headers) as response:
+                with active_client.stream('GET', safe_url, headers=headers, timeout=_hop_timeout) as response:
                     if response.status_code not in (301, 302, 303, 307, 308):
                         response.raise_for_status()
                         remaining_dur = max(0.1, _redirect_deadline - time.monotonic())
@@ -2244,6 +2370,7 @@ def patch_online_captcha(content, path):
         and "except SearxEngineTooManyRequestsException as e:" in content
         and ("parsedate_to_datetime" in content or "return max(5, min(v, 900))" not in content)
         and ("datetime.timezone.utc" in content or "return max(5, min(v, 900))" not in content)
+        and ("hdr.isascii()" in content or "return max(5, min(v, 900))" not in content)
         and "e.suspended_time = min(e.suspended_time, retry_after)" not in content
         and "utcnow" not in content
     ):
@@ -2263,7 +2390,9 @@ def patch_online_captcha(content, path):
         "        if hdr is None:\n"
         "            return None\n"
         "        hdr = hdr.strip()\n"
-        "        if hdr.isdigit():\n"
+        "        if hdr.isascii() and hdr.isdigit():\n"
+        "            if len(hdr) > 12:\n"
+        "                return 900\n"
         "            v = int(hdr)\n"
         "            return max(5, min(v, 900))\n"
         "        import datetime\n"
@@ -2308,7 +2437,9 @@ def patch_online_captcha(content, path):
                     content = content[:idx] + new_helper + "\n\n\n" + content[idx:]
                     helper_present = True
     else:
-        if "return max(5, min(v, 900))" in content and ("parsedate_to_datetime" not in content or "utcnow" in content):
+        if "return max(5, min(v, 900))" in content and (
+            "parsedate_to_datetime" not in content or "utcnow" in content or "hdr.isascii()" not in content
+        ):
             content = re.sub(
                 r"(?s)def _parse_retry_after_header\(resp\).*?except Exception:\s*pass\s*return None",
                 new_helper,

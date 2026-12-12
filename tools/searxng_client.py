@@ -59,12 +59,12 @@ def get_base_url() -> str:
     bind_raw = os.environ.get("SEARXNG_BIND_ADDRESS", "").strip()
     if port_raw or bind_raw:
         port_num = 8888
-        if port_raw:
+        if port_raw and port_raw.isascii() and port_raw.isdigit():
             try:
                 parsed_port = int(port_raw)
                 if 1 <= parsed_port <= 65535:
                     port_num = parsed_port
-            except ValueError:
+            except (ValueError, OverflowError):
                 pass
         host = _normalize_bind_host(bind_raw)
         return f"http://{host}:{port_num}"
@@ -101,13 +101,31 @@ def _read_limited(resp: Any, max_bytes: int) -> bytes:
 
 def _coerce_timeout(raw: Any) -> float | None:
     """Return a usable positive finite timeout, or None when invalid."""
+    if isinstance(raw, bool):
+        return None
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(value) or value <= 0:
         return None
     return value
+
+
+def sanitize_json_value(val: Any) -> Any:
+    """Replace non-finite floats with None so serialized JSON is always RFC 8259 compliant."""
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {k: sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [sanitize_json_value(v) for v in val]
+    return val
+
+
+def dump_json_safe(data: Any, *, indent: int | None = None) -> str:
+    """Serialize *data* to RFC 8259 JSON without NaN/Infinity literals."""
+    return json.dumps(sanitize_json_value(data), ensure_ascii=False, indent=indent, allow_nan=False)
 
 
 def _resolve_timeout(timeout: float | None) -> float:

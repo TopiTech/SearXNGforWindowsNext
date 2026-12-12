@@ -12,6 +12,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+from url_normalizer import normalize_domain_list
+
 
 @dataclass
 class ProcessedQuery:
@@ -322,17 +324,8 @@ class QueryProcessor:
         filetype = ""
 
         def _clean_operator_domain(raw_dom: str) -> str:
-            return (
-                raw_dom.strip()
-                .strip("\"'")
-                .lower()
-                .removeprefix("https://")
-                .removeprefix("http://")
-                .split("/")[0]
-                .split(":")[0]
-                .removeprefix("www.")
-                .strip(".")
-            )
+            doms = normalize_domain_list(raw_dom)
+            return doms[0] if doms else ""
 
         for t in tokens:
             t_low = t.lower()

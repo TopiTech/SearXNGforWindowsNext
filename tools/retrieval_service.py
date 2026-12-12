@@ -145,15 +145,27 @@ class RetrievalService:
         if not to_scrape:
             return 0
 
-        concurrency_limit = max(1, min(int(max_concurrency), 10))
+        safe_conc = max_concurrency if isinstance(max_concurrency, int) and not isinstance(max_concurrency, bool) else 3
+        concurrency_limit = max(1, min(safe_conc, 10))
         sem = threading.Semaphore(min(len(to_scrape), concurrency_limit))
+        deadline = time.monotonic() + max(0.05, timeout)
 
         def _worker(fut: Future, url: str) -> None:
             with sem:
                 if fut.cancelled():
                     return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    try:
+                        fut.set_result({"content": "", "error": "Scrape timed out"})
+                    except (concurrent.futures.InvalidStateError, RuntimeError):
+                        pass
+                    return
                 try:
-                    kwargs: dict[str, Any] = {"max_length": scrape_length, "timeout": timeout}
+                    kwargs: dict[str, Any] = {
+                        "max_length": scrape_length,
+                        "timeout": min(timeout, max(0.05, remaining)),
+                    }
                     if base_url is not None:
                         kwargs["base_url"] = base_url
                     res = self._scrape_page(url, **kwargs)
@@ -192,7 +204,7 @@ class RetrievalService:
         if not fut_map:
             return 0
 
-        done, not_done = concurrent.futures.wait(fut_map.keys(), timeout=timeout)
+        done, not_done = concurrent.futures.wait(fut_map.keys(), timeout=max(0.0, deadline - time.monotonic()))
 
         for fut in done:
             it = fut_map[fut]
@@ -511,7 +523,7 @@ class RetrievalService:
         else:
             try:
                 req_count = int(str(count))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 req_count = budget.max_candidate_results
             final_count = max(0, min(req_count, len(candidate_items)))
         selected_candidates = candidate_items[:final_count]

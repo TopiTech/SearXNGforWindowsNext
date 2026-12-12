@@ -118,6 +118,8 @@ class CrossEncoderReranker:
                 return items
             parsed_scores: list[float] = []
             for sc in raw_scores:
+                if isinstance(sc, bool):
+                    return items
                 val = float(sc)
                 if not math.isfinite(val):
                     return items

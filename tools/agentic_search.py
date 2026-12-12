@@ -531,12 +531,15 @@ class DomainScorer:
             # Engine score if provided by SearXNG
             raw_score = r.get("score")
             score_val = None
-            if isinstance(raw_score, (int, float)):
-                score_val = float(raw_score)
+            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                try:
+                    score_val = float(raw_score)
+                except OverflowError:
+                    pass
             elif isinstance(raw_score, str):
                 try:
                     score_val = float(raw_score)
-                except ValueError:
+                except (ValueError, OverflowError):
                     pass
             if score_val is not None and not math.isnan(score_val) and not math.isinf(score_val) and score_val > 0:
                 base_score = (base_score + min(score_val, 5.0) / 5.0) / 2.0
@@ -803,15 +806,19 @@ class SpeculativeFetcher:
                 pass
         eff_resolve_dns = self.resolve_dns if resolve_dns is None else bool(resolve_dns)
         sem = threading.Semaphore(self.max_workers)
+        deadline = time.monotonic() + eff_timeout
 
-        def _do_scrape(target_url: str) -> dict[str, Any]:
+        def _do_scrape(target_url: str, remaining_timeout: float) -> dict[str, Any]:
             if eff_resolve_dns and not is_safe_retrieval_url(target_url, resolve_dns=True):
                 return {
                     "is_scraped": False,
                     "full_content": "",
                     "scrape_error": "Blocked unsafe or unresolvable retrieval URL",
                 }
-            scrape_kwargs: dict[str, Any] = {"max_length": scrape_length, "timeout": eff_timeout}
+            scrape_kwargs: dict[str, Any] = {
+                "max_length": scrape_length,
+                "timeout": min(eff_timeout, max(0.05, remaining_timeout)),
+            }
             if base_url is not None:
                 scrape_kwargs["base_url"] = base_url
             try:
@@ -840,8 +847,15 @@ class SpeculativeFetcher:
             with sem:
                 if fut.cancelled():
                     return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    try:
+                        fut.set_result({"is_scraped": False, "full_content": "", "scrape_error": "Scrape timed out"})
+                    except (concurrent.futures.InvalidStateError, RuntimeError):
+                        pass
+                    return
                 try:
-                    res = _do_scrape(target_url)
+                    res = _do_scrape(target_url, remaining)
                     if not fut.cancelled():
                         try:
                             fut.set_result(res)
@@ -872,7 +886,7 @@ class SpeculativeFetcher:
             future_to_item[fut] = it
         done, not_done = concurrent.futures.wait(
             future_to_item.keys(),
-            timeout=eff_timeout,
+            timeout=max(0.0, deadline - time.monotonic()),
         )
         for fut in done:
             item = future_to_item[fut]

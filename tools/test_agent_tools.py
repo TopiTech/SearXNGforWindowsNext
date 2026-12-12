@@ -1503,6 +1503,25 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         self.assertEqual(len(res["content"]), 4000)
         self.assertTrue(res["is_truncated"])
 
+    def test_cli_json_sanitizes_non_finite_floats_and_client_rejects_bool_timeout(self) -> None:
+        self.assertIsNone(searxng_client._coerce_timeout(True))
+        self.assertIsNone(searxng_client._coerce_timeout(10**400))
+        with patch.dict(os.environ, {"SEARXNG_PORT": "²²"}, clear=True):
+            self.assertEqual(searxng_client.get_base_url(), "http://127.0.0.1:8888")
+
+        with patch(
+            "searxng_client.search",
+            return_value={"query": "nan", "results": [{"title": "T", "score": float("nan")}]},
+        ):
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = searxng_cli.main(["search", "nan", "--json"])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertNotIn("NaN", out)
+            parsed = json.loads(out, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+            self.assertIsNone(parsed["results"][0]["score"])
+
 
 if __name__ == "__main__":
     unittest.main()

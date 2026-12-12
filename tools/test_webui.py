@@ -1370,10 +1370,50 @@ class TestWebUIAccessibilityDeepSearchAndKeybindings(unittest.TestCase):
         self.assertIn("activeSuggestIndex >= 0 && items[activeSuggestIndex]", html)
 
     def test_markdown_escaped_brackets_link_parsing(self) -> None:
-        """Verify markdown link regex handles titles with escaped brackets from escape_markdown_link."""
+        """Verify markdown link regex handles escaped brackets AND trailing backslashes properly."""
         html = webui_next.AI_WORKSPACE_HTML
-        self.assertIn(r"\[((?:\\\]|[^\]])+)\]", html)
-        self.assertIn(r"label.replace(/\\([\[\]])/g, '$1')", html)
+        self.assertIn(r"\[((?:\\.|[^\]\\])+)\]", html)
+        self.assertIn(r"label.replace(/\\([\\\[\]])/g, '$1')", html)
+
+        import subprocess
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "Node.js is required to execute WebUI markdown parser tests")
+        assert node_bin is not None
+        with open(os.path.join(os.path.dirname(__file__), "webui", "app.js"), encoding="utf-8") as fh:
+            js_src = fh.read()
+        escape_m = re.search(r"(^      function escapeHtml\(str\) \{.*?^      \})", js_src, re.MULTILINE | re.DOTALL)
+        safe_url_m = re.search(r"(^      function safeHttpUrl\(url\) \{.*?^      \})", js_src, re.MULTILINE | re.DOTALL)
+        fmt_m = re.search(
+            r"(^      function formatMarkdownLink\(title, url\) \{.*?^      \})", js_src, re.MULTILINE | re.DOTALL
+        )
+        render_m = re.search(
+            r"(^      function renderSimpleMarkdown\(md\) \{.*?^      \})",
+            js_src,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(escape_m)
+        self.assertIsNotNone(safe_url_m)
+        self.assertIsNotNone(fmt_m)
+        self.assertIsNotNone(render_m)
+        assert escape_m and safe_url_m and fmt_m and render_m
+        driver = (
+            "\n".join([escape_m.group(1), safe_url_m.group(1), fmt_m.group(1), render_m.group(1)])
+            + r"""
+const mdLine = '[dir\\\\](https://a.example) and [second \\[tag\\]](https://b.example)';
+const out1 = renderSimpleMarkdown(mdLine);
+const built = formatMarkdownLink('C:\\dir\\[v1]', 'https://c.example') + ' + ' + formatMarkdownLink('plain', 'https://d.example');
+const out2 = renderSimpleMarkdown(built);
+console.log(JSON.stringify({ out1: out1, out2: out2 }));
+"""
+        )
+        proc = subprocess.run([node_bin, "-e", driver], capture_output=True, text=True, check=True)
+        parsed = json.loads(proc.stdout)
+        self.assertEqual(parsed["out1"].count("<a "), 2)
+        self.assertIn(">dir\\</a>", parsed["out1"])
+        self.assertIn(">second [tag]</a>", parsed["out1"])
+        self.assertEqual(parsed["out2"].count("<a "), 2)
+        self.assertIn(">C:\\dir\\[v1]</a>", parsed["out2"])
 
     def test_card_navigation_focus_and_aria_attributes(self) -> None:
         """Verify j/k card navigation activates ARIA selection and focuses the target card without scroll hijack."""
@@ -2449,6 +2489,199 @@ class TestUnit5RegressionFixes(unittest.TestCase):
         reset_start = html.find("addListener('btn-reset-general-prefs'")
         reset_block = html[reset_start : html.find("showToast('初期設定を復元しました'", reset_start)]
         self.assertNotIn("opt-count').value = '5'", reset_block)
+
+
+class TestReviewBatch4WebUIFixes(unittest.TestCase):
+    """Regression tests for Batch 4 YAML scoping, ASCII port bounds, Balanced UI, and markdown fixes."""
+
+    def test_webui_bundle_matches_embedded_html(self) -> None:
+        from webui import bundle
+
+        self.assertEqual(bundle.build_ai_workspace_html(), webui_next._EMBEDDED_AI_WORKSPACE_HTML)
+
+    def test_sync_engines_non_first_key_and_section_scope(self) -> None:
+        import tempfile
+
+        import yaml
+
+        initial_yaml = (
+            "prior:\n"
+            "- decoy_item\n"
+            "engines:\n"
+            "  - engine: duckduckgo\n"
+            "    headers:\n"
+            "      name: decoy_subkey\n"
+            "    name: 'duckduckgo'  # inline note\n"
+            "    disabled: true  # keep note\n"
+            "other_section:\n"
+            "  - name: duckduckgo\n"
+            "    disabled: true\n"
+        )
+        fake_engines = FakeSearxEnginesModule("searx.engines")
+        fake_engines.engines = {"duckduckgo": object()}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_path = os.path.join(tmp_dir, "settings.yml")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(initial_yaml)
+
+            with patch.dict(sys.modules, {"searx.engines": fake_engines}):
+                changed = webui_next.sync_engines_to_settings_file(
+                    enabled_engines=["duckduckgo"],
+                    settings_path=cfg_path,
+                )
+            self.assertTrue(changed)
+            with open(cfg_path, encoding="utf-8") as fh:
+                updated = fh.read()
+            self.assertEqual(updated.count("name: 'duckduckgo'") + updated.count("name: duckduckgo"), 2)
+            parsed = yaml.safe_load(updated)
+            self.assertFalse(parsed["engines"][0]["disabled"])
+            self.assertTrue(parsed["other_section"][0]["disabled"])
+            self.assertIn("# keep note", updated)
+
+    def test_non_ascii_and_out_of_range_port_guards(self) -> None:
+        with patch.dict(os.environ, {"SEARXNG_PORT": "\u00b2"}):
+            self.assertIsNone(webui_next._sanitize_local_base_url("http://127.0.0.1:\u00b2"))
+        with patch.dict(os.environ, {"SEARXNG_PORT": "99999"}):
+            self.assertIsNone(webui_next._sanitize_local_base_url("http://127.0.0.1:99999"))
+        with patch.dict(os.environ, {"SEARXNG_PORT": "9" * 50}):
+            self.assertIsNone(webui_next._sanitize_local_base_url("http://127.0.0.1:8889"))
+
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client(use_cookies=False)
+        resp_unicode_port = client.post(
+            "/api/settings/engines",
+            json={"enabled_engines": ["google"]},
+            headers={"Host": "127.0.0.1:\u00b2"},
+        )
+        self.assertEqual(resp_unicode_port.status_code, 403)
+        for bad_host in ("127.0.0.1:\u00b2", "127.0.0.1:99999", "[::1]:bad", "127.0.0.1:" + "9" * 5000):
+            with app.test_request_context(
+                "/api/settings/engines",
+                method="POST",
+                json={"enabled_engines": ["google"]},
+                headers={"Host": bad_host},
+            ):
+                guard_resp = app.preprocess_request()
+            self.assertIsNotNone(guard_resp, f"Expected 403 guard response for Host={bad_host[:24]!r}")
+            assert guard_resp is not None
+            resp_obj = app.make_response(guard_resp)
+            self.assertEqual(resp_obj.status_code, 403, f"Expected 403 for Host={bad_host[:24]!r}")
+
+    def test_deep_search_and_retrieval_mode_case_insensitive_and_balanced_option(self) -> None:
+        html = webui_next.AI_WORKSPACE_HTML
+        self.assertIn('<option value="balanced">', html)
+        self.assertIn("function normalizeSearchResponse(", html)
+        self.assertIn("effectiveInitMode === 'balanced'", html)
+
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        seen_modes: list[str] = []
+
+        def fake_ret(**kwargs: Any) -> dict[str, Any]:
+            seen_modes.append(str(kwargs.get("mode")))
+            return {"schema_version": "1.0", "results": [], "search": {"mode": kwargs.get("mode")}, "warnings": []}
+
+        with patch.object(webui_next, "execute_server_retrieval_search", side_effect=fake_ret):
+            r1 = client.get("/deep_search?q=test&mode=%20BALANCED%20")
+            r2 = client.get("/api/retrieval?q=test&mode=%20DEEP%20")
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(seen_modes, ["balanced", "deep"])
+
+        recorded: list[tuple[str, str]] = []
+
+        def fake_unified(**kwargs: Any) -> dict[str, Any]:
+            recorded.append((str(kwargs.get("mode")), str(kwargs.get("search_depth"))))
+            return {"query": "test", "results": [], "markdown": ""}
+
+        with patch.object(webui_next.agentic_search, "execute_unified_search", side_effect=fake_unified):
+            webui_next.execute_server_deep_search("test", mode=" BALANCED ", search_depth=" BALANCED ")
+        self.assertEqual(recorded, [("balanced", "balanced")])
+
+    def test_js_syntax_and_node_normalization_and_embed_helpers(self) -> None:
+        import subprocess
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "Node.js is required for JS syntax and behavior checks")
+        assert node_bin is not None
+        app_js_path = os.path.join(os.path.dirname(__file__), "webui", "app.js")
+        subprocess.run([node_bin, "--check", app_js_path], check=True)
+
+        # Verify SIMPLE_EMBED_JS Hangul tokens and clean escapeMdLink
+        self.assertIn(r"\uac00-\ud7af", webui_next.SIMPLE_EMBED_JS)
+        self.assertNotIn(r"'\\\]'", webui_next.SIMPLE_EMBED_JS)
+        embed_script = (
+            webui_next.SIMPLE_EMBED_JS[
+                webui_next.SIMPLE_EMBED_JS.find("function estimateTokens(") : webui_next.SIMPLE_EMBED_JS.find(
+                    "function copyText("
+                )
+            ]
+            + "\n"
+            + webui_next.SIMPLE_EMBED_JS[
+                webui_next.SIMPLE_EMBED_JS.find("function escapeMdLink(") : webui_next.SIMPLE_EMBED_JS.find(
+                    "function buildPageMarkdown("
+                )
+            ]
+            + "\nconsole.log(JSON.stringify({ tok: estimateTokens('안녕하세요'), md: escapeMdLink('a\\\\[b]', 'https://e.co/(x)') }));"
+        )
+        proc1 = subprocess.run([node_bin, "-e", embed_script], capture_output=True, text=True, check=True)
+        out1 = json.loads(proc1.stdout)
+        self.assertGreaterEqual(out1["tok"], 3)
+        self.assertEqual(out1["md"]["title"], "a\\\\\\[b\\]")
+        self.assertEqual(out1["md"]["url"], "https://e.co/%28x%29")
+
+        # Verify app.js normalizeSearchResponse on Retrieval v1.0 schema
+        with open(app_js_path, encoding="utf-8") as fh:
+            js_src = fh.read()
+        est_m = re.search(r"(^      function estimateTokens\(text\) \{.*?^      \})", js_src, re.MULTILINE | re.DOTALL)
+        norm_m = re.search(
+            r"(^      function normalizeSearchResponse\(res, fallbackDepth, query\) \{.*?^      \})",
+            js_src,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(est_m)
+        self.assertIsNotNone(norm_m)
+        assert est_m and norm_m
+        norm_script = (
+            est_m.group(1)
+            + "\n"
+            + norm_m.group(1)
+            + """
+const retrievalSample = {
+  schema_version: '1.0',
+  query: { original: 'q', normalized: 'q', intent: 'code' },
+  search: { mode: 'balanced', partial: true, elapsed_ms: 42 },
+  warnings: ['timeout'],
+  markdown: '## Result\\nhello',
+  results: [
+    {
+      title: 'Doc',
+      url: 'https://example.org/doc',
+      domain: 'example.org',
+      score: 1.8,
+      engines: ['google', 'github'],
+      snippet: 'Fallback snippet',
+      evidence: [{ heading: 'Install', text: 'Run pip install' }]
+    }
+  ]
+};
+console.log(JSON.stringify(normalizeSearchResponse(retrievalSample, 'balanced', 'q')));
+"""
+        )
+        proc2 = subprocess.run([node_bin, "-e", norm_script], capture_output=True, text=True, check=True)
+        norm_out = json.loads(proc2.stdout)
+        self.assertEqual(norm_out["depthLabel"], "balanced")
+        self.assertEqual(norm_out["intentLabel"], "code")
+        self.assertEqual(norm_out["resultsCount"], 1)
+        self.assertEqual(norm_out["scrapedCount"], 1)
+        self.assertEqual(norm_out["elapsedMs"], 42)
+        self.assertTrue(norm_out["partial"])
+        self.assertEqual(norm_out["items"][0]["source"], "google, github")
+        self.assertEqual(norm_out["items"][0]["content"], "Fallback snippet")
+        self.assertEqual(norm_out["items"][0]["highlights"], ["[Install] Run pip install"])
 
 
 if __name__ == "__main__":

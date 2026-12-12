@@ -2047,5 +2047,90 @@ class TestUnit127RegressionFixes(unittest.TestCase):
         self.assertLessEqual(data["fast"]["recall_at_10"], 1.0)
 
 
+class TestReviewBatch1UrlDomainAndSsrfFixes(unittest.TestCase):
+    """Regression coverage for site-local/wildcard SSRF and canonical IDN domain normalization."""
+
+    def test_ssrf_blocks_site_local_and_obfuscated_multi_label_wildcards(self) -> None:
+        from url_normalizer import _is_reserved_scrape_host
+
+        # RFC 3879 deprecated IPv6 site-local fec0::/10 must be blocked
+        self.assertFalse(is_safe_retrieval_url("http://[fec0::1]/", resolve_dns=False))
+        self.assertFalse(is_safe_retrieval_url("http://[fec0::1]:8080/status", resolve_dns=False))
+        self.assertTrue(_is_reserved_scrape_host("fec0--1.sslip.io"))
+
+        # Multi-label obfuscated wildcards preceded by global IP or mixed words must still block
+        for bad in (
+            "8.8.8.8.0177-0-0-1.sslip.io",
+            "8.8.8.8.0x7f-0-0-1.sslip.io",
+            "8.8.8.8.127-1.sslip.io",
+            "8.8.8.8.127.1.nip.io",
+            "017700000001.nip.io",
+        ):
+            with self.subTest(host=bad):
+                self.assertTrue(_is_reserved_scrape_host(bad), f"Expected blocked wildcard: {bad}")
+                self.assertFalse(is_safe_retrieval_url(f"http://{bad}/", resolve_dns=False))
+
+        # Public multi-segment wildcard hosts (IPv6 and mixed dash words) must not false-positive
+        for good in (
+            "2001-4860-4860--8888.sslip.io",
+            "my-app-93-184-10-1.sslip.io",
+        ):
+            with self.subTest(host=good):
+                self.assertFalse(_is_reserved_scrape_host(good), f"False positive on public wildcard: {good}")
+
+    def test_domain_normalization_consistency_userinfo_idn_and_unicode_dots(self) -> None:
+        self.assertEqual(normalize_domain_list("www\u3002example.com"), ["example.com"])
+        self.assertEqual(
+            normalize_domain_list("https://user:pass@www.example.org:8080/path"),
+            ["example.org"],
+        )
+        self.assertEqual(normalize_domain_list("http://[::1]:8080/status"), ["::1"])
+
+        # IDN parity across normalize_url, extract_domain, normalize_domain_list, and QueryProcessor
+        norm = normalize_url("https://日本語.jp/index.html")
+        dom_from_raw = extract_domain("https://日本語.jp/index.html")
+        dom_from_norm = extract_domain(norm)
+        dom_from_filter = normalize_domain_list("日本語.jp")
+        self.assertEqual(dom_from_raw, "xn--wgv71a119e.jp")
+        self.assertEqual(dom_from_norm, "xn--wgv71a119e.jp")
+        self.assertEqual(dom_from_filter, ["xn--wgv71a119e.jp"])
+
+        proc = QueryProcessor.parse_and_normalize("検索 site:www\u3002example\u3002com -site:日本語.jp")
+        self.assertEqual(proc.include_domains, ["example.com"])
+        self.assertEqual(proc.exclude_domains, ["xn--wgv71a119e.jp"])
+
+        # IDN site: filter in RetrievalService must match punycode-normalized URLs
+        svc = RetrievalService(
+            search_func=lambda **kw: {
+                "results": [
+                    {"url": "https://日本語.jp/guide", "title": "JP Guide", "content": "Guide"},
+                    {"url": "https://example.org/other", "title": "Other", "content": "Other"},
+                ]
+            }
+        )
+        resp = svc.search("guide", mode="fast", include_domains=["日本語.jp"])
+        self.assertEqual(len(resp.results), 1)
+        self.assertEqual(resp.results[0].domain, "xn--wgv71a119e.jp")
+
+    def test_fusion_config_and_concurrent_deadline_edge_cases(self) -> None:
+        cfg_bad = RRFConfig(k=float("inf"))
+        self.assertGreaterEqual(cfg_bad.rrf_k, 1)
+        cfg_bool = RRFConfig(k=True)
+        self.assertGreaterEqual(cfg_bool.rrf_k, 1)
+
+        seen_timeouts: list[float] = []
+
+        def slow_page(url: str, **kwargs: Any) -> dict[str, Any]:
+            seen_timeouts.append(float(kwargs.get("timeout", 99.0)))
+            time.sleep(0.12)
+            return {"content": "body"}
+
+        svc = RetrievalService(scrape_func=slow_page)
+        items = [{"url": f"https://93.184.216.{40 + i}/p"} for i in range(4)]
+        timed_out = svc._fetch_pages_concurrent(items, max_pages=4, scrape_length=500, timeout=0.20, max_concurrency=1)
+        self.assertGreaterEqual(timed_out, 1)
+        self.assertTrue(all(t <= 0.21 for t in seen_timeouts))
+
+
 if __name__ == "__main__":
     unittest.main()
