@@ -8,9 +8,9 @@ their Tavily or Exa base URL directly at this local instance.
 
 from __future__ import annotations
 
-import concurrent.futures
 import contextlib
 import hmac
+import math
 import os
 import time
 import uuid
@@ -18,7 +18,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from callable_compat import call_with_supported_kwargs
+from callable_compat import call_with_supported_kwargs, run_daemon_tasks
 from content_extractor import extract_html_title, markdown_to_plain_text
 from crawler import crawl_site, find_similar, map_site
 from llm_layer import OptionalLLMLayer
@@ -27,7 +27,7 @@ from query_pipeline import QueryProcessor
 from retrieval_cache import RetrievalCache
 from retrieval_models import RetrievalResponse
 from retrieval_service import RetrievalService
-from semantic_rerank import SemanticReranker
+from semantic_rerank import get_shared_semantic_reranker
 from telemetry import get_telemetry
 from url_normalizer import is_safe_retrieval_url, normalize_domain_list, split_url_argument
 
@@ -132,6 +132,8 @@ def _coerce_float(val: Any, default: float | None, minimum: float, maximum: floa
     try:
         n = float(val)
     except (ValueError, TypeError, OverflowError):
+        return default
+    if not math.isfinite(n):
         return default
     return max(minimum, min(n, maximum))
 
@@ -313,11 +315,11 @@ def handle_tavily_extract(
     chunks_per_source = _coerce_int(payload.get("chunks_per_source"), 3, 1, 8)
     cached_scraper = _build_cached_scraper(scrape_func, cache)
     chunker = HeadingPassageChunker()
-    reranker = SemanticReranker()
+    reranker = get_shared_semantic_reranker()
 
-    def _extract_one(target_u: str) -> tuple[str, dict[str, Any]]:
+    def _extract_one(target_u: str) -> dict[str, Any]:
         if not is_safe_retrieval_url(target_u, resolve_dns=True):
-            return target_u, {"error": "Blocked unsafe or non-HTTP URL (SSRF protection)"}
+            return {"error": "Blocked unsafe or non-HTTP URL (SSRF protection)"}
         res = cached_scraper(
             target_u,
             output_format=fmt,
@@ -325,14 +327,21 @@ def handle_tavily_extract(
             max_length=25000,
             timeout=10.0,
         )
-        return target_u, res if isinstance(res, dict) else {"error": "invalid scrape response"}
+        return res if isinstance(res, dict) else {"error": "invalid scrape response"}
 
     fetched: dict[str, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(url_list))) as pool:
-        futs = [pool.submit(_extract_one, u) for u in url_list]
-        for f in concurrent.futures.as_completed(futs):
-            u_res, data_res = f.result()
-            fetched[u_res] = data_res
+    completed, errors, timed_out = run_daemon_tasks(
+        [(u, lambda target_u=u: _extract_one(target_u)) for u in url_list],
+        max_workers=min(5, len(url_list)),
+        timeout=12.5,
+        thread_prefix="tavily-extract",
+    )
+    for u_res, data_res in completed:
+        fetched[u_res] = data_res
+    for u_res, exc in errors:
+        fetched[u_res] = {"error": str(exc)}
+    for u_res in timed_out:
+        fetched[u_res] = {"error": "Extract timed out"}
 
     ok_results: list[dict[str, Any]] = []
     failed_results: list[dict[str, Any]] = []
@@ -615,9 +624,9 @@ def handle_exa_contents(
     chunker = HeadingPassageChunker()
     llm = OptionalLLMLayer() if want_summary else None
 
-    def _fetch_one(target_u: str) -> tuple[str, dict[str, Any]]:
+    def _fetch_one(target_u: str) -> dict[str, Any]:
         if not is_safe_retrieval_url(target_u, resolve_dns=True):
-            return target_u, {"error": "Blocked unsafe URL"}
+            return {"error": "Blocked unsafe URL"}
         res = cached_scraper(
             target_u,
             livecrawl=livecrawl,
@@ -627,14 +636,21 @@ def handle_exa_contents(
             max_length=text_max_chars,
             timeout=10.0,
         )
-        return target_u, res if isinstance(res, dict) else {"error": "invalid scrape response"}
+        return res if isinstance(res, dict) else {"error": "invalid scrape response"}
 
     fetched: dict[str, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(url_list))) as pool:
-        futs = [pool.submit(_fetch_one, u) for u in url_list]
-        for f in concurrent.futures.as_completed(futs):
-            u_res, d_res = f.result()
-            fetched[u_res] = d_res
+    completed, errors, timed_out = run_daemon_tasks(
+        [(u, lambda target_u=u: _fetch_one(target_u)) for u in url_list],
+        max_workers=min(5, len(url_list)),
+        timeout=12.5,
+        thread_prefix="exa-contents",
+    )
+    for u_res, d_res in completed:
+        fetched[u_res] = d_res
+    for u_res, exc in errors:
+        fetched[u_res] = {"error": str(exc)}
+    for u_res in timed_out:
+        fetched[u_res] = {"error": "Contents fetch timed out"}
 
     results: list[dict[str, Any]] = []
     statuses: list[dict[str, Any]] = []
@@ -798,7 +814,8 @@ def handle_research(
         mode=mode,
     )
     res["requestId"] = req_id
-    get_telemetry().record_request("/api/research", mode, float(res.get("elapsed_ms") or 0.0), error=False)
+    has_err = bool(res.get("error") or not str(res.get("report") or "").strip())
+    get_telemetry().record_request("/api/research", mode, float(res.get("elapsed_ms") or 0.0), error=has_err)
     return res, 200
 
 

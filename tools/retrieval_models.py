@@ -9,6 +9,7 @@ Defines:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -336,7 +337,9 @@ class SearchExecutionInfo:
         engines = data.get("engines_used")
         elapsed = data.get("elapsed_ms")
         try:
-            elapsed_val = float(elapsed) if elapsed is not None else 0.0
+            elapsed_val = float(elapsed) if elapsed is not None and not isinstance(elapsed, bool) else 0.0
+            if not math.isfinite(elapsed_val):
+                elapsed_val = 0.0
         except (ValueError, TypeError):
             elapsed_val = 0.0
         return cls(

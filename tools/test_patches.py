@@ -2807,6 +2807,7 @@ class TestAiWebuiPatches(unittest.TestCase):
         self.assertIn("claude_code", info["snippets"])
 
         with (
+            mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
             mock.patch.object(
                 webui_next,
                 "_search_in_process",

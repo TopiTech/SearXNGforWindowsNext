@@ -7,6 +7,7 @@ cache hit rates, and per-endpoint stats without external dependencies.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import deque
 from typing import Any
@@ -19,10 +20,12 @@ class TelemetryRegistry:
 
     def __init__(self, max_samples: int = 1000) -> None:
         self._lock = threading.Lock()
-        self._max_samples = max(50, int(max_samples))
+        eff_samples = max_samples if not isinstance(max_samples, bool) else 1000
+        self._max_samples = max(50, eff_samples)
         self._requests_total: dict[tuple[str, str], int] = {}
         self._errors_total: dict[tuple[str, str], int] = {}
         self._latencies: dict[str, deque[float]] = {}
+        self._latency_buckets: dict[str, list[int]] = {}
         self._latency_sum: dict[str, float] = {}
         self._latency_count: dict[str, int] = {}
         self._scrape_outcomes: dict[str, int] = {"success": 0, "error": 0, "cache_hit": 0, "blocked": 0}
@@ -31,7 +34,11 @@ class TelemetryRegistry:
     def record_request(self, endpoint: str, mode: str, elapsed_ms: float, *, error: bool = False) -> None:
         ep = (endpoint or "unknown").strip()
         md = (mode or "default").strip().lower()
-        lat = max(0.0, float(elapsed_ms))
+        try:
+            raw_lat = float(elapsed_ms)
+        except (TypeError, ValueError):
+            raw_lat = 0.0
+        lat = max(0.0, raw_lat) if math.isfinite(raw_lat) else 0.0
         with self._lock:
             key = (ep, md)
             self._requests_total[key] = self._requests_total.get(key, 0) + 1
@@ -42,6 +49,14 @@ class TelemetryRegistry:
                 buf = deque(maxlen=self._max_samples)
                 self._latencies[ep] = buf
             buf.append(lat)
+            buckets = self._latency_buckets.get(ep)
+            if buckets is None:
+                buckets = [0] * (len(self._LATENCY_BUCKETS_MS) + 1)
+                self._latency_buckets[ep] = buckets
+            for idx, bound in enumerate(self._LATENCY_BUCKETS_MS):
+                if lat <= bound:
+                    buckets[idx] += 1
+            buckets[-1] += 1
             self._latency_sum[ep] = self._latency_sum.get(ep, 0.0) + lat
             self._latency_count[ep] = self._latency_count.get(ep, 0) + 1
 
@@ -89,6 +104,11 @@ class TelemetryRegistry:
                 "cache_events": dict(self._cache_events),
             }
 
+    @staticmethod
+    def _escape_prom_label(value: str) -> str:
+        """Escape Prometheus 0.0.4 label values (backslash, double-quote, newline)."""
+        return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
     def to_prometheus(self) -> str:
         """Render metrics in Prometheus text exposition format (0.0.4)."""
         lines: list[str] = [
@@ -97,7 +117,9 @@ class TelemetryRegistry:
         ]
         with self._lock:
             for (ep, md), cnt in sorted(self._requests_total.items()):
-                lines.append(f'searxng_genai_requests_total{{endpoint="{ep}",mode="{md}"}} {cnt}')
+                ep_esc = self._escape_prom_label(ep)
+                md_esc = self._escape_prom_label(md)
+                lines.append(f'searxng_genai_requests_total{{endpoint="{ep_esc}",mode="{md_esc}"}} {cnt}')
 
             lines.extend(
                 [
@@ -106,7 +128,9 @@ class TelemetryRegistry:
                 ]
             )
             for (ep, md), cnt in sorted(self._errors_total.items()):
-                lines.append(f'searxng_genai_errors_total{{endpoint="{ep}",mode="{md}"}} {cnt}')
+                ep_esc = self._escape_prom_label(ep)
+                md_esc = self._escape_prom_label(md)
+                lines.append(f'searxng_genai_errors_total{{endpoint="{ep_esc}",mode="{md_esc}"}} {cnt}')
 
             lines.extend(
                 [
@@ -114,18 +138,19 @@ class TelemetryRegistry:
                     "# TYPE searxng_genai_request_duration_ms histogram",
                 ]
             )
-            for ep, samples in sorted(self._latencies.items()):
-                vals = list(samples)
-                for b in self._LATENCY_BUCKETS_MS:
-                    c = sum(1 for v in vals if v <= b)
-                    lines.append(f'searxng_genai_request_duration_ms_bucket{{endpoint="{ep}",le="{int(b)}"}} {c}')
-                lines.append(f'searxng_genai_request_duration_ms_bucket{{endpoint="{ep}",le="+Inf"}} {len(vals)}')
+            for ep in sorted(self._latency_count.keys()):
+                ep_esc = self._escape_prom_label(ep)
+                total_count = self._latency_count.get(ep, 0)
+                buckets = self._latency_buckets.get(ep)
+                for idx, b in enumerate(self._LATENCY_BUCKETS_MS):
+                    c = buckets[idx] if buckets is not None else 0
+                    lines.append(f'searxng_genai_request_duration_ms_bucket{{endpoint="{ep_esc}",le="{int(b)}"}} {c}')
+                inf_count = buckets[-1] if buckets is not None else total_count
+                lines.append(f'searxng_genai_request_duration_ms_bucket{{endpoint="{ep_esc}",le="+Inf"}} {inf_count}')
                 lines.append(
-                    f'searxng_genai_request_duration_ms_sum{{endpoint="{ep}"}} {self._latency_sum.get(ep, 0.0):.2f}'
+                    f'searxng_genai_request_duration_ms_sum{{endpoint="{ep_esc}"}} {self._latency_sum.get(ep, 0.0):.2f}'
                 )
-                lines.append(
-                    f'searxng_genai_request_duration_ms_count{{endpoint="{ep}"}} {self._latency_count.get(ep, len(vals))}'
-                )
+                lines.append(f'searxng_genai_request_duration_ms_count{{endpoint="{ep_esc}"}} {total_count}')
 
             lines.extend(
                 [
@@ -134,7 +159,8 @@ class TelemetryRegistry:
                 ]
             )
             for k, v in sorted(self._scrape_outcomes.items()):
-                lines.append(f'searxng_genai_scrape_total{{outcome="{k}"}} {v}')
+                k_esc = self._escape_prom_label(k)
+                lines.append(f'searxng_genai_scrape_total{{outcome="{k_esc}"}} {v}')
 
             lines.extend(
                 [
@@ -143,7 +169,8 @@ class TelemetryRegistry:
                 ]
             )
             for k, v in sorted(self._cache_events.items()):
-                lines.append(f'searxng_genai_cache_events_total{{event="{k}"}} {v}')
+                k_esc = self._escape_prom_label(k)
+                lines.append(f'searxng_genai_cache_events_total{{event="{k_esc}"}} {v}')
 
         return "\n".join(lines) + "\n"
 

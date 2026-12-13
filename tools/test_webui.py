@@ -2724,6 +2724,66 @@ console.log(JSON.stringify(normalizeSearchResponse(retrievalSample, 'balanced', 
         self.assertEqual(norm_out["items"][0]["content"], "Fallback snippet")
         self.assertEqual(norm_out["items"][0]["highlights"], ["[Install] Run pip install"])
 
+        # Verify bundle matches _EMBEDDED_AI_WORKSPACE_HTML and formatFetchErrorInfo classifies HTTP vs network errors
+        from webui import bundle as webui_bundle
+
+        self.assertEqual(webui_bundle.build_ai_workspace_html(), webui_next._EMBEDDED_AI_WORKSPACE_HTML)
+        parse_m = re.search(
+            r"(^      function parseJsonResponse\(r\) \{.*?^      \})", js_src, re.MULTILINE | re.DOTALL
+        )
+        fmt_err_m = re.search(
+            r"(^      function formatFetchErrorInfo\(err, httpLabel, netLabel\) \{.*?^      \})",
+            js_src,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(parse_m)
+        self.assertIsNotNone(fmt_err_m)
+        assert parse_m and fmt_err_m
+        err_script = (
+            parse_m.group(1)
+            + "\n"
+            + fmt_err_m.group(1)
+            + """
+Promise.all([
+  parseJsonResponse({ ok: false, status: 400, text: async () => JSON.stringify({ error: 'SSRF blocked' }) })
+    .catch((e) => formatFetchErrorInfo(e, '抽出エラー', '通信エラー')),
+  Promise.resolve(formatFetchErrorInfo(new TypeError('Failed to fetch'), '抽出エラー', '通信エラー'))
+]).then(([httpRes, netRes]) => console.log(JSON.stringify({ httpRes, netRes })));
+"""
+        )
+        proc_err = subprocess.run(
+            [node_bin, "-e", err_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        err_out = json.loads(proc_err.stdout)
+        self.assertTrue(err_out["httpRes"]["isHttp"])
+        self.assertEqual(err_out["httpRes"]["heading"], "抽出エラー")
+        self.assertEqual(err_out["httpRes"]["message"], "SSRF blocked")
+        self.assertFalse(err_out["netRes"]["isHttp"])
+        self.assertEqual(err_out["netRes"]["heading"], "通信エラー")
+
+        # Verify _scrape_url_direct static check passes resolve_dns=False when supported by 2-arg host blocker
+        seen_resolve_dns: list[bool | None] = []
+
+        def _fake_blocked_host(host: str, *, resolve_dns: bool = True) -> bool:
+            _ = host
+            seen_resolve_dns.append(resolve_dns)
+            return True
+
+        fake_webapp = types.SimpleNamespace(
+            _normalize_scrape_host=lambda h: str(h or "").strip().lower(),
+            _is_blocked_scrape_host=_fake_blocked_host,
+            pinned_dns=MagicMock(),
+            BlockedScrapeHostError=ValueError,
+        )
+        blocked_res = webui_next._scrape_url_direct(fake_webapp, "https://example.org/test")
+        self.assertEqual(seen_resolve_dns, [False])
+        self.assertEqual(blocked_res.get("error_code"), "blocked")
+
     def test_deep_search_never_forces_disabled_google_and_autocompleter_avoids_google_fallback(self) -> None:
         """Deep Search without explicit `engines` must respect disabled engines and autocomplete avoids Google."""
         recorded_forms: list[dict[str, str]] = []
@@ -2944,9 +3004,11 @@ class TestCleanCachePreservesTrackedFiles(unittest.TestCase):
             git("add", os.path.relpath(tracked_po, tmp), os.path.relpath(tracked_map, tmp))
             git("commit", "-qm", "init")
 
+            ps_env = {**os.environ, "POWERSHELL_UPDATECHECK": "Off", "POWERSHELL_TELEMETRY_OPTOUT": "1"}
             proc = subprocess.run(
                 [
                     pwsh_bin,
+                    "-NonInteractive",
                     "-NoProfile",
                     "-ExecutionPolicy",
                     "Bypass",
@@ -2954,6 +3016,8 @@ class TestCleanCachePreservesTrackedFiles(unittest.TestCase):
                     os.path.join(tools_dir, "clean-cache.ps1"),
                 ],
                 cwd=tmp,
+                stdin=subprocess.DEVNULL,
+                env=ps_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

@@ -123,6 +123,25 @@ def sanitize_json_value(val: Any) -> Any:
     return val
 
 
+def _build_api_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build standard headers plus optional Bearer auth when ``SEARXNG_API_KEY(S)`` is set."""
+    headers = dict(DEFAULT_HEADERS)
+    if extra:
+        headers.update(extra)
+    api_key = (os.environ.get("SEARXNG_API_KEY") or "").strip()
+    if not api_key:
+        raw_keys = (os.environ.get("SEARXNG_API_KEYS") or "").strip()
+        if raw_keys:
+            for part in raw_keys.split(","):
+                cand = part.strip()
+                if cand:
+                    api_key = cand
+                    break
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
 def dump_json_safe(data: Any, *, indent: int | None = None) -> str:
     """Serialize *data* to RFC 8259 JSON without NaN/Infinity literals."""
     return json.dumps(sanitize_json_value(data), ensure_ascii=False, indent=indent, allow_nan=False)
@@ -411,7 +430,7 @@ def scrape(
     try:
         req = urllib.request.Request(
             scrape_url,
-            headers=DEFAULT_HEADERS,
+            headers=_build_api_headers(),
         )
         with urllib.request.urlopen(req, timeout=t) as resp:
             raw_bytes = _read_limited(resp, _MAX_RESPONSE_BYTES)
@@ -811,11 +830,7 @@ def _post_local_json(
 
     t = _resolve_timeout(timeout)
     url = f"{target_base}{endpoint_path}"
-    headers = dict(DEFAULT_HEADERS)
-    headers["Content-Type"] = "application/json"
-    api_key = (os.environ.get("SEARXNG_API_KEY") or "").strip()
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    headers = _build_api_headers({"Content-Type": "application/json"})
 
     # dump_json_safe() also replaces NaN/Infinity so this client can never put an
     # RFC 8259-invalid body on the wire, matching what it accepts from the server.
@@ -849,7 +864,7 @@ def extract_urls(
 ) -> dict[str, Any]:
     """Extract clean Markdown/text from one or more URLs via ``/tavily/extract``."""
     url_list = [urls] if isinstance(urls, str) else list(urls)
-    clean_urls = [str(u).strip() for u in url_list if u and str(u).strip()]
+    clean_urls = [cleaned for u in url_list if (cleaned := (u.strip() if isinstance(u, str) else str(u).strip()))]
     if not clean_urls:
         return {"results": [], "failed_results": [], "error": "No URLs provided"}
     payload: dict[str, Any] = {

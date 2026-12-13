@@ -140,6 +140,13 @@
         return fetch(url, options).then(parseJsonResponse);
       }
 
+      function formatFetchErrorInfo(err, httpLabel, netLabel) {
+        var isHttp = Boolean(err && typeof err.status === 'number');
+        var heading = isHttp ? httpLabel : (netLabel || '通信エラー');
+        var message = (err && err.message) ? String(err.message) : String(err || 'Unknown error');
+        return { isHttp: isHttp, heading: heading, message: message };
+      }
+
       function safeGetStorage(key, fallback) {
         try {
           var val = localStorage.getItem(key);
@@ -1209,7 +1216,8 @@
                 delete drawer.dataset.loading;
                 scrapeBtn.disabled = false;
                 drawer.dataset.failed = '1';
-                drawer.innerHTML = icon('alert') + ' 通信エラー: ' + escapeHtml(e && e.message ? e.message : e);
+                var errInfo = formatFetchErrorInfo(e, '抽出失敗', '通信エラー');
+                drawer.innerHTML = icon('alert') + ' ' + errInfo.heading + ': ' + escapeHtml(errInfo.message);
               });
           });
 
@@ -1379,7 +1387,8 @@
             container.setAttribute('aria-busy', 'false');
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 通信エラー</h2><p>' + escapeHtml(err) + '</p></div>';
+            var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
+            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
           });
       }
 
@@ -1768,7 +1777,8 @@
                 delete d.dataset.loading;
                 scrapeBtn.disabled = false;
                 d.dataset.failed = '1';
-                d.innerHTML = icon('alert') + ' 抽出エラー: ' + escapeHtml(e && e.message ? e.message : e);
+                var errInfo = formatFetchErrorInfo(e, '抽出エラー', '通信エラー');
+                d.innerHTML = icon('alert') + ' ' + errInfo.heading + ': ' + escapeHtml(errInfo.message);
               });
           });
 
@@ -1884,7 +1894,8 @@
             if (ansContainer) ansContainer.innerHTML = '';
             var pagBar = document.getElementById('classic-pagination-bar');
             if (pagBar) pagBar.style.display = 'none';
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 通信エラー</h2><p>' + escapeHtml(err) + '</p></div>';
+            var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
+            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
           });
       }
 
@@ -2023,7 +2034,8 @@
             var oldBar = document.querySelector('.telemetry-bar:not(#telemetry-bar)');
             if (oldBar) oldBar.remove();
             container.setAttribute('aria-busy', 'false');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 通信エラー</h2><p>' + escapeHtml(err) + '</p></div>';
+            var errInfo = formatFetchErrorInfo(err, '抽出エラー', '通信エラー');
+            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
           });
       }
 

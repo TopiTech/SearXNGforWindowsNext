@@ -452,13 +452,16 @@ def extract_html_content(
 # =========================================================================
 
 
+_MAX_PDF_STREAM_BYTES = 8 * 1024 * 1024
+
+
 def is_pdf_payload(data: bytes | str, content_type: str = "", url: str = "") -> bool:
     """Detect whether a fetched payload is a PDF document."""
     ct = (content_type or "").lower()
     if "application/pdf" in ct or "application/x-pdf" in ct:
         return True
-    if isinstance(data, (bytes, bytearray)) and bytes(data[:8]).lstrip().startswith(b"%PDF-"):
-        return True
+    if isinstance(data, (bytes, bytearray)):
+        return data[:8].lstrip().startswith(b"%PDF-")
     if isinstance(data, str) and data[:8].lstrip().startswith("%PDF-"):
         return True
     path_low = url.split("?", 1)[0].split("#", 1)[0].lower()
@@ -506,10 +509,10 @@ def _extract_pdf_text_stdlib(data: bytes, max_chars: int) -> str:
     # Find stream ... endstream blocks
     for m in re.finditer(rb"stream\r?\n(.*?)\r?\n?endstream", data, re.DOTALL):
         stream_bytes = m.group(1)
-        decoded = stream_bytes
+        decoded = stream_bytes[:_MAX_PDF_STREAM_BYTES]
         if b"BT" not in stream_bytes:
             with contextlib.suppress(zlib.error):
-                decoded = zlib.decompress(stream_bytes)
+                decoded = zlib.decompressobj().decompress(stream_bytes, _MAX_PDF_STREAM_BYTES)
         if b"BT" not in decoded and b"Tj" not in decoded and b"TJ" not in decoded:
             continue
         # Extract literal strings before Tj / TJ operators
@@ -559,19 +562,24 @@ def extract_pdf_text(data: bytes, *, max_chars: int = 100_000) -> str:
     with contextlib.suppress(ImportError, Exception):
         fitz_mod = importlib.import_module("fitz")
         doc = fitz_mod.open(stream=data, filetype="pdf")
-        pages_out = []
-        total_len = 0
-        for idx, page in enumerate(doc, start=1):
-            p_txt = (page.get_text("text") or "").strip()
-            if p_txt:
-                section = f"## Page {idx}\n\n{p_txt}"
-                pages_out.append(section)
-                total_len += len(section)
-                if total_len >= max_chars:
-                    break
-        joined = "\n\n".join(pages_out).strip()
-        if joined:
-            return joined[:max_chars]
+        try:
+            pages_out = []
+            total_len = 0
+            for idx, page in enumerate(doc, start=1):
+                p_txt = (page.get_text("text") or "").strip()
+                if p_txt:
+                    section = f"## Page {idx}\n\n{p_txt}"
+                    pages_out.append(section)
+                    total_len += len(section)
+                    if total_len >= max_chars:
+                        break
+            joined = "\n\n".join(pages_out).strip()
+            if joined:
+                return joined[:max_chars]
+        finally:
+            close_fn = getattr(doc, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     # 3. Zero-dependency stdlib fallback
     return _extract_pdf_text_stdlib(data, max_chars=max_chars)
@@ -611,19 +619,22 @@ def render_js_page_if_needed(url: str, *, timeout_sec: float = 8.0) -> str:
             browser = p.chromium.launch(headless=True)
             try:
                 context = browser.new_context(ignore_https_errors=False)
-                page = context.new_page()
+                try:
+                    page = context.new_page()
 
-                def _route_guard(route: Any) -> None:
-                    req_url = str(getattr(route.request, "url", "") or "")
-                    if is_safe_retrieval_url(req_url, resolve_dns=True):
-                        route.continue_()
-                    else:
-                        route.abort()
+                    def _route_guard(route: Any) -> None:
+                        req_url = str(getattr(route.request, "url", "") or "")
+                        if is_safe_retrieval_url(req_url, resolve_dns=True):
+                            route.continue_()
+                        else:
+                            route.abort()
 
-                page.route("**/*", _route_guard)
-                page.goto(url, wait_until="networkidle", timeout=int(max(1000, timeout_sec * 1000)))
-                html_out = page.content()
-                return str(html_out or "")
+                    page.route("**/*", _route_guard)
+                    page.goto(url, wait_until="networkidle", timeout=int(max(1000, timeout_sec * 1000)))
+                    html_out = page.content()
+                    return str(html_out or "")
+                finally:
+                    context.close()
             finally:
                 browser.close()
     except Exception:  # noqa: BLE001

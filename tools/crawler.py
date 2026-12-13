@@ -11,8 +11,8 @@ Every URL visited or returned is strictly validated with ``is_safe_retrieval_url
 
 from __future__ import annotations
 
-import concurrent.futures
 import contextlib
+import math
 import re
 import time
 import urllib.parse
@@ -20,7 +20,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from callable_compat import call_with_supported_kwargs
+from callable_compat import call_with_supported_kwargs, run_daemon_tasks
 from content_extractor import (
     compute_simhash,
     extract_html_content,
@@ -32,12 +32,34 @@ from lexical_rerank import MultilingualTokenizer
 from passage_chunker import HeadingPassageChunker, SecurityScanner
 from retrieval_models import RetrievalResponse, RetrievalResultItem
 from retrieval_service import RetrievalService
-from semantic_rerank import SemanticReranker
+from semantic_rerank import get_shared_semantic_reranker
 from url_normalizer import extract_domain, is_safe_retrieval_url, normalize_domain_list, normalize_url
 
 _MAX_SAFE_LIMIT = 100
 _MAX_CRAWL_PAGES = 30
 _MAX_DEPTH_CAP = 3
+
+
+def _coerce_bounded_int(raw: Any, *, default: int, minimum: int, maximum: int) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        parsed = raw if isinstance(raw, int) else int(float(str(raw).strip()))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(minimum, min(parsed, maximum))
+
+
+def _coerce_bounded_float(raw: Any, *, default: float, minimum: float, maximum: float) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        parsed = float(raw) if isinstance(raw, (int, float)) else float(str(raw).strip())
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return max(minimum, min(parsed, maximum))
 
 
 def _compile_path_patterns(raw_patterns: list[str] | str | None) -> list[re.Pattern[str]]:
@@ -46,7 +68,7 @@ def _compile_path_patterns(raw_patterns: list[str] | str | None) -> list[re.Patt
     items = [raw_patterns] if isinstance(raw_patterns, str) else list(raw_patterns)
     compiled: list[re.Pattern[str]] = []
     for pat in items[:20]:
-        s = str(pat or "").strip()
+        s = (pat if isinstance(pat, str) else str(pat)).strip()
         if not s or len(s) > 200:
             continue
         with contextlib.suppress(re.error):
@@ -131,10 +153,10 @@ def map_site(
             "response_time": 0.0,
         }
 
-    eff_depth = max(1, min(int(max_depth), _MAX_DEPTH_CAP))
-    eff_breadth = max(1, min(int(max_breadth), 50))
-    eff_limit = max(1, min(int(limit), _MAX_SAFE_LIMIT))
-    eff_timeout = max(1.0, min(float(timeout), 45.0))
+    eff_depth = _coerce_bounded_int(max_depth, default=1, minimum=1, maximum=_MAX_DEPTH_CAP)
+    eff_breadth = _coerce_bounded_int(max_breadth, default=15, minimum=1, maximum=50)
+    eff_limit = _coerce_bounded_int(limit, default=30, minimum=1, maximum=_MAX_SAFE_LIMIT)
+    eff_timeout = _coerce_bounded_float(timeout, default=15.0, minimum=1.0, maximum=45.0)
     deadline = time.monotonic() + eff_timeout
 
     seed_norm = normalize_url(clean_seed) or clean_seed
@@ -236,7 +258,7 @@ def map_site(
 
     links_list = list(discovered.values())
     if instructions and instructions.strip() and len(links_list) > 1:
-        reranker = SemanticReranker()
+        reranker = get_shared_semantic_reranker()
         scores = reranker.score_texts(instructions, [item["url"] for item in links_list])
         for item, sc in zip(links_list, scores, strict=True):
             item["score"] = round(0.4 * item["score"] + 0.6 * sc, 4)
@@ -271,8 +293,8 @@ def crawl_site(
 ) -> dict[str, Any]:
     """Crawl a site bounded by depth/limit/deadline, returning cleaned Markdown & passages."""
     t0 = time.perf_counter()
-    eff_limit = max(1, min(int(limit), _MAX_CRAWL_PAGES))
-    eff_timeout = max(2.0, min(float(timeout), 60.0))
+    eff_limit = _coerce_bounded_int(limit, default=10, minimum=1, maximum=_MAX_CRAWL_PAGES)
+    eff_timeout = _coerce_bounded_float(timeout, default=20.0, minimum=2.0, maximum=60.0)
     deadline = time.monotonic() + eff_timeout
 
     mapped = map_site(
@@ -324,30 +346,31 @@ def crawl_site(
     if missing_urls and time.monotonic() < deadline:
         rem = max(0.5, deadline - time.monotonic())
 
-        def _scrape_one(target_u: str) -> tuple[str, dict[str, Any]]:
-            try:
+        def _make_scrape_task(target_u: str) -> Callable[[], dict[str, Any]]:
+            def _run() -> dict[str, Any]:
                 res = call_with_supported_kwargs(
                     scrape_func,
                     target_u,
                     max_length=max_length,
                     timeout=min(8.0, rem),
                 )
-                return target_u, res if isinstance(res, dict) else {"error": "invalid scrape response"}
-            except Exception as exc:  # noqa: BLE001
-                return target_u, {"error": str(exc)}
+                return res if isinstance(res, dict) else {"error": "invalid scrape response"}
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(missing_urls))) as pool:
-            futs = [pool.submit(_scrape_one, u) for u in missing_urls]
-            done, not_done = concurrent.futures.wait(futs, timeout=rem)
-            for f in done:
-                with contextlib.suppress(Exception):
-                    u_res, p_res = f.result()
-                    prefetched[u_res] = p_res
-            for f in not_done:
-                f.cancel()
+            return _run
+
+        completed, errors, _timed_out = run_daemon_tasks(
+            [(u, _make_scrape_task(u)) for u in missing_urls],
+            max_workers=min(4, len(missing_urls)),
+            timeout=rem,
+            thread_prefix="crawl-scrape",
+        )
+        for u_res, p_res in completed:
+            prefetched[u_res] = p_res
+        for u_res, exc in errors:
+            prefetched[u_res] = {"error": str(exc)}
 
     chunker = HeadingPassageChunker()
-    reranker = SemanticReranker()
+    reranker = get_shared_semantic_reranker()
     seen_hashes: list[int] = []
     crawled_results: list[dict[str, Any]] = []
 
@@ -467,10 +490,11 @@ def find_similar(
         eff_exc.append(seed_dom)
 
     svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
+    eff_num_results = _coerce_bounded_int(num_results, default=8, minimum=1, maximum=50)
     resp = svc.search(
         query=seed_query,
         mode="balanced",
-        count=max(1, min(int(num_results) + 2, 25)),
+        count=max(1, min(eff_num_results + 2, 25)),
         include_domains=include_domains,
         exclude_domains=eff_exc or None,
         start_date=start_published_date,
@@ -483,14 +507,14 @@ def find_similar(
     seed_ref = f"{seed_title}\n{seed_body[:1500]}".strip() or seed_query
     filtered: list[RetrievalResultItem] = [r for r in resp.results if normalize_url(r.url) != seed_norm]
     if filtered:
-        reranker = SemanticReranker()
+        reranker = get_shared_semantic_reranker()
         cand_texts = [f"{r.title}\n{r.snippet}\n{r.raw_content[:1200]}" for r in filtered]
         sim_scores = reranker.score_texts(seed_ref, cand_texts)
         for item, sim in zip(filtered, sim_scores, strict=True):
             item.score = round(0.5 * item.score + 0.5 * sim, 4)
         filtered.sort(key=lambda x: x.score, reverse=True)
 
-    capped = filtered[: max(1, min(int(num_results), 50))]
+    capped = filtered[:eff_num_results]
     for idx, item in enumerate(capped, start=1):
         item.id = f"src_{idx:02d}"
     resp.results = capped

@@ -26,7 +26,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from cross_encoder_rerank import CrossEncoderReranker
+from cross_encoder_rerank import CrossEncoderConfig, CrossEncoderReranker
 from cross_encoder_rerank import config_from_env as cross_encoder_env_config
 from lexical_rerank import MultilingualTokenizer
 from rank_fusion import ScoreComponents
@@ -430,3 +430,22 @@ def apply_mmr_diversity(
         remaining.remove(best_idx)
 
     return [items[i] for i in selected_indices]
+
+
+_SHARED_RERANKER_LOCK = threading.Lock()
+_SHARED_RERANKER_CACHE: dict[tuple[SemanticConfig, CrossEncoderConfig], SemanticReranker] = {}
+
+
+def get_shared_semantic_reranker() -> SemanticReranker:
+    """Return a shared SemanticReranker instance cached per active environment config."""
+    sem_cfg = semantic_config_from_env()
+    ce_cfg = cross_encoder_env_config()
+    key = (sem_cfg, ce_cfg)
+    with _SHARED_RERANKER_LOCK:
+        inst = _SHARED_RERANKER_CACHE.get(key)
+        if inst is None:
+            if len(_SHARED_RERANKER_CACHE) >= 8:
+                _SHARED_RERANKER_CACHE.clear()
+            inst = SemanticReranker(config=sem_cfg, cross_encoder=CrossEncoderReranker(ce_cfg))
+            _SHARED_RERANKER_CACHE[key] = inst
+        return inst

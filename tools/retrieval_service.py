@@ -24,7 +24,7 @@ from concurrent.futures import Future
 from datetime import UTC, datetime
 from typing import Any
 
-from callable_compat import call_with_supported_kwargs
+from callable_compat import call_with_supported_kwargs, run_daemon_tasks
 from content_extractor import extract_html_content, parse_iso_datetime
 from cross_encoder_rerank import CrossEncoderReranker
 from deduplication import ResultDeduplicator, deduplicate_scraped_mirrors
@@ -157,8 +157,8 @@ class RetrievalService:
         cats = str(kwargs.get("categories") or "")
         engs = str(kwargs.get("engines") or "")
         tr = str(kwargs.get("time_range") or "")
-        pageno = int(kwargs.get("pageno") or 1)
-        count = int(kwargs.get("count") or 15)
+        pageno = self._safe_int(kwargs.get("pageno"), default=1, minimum=1)
+        count = self._safe_int(kwargs.get("count"), default=15, minimum=1, maximum=100)
 
         cache_key = ""
         use_cache = self.cache is not None and self.cache.enabled and livecrawl != "always"
@@ -196,7 +196,7 @@ class RetrievalService:
                 count=min(count, 10),
                 time_range=tr,
                 country=country,
-                timeout=min(4.0, float(kwargs.get("timeout") or 4.0)),
+                timeout=min(4.0, self._safe_float(kwargs.get("timeout"), default=4.0, minimum=0.1)),
             )
             if official_hits:
                 existing_list = list(raw_res.get("results") or [])
@@ -609,6 +609,32 @@ class RetrievalService:
         return out_futures
 
     @staticmethod
+    def _safe_int(value: Any, *, default: int, minimum: int, maximum: int | None = None) -> int:
+        if isinstance(value, bool) or value is None:
+            return default
+        try:
+            parsed = value if isinstance(value, int) else int(float(str(value).strip()))
+        except (ValueError, TypeError, OverflowError):
+            return default
+        if maximum is not None:
+            return max(minimum, min(parsed, maximum))
+        return max(minimum, parsed)
+
+    @staticmethod
+    def _safe_float(value: Any, *, default: float, minimum: float, maximum: float | None = None) -> float:
+        if isinstance(value, bool) or value is None:
+            return default
+        try:
+            parsed = float(value) if isinstance(value, (int, float)) else float(str(value).strip())
+        except (ValueError, TypeError, OverflowError):
+            return default
+        if not math.isfinite(parsed):
+            return default
+        if maximum is not None:
+            return max(minimum, min(parsed, maximum))
+        return max(minimum, parsed)
+
+    @staticmethod
     def _coerce_pub_date(raw_pub_date: Any) -> str | None:
         if isinstance(raw_pub_date, bool) or raw_pub_date is None:
             return None
@@ -796,7 +822,14 @@ class RetrievalService:
             except (ValueError, TypeError, OverflowError):
                 eff_pageno = 1
 
-        max_age_sec = max(0.0, float(max_age_hours) * 3600.0) if max_age_hours is not None else None
+        max_age_sec: float | None = None
+        if max_age_hours is not None and not isinstance(max_age_hours, bool):
+            try:
+                mh = float(max_age_hours)
+                if math.isfinite(mh):
+                    max_age_sec = max(0.0, mh * 3600.0)
+            except (ValueError, TypeError, OverflowError):
+                max_age_sec = None
         norm_livecrawl = (livecrawl or "preferred").strip().lower()
         if norm_livecrawl not in ("never", "fallback", "preferred", "always"):
             norm_livecrawl = "preferred"
@@ -919,34 +952,35 @@ class RetrievalService:
                         _ingest_run_response(q_tail, tail_res)
                     else:
                         max_w = max(1, min(len(tail_queries), budget.max_concurrency))
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
-                            fut_to_q = {
-                                pool.submit(
-                                    self._fetch_query_results_cached,
-                                    max_age_sec=max_age_sec,
-                                    livecrawl=norm_livecrawl,
-                                    country=country,
-                                    **_build_search_args(q_tail, remaining_s),
-                                ): q_tail
-                                for q_tail in tail_queries
-                            }
-                            done_futs, not_done_futs = concurrent.futures.wait(
-                                fut_to_q.keys(), timeout=max(0.05, remaining_s)
+
+                        def _make_tail_task(q_exec: str, search_args: dict[str, Any]) -> Callable[[], dict[str, Any]]:
+                            return lambda: self._fetch_query_results_cached(
+                                max_age_sec=max_age_sec,
+                                livecrawl=norm_livecrawl,
+                                country=country,
+                                **search_args,
                             )
-                            # Preserve deterministic order
-                            for fut, q_tail in fut_to_q.items():
-                                if fut in done_futs:
-                                    executed_queries.append(q_tail)
-                                    try:
-                                        _ingest_run_response(q_tail, fut.result())
-                                    except Exception as exc:  # noqa: BLE001
-                                        warnings_list.append(f"Query '{q_tail}' error: {exc}")
-                                        is_partial = True
-                            if not_done_futs:
-                                is_partial = True
-                                warnings_list.append("Request deadline reached while executing expanded queries.")
-                                for nf in not_done_futs:
-                                    nf.cancel()
+
+                        tail_tasks = [
+                            (q_tail, _make_tail_task(q_tail, _build_search_args(q_tail, remaining_s)))
+                            for q_tail in tail_queries
+                        ]
+                        completed_runs, failed_runs, timed_out_runs = run_daemon_tasks(
+                            tail_tasks,
+                            max_workers=max_w,
+                            timeout=max(0.05, remaining_s),
+                            thread_prefix="retrieval-query",
+                        )
+                        for q_tail, res in completed_runs:
+                            executed_queries.append(q_tail)
+                            _ingest_run_response(q_tail, res)
+                        for q_tail, exc in failed_runs:
+                            executed_queries.append(q_tail)
+                            warnings_list.append(f"Query '{q_tail}' error: {exc}")
+                            is_partial = True
+                        if timed_out_runs:
+                            is_partial = True
+                            warnings_list.append("Request deadline reached while executing expanded queries.")
 
         # 4. Domain & Text Constraint Filtering
         def _filter_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -978,7 +1012,8 @@ class RetrievalService:
         ranking_query = processed_q.clean_no_quotes or processed_q.clean_text
         remaining_s = deadline_at - time.perf_counter()
         if budget.max_search_rounds >= 2 and remaining_s > 2.5 and (count is None or count != 0):
-            need_round2 = len(fused_items) < max(3, int(count or 5))
+            eff_count_r2 = self._safe_int(count, default=5, minimum=1, maximum=100)
+            need_round2 = len(fused_items) < max(3, eff_count_r2)
             if not need_round2 and fused_items:
                 # Check if top-3 snippets cover key query tokens
                 q_toks = set(MultilingualTokenizer.tokenize(ranking_query))
@@ -1136,29 +1171,23 @@ class RetrievalService:
         # Post-scrape filtering: start_date / end_date / include_text / exclude_text
         start_dt = parse_iso_datetime(start_date) if start_date else None
         end_dt = parse_iso_datetime(end_date) if end_date else None
-        inc_phrases = [
-            str(p).strip().lower()
-            for p in ([include_text] if isinstance(include_text, str) else (include_text or []))
-            if str(p).strip()
-        ]
-        exc_phrases = [
-            str(p).strip().lower()
-            for p in ([exclude_text] if isinstance(exclude_text, str) else (exclude_text or []))
-            if str(p).strip()
-        ]
+        inc_raw = [include_text] if isinstance(include_text, str) else list(include_text or [])
+        exc_raw = [exclude_text] if isinstance(exclude_text, str) else list(exclude_text or [])
+        inc_phrases = [p.strip().lower() for p in inc_raw if isinstance(p, str) and p.strip()]
+        exc_phrases = [p.strip().lower() for p in exc_raw if isinstance(p, str) and p.strip()]
 
         # Resolve effective char & passage budgets (supporting max_tokens & chunks_per_source)
         max_chars_cap = budget.max_total_chars
-        if max_tokens is not None and isinstance(max_tokens, int) and max_tokens > 0:
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
             max_chars_cap = min(max_chars_cap, max(400, int(max_tokens * 3.5)))
 
         per_page_passages = budget.max_passages_per_page
-        if chunks_per_source is not None and isinstance(chunks_per_source, int) and chunks_per_source > 0:
+        if isinstance(chunks_per_source, int) and not isinstance(chunks_per_source, bool) and chunks_per_source > 0:
             per_page_passages = min(8, chunks_per_source)
 
         # Build RetrievalResultItems (enforcing total passage and character budgets)
         final_result_items: list[RetrievalResultItem] = []
-        if max_tokens is not None and isinstance(max_tokens, int) and max_tokens > 0:
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
             total_passages_budget = max(budget.max_total_passages, per_page_passages * len(selected_candidates))
         else:
             total_passages_budget = budget.max_total_passages
@@ -1317,9 +1346,9 @@ class RetrievalService:
             infoboxes=infoboxes,
             images=collected_images if include_images else [],
             cache_hit=any_cache_hit,
-            include_raw_content=bool(include_raw_content),
-            include_images=bool(include_images),
-            include_favicon=bool(include_favicon),
+            include_raw_content=include_raw_content,
+            include_images=include_images,
+            include_favicon=include_favicon,
         )
         self._enforce_max_response_bytes(response, budget.max_response_bytes)
         telemetry.record_request("/api/retrieval", norm_mode, response.elapsed_ms, error=response.partial)

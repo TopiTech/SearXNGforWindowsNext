@@ -94,7 +94,7 @@ class RetrievalCache:
         max_page_entries: int = DEFAULT_MAX_PAGE_ENTRIES,
         enabled: bool | None = None,
     ) -> None:
-        self.enabled = _env_bool("SEARXNG_CACHE_ENABLED", True) if enabled is None else bool(enabled)
+        self.enabled = _env_bool("SEARXNG_CACHE_ENABLED", True) if enabled is None else enabled
         self.search_ttl_sec = (
             _env_float("SEARXNG_SEARCH_CACHE_TTL", DEFAULT_SEARCH_TTL_SEC)
             if search_ttl_sec is None
@@ -105,8 +105,10 @@ class RetrievalCache:
             if scrape_ttl_sec is None
             else max(0.0, float(scrape_ttl_sec))
         )
-        self.max_search_entries = max(100, int(max_search_entries))
-        self.max_page_entries = max(100, int(max_page_entries))
+        eff_max_s = max_search_entries if not isinstance(max_search_entries, bool) else DEFAULT_MAX_SEARCH_ENTRIES
+        eff_max_p = max_page_entries if not isinstance(max_page_entries, bool) else DEFAULT_MAX_PAGE_ENTRIES
+        self.max_search_entries = max(100, eff_max_s)
+        self.max_page_entries = max(100, eff_max_p)
         self.db_path = db_path or _default_cache_db_path()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
@@ -115,6 +117,8 @@ class RetrievalCache:
         self._hits_page = 0
         self._misses_page = 0
         self._revalidations_304 = 0
+        self._pending_search_touch: dict[str, float] = {}
+        self._pending_page_touch: dict[str, float] = {}
 
         if self.enabled:
             self._init_db()
@@ -226,8 +230,8 @@ class RetrievalCache:
                 "cat": ",".join(sorted(c.strip().lower() for c in categories.split(",") if c.strip())),
                 "eng": ",".join(sorted(e.strip().lower() for e in engines.split(",") if e.strip())),
                 "tr": time_range.strip().lower(),
-                "p": int(pageno),
-                "c": int(count),
+                "p": pageno,
+                "c": count,
                 "co": country.strip().lower(),
             },
             sort_keys=True,
@@ -268,20 +272,21 @@ class RetrievalCache:
                 self._bump("_misses_search")
                 return None
 
-            with contextlib.suppress(sqlite3.Error):
-                self._conn.execute(
-                    "UPDATE search_cache SET last_accessed = ? WHERE cache_key = ?",
-                    (now, cache_key),
-                )
-                self._conn.commit()
-            self._bump("_hits_search")
+            # Buffer last_accessed updates to avoid synchronous SQLite commits on every read hit
+            self._pending_search_touch[cache_key] = now
+            if len(self._pending_search_touch) >= 64:
+                with contextlib.suppress(sqlite3.Error):
+                    self._flush_pending_touches("search_cache")
+                    self._conn.commit()
             try:
                 data = json.loads(payload_json)
-                if isinstance(data, dict):
-                    data["_cache_hit"] = True
-                return data
             except (json.JSONDecodeError, TypeError):
+                self._bump("_misses_search")
                 return None
+            if isinstance(data, dict):
+                data["_cache_hit"] = True
+            self._bump("_hits_search")
+            return data
 
     def put_search(self, cache_key: str, query: str, payload: dict[str, Any], ttl_sec: float | None = None) -> None:
         """Store search results in Layer 1 cache if valid and non-error."""
@@ -306,6 +311,7 @@ class RetrievalCache:
 
         with self._lock:
             try:
+                self._flush_pending_touches("search_cache")
                 self._conn.execute(
                     """
                     INSERT OR REPLACE INTO search_cache
@@ -314,6 +320,7 @@ class RetrievalCache:
                     """,
                     (cache_key, query[:500], encoded, now, now + ttl, now),
                 )
+                self._pending_search_touch.pop(cache_key, None)
                 self._evict_if_needed("search_cache", self.max_search_entries)
                 self._conn.commit()
             except sqlite3.Error:
@@ -390,12 +397,11 @@ class RetrievalCache:
                         meta = parsed_meta
 
             if not is_stale:
-                with contextlib.suppress(sqlite3.Error):
-                    self._conn.execute(
-                        "UPDATE page_cache SET last_accessed = ? WHERE url_key = ?",
-                        (now, url_key),
-                    )
-                    self._conn.commit()
+                self._pending_page_touch[url_key] = now
+                if len(self._pending_page_touch) >= 64:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._flush_pending_touches("page_cache")
+                        self._conn.commit()
                 self._bump("_hits_page")
 
             return CachedPage(
@@ -444,6 +450,7 @@ class RetrievalCache:
 
         with self._lock:
             try:
+                self._flush_pending_touches("page_cache")
                 self._conn.execute(
                     """
                     INSERT OR REPLACE INTO page_cache
@@ -467,6 +474,7 @@ class RetrievalCache:
                         now,
                     ),
                 )
+                self._pending_page_touch.pop(url_key, None)
                 self._evict_if_needed("page_cache", self.max_page_entries)
                 self._conn.commit()
             except sqlite3.Error:
@@ -574,9 +582,36 @@ class RetrievalCache:
             weights[str(eng)] = round(max(0.4, min(1.4, w)), 3)
         return weights
 
+    def _flush_pending_touches(self, table: str) -> None:
+        if self._conn is None:
+            return
+        pending = self._pending_search_touch if table == "search_cache" else self._pending_page_touch
+        if not pending:
+            return
+        key_col = "cache_key" if table == "search_cache" else "url_key"
+        rows = [(ts, key) for key, ts in pending.items()]
+        pending.clear()
+        with contextlib.suppress(sqlite3.Error):
+            self._conn.executemany(f"UPDATE {table} SET last_accessed = ? WHERE {key_col} = ?", rows)
+
+    def invalidate_search(self) -> int:
+        """Clear cached search results while leaving scraped page cache and engine stats intact."""
+        if self._conn is None:
+            return 0
+        with self._lock:
+            try:
+                cnt = int(self._conn.execute("SELECT COUNT(*) FROM search_cache").fetchone()[0])
+                self._conn.execute("DELETE FROM search_cache")
+                self._pending_search_touch.clear()
+                self._conn.commit()
+                return cnt
+            except sqlite3.Error:
+                return 0
+
     def _evict_if_needed(self, table: str, max_entries: int) -> None:
         if self._conn is None:
             return
+        self._flush_pending_touches(table)
         now = time.time()
         self._conn.execute(f"DELETE FROM {table} WHERE expires_at < ?", (now,))
         cnt_row = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
@@ -600,6 +635,8 @@ class RetrievalCache:
                 p_cnt = int(self._conn.execute("SELECT COUNT(*) FROM page_cache").fetchone()[0])
                 self._conn.execute("DELETE FROM search_cache")
                 self._conn.execute("DELETE FROM page_cache")
+                self._pending_search_touch.clear()
+                self._pending_page_touch.clear()
                 self._conn.commit()
                 return {"search_cleared": s_cnt, "pages_cleared": p_cnt}
             except sqlite3.Error:
@@ -633,6 +670,10 @@ class RetrievalCache:
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    self._flush_pending_touches("search_cache")
+                    self._flush_pending_touches("page_cache")
+                    self._conn.commit()
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.close()
                 self._conn = None

@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import threading
 import time
 import unittest
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # Ensure tools directory is in sys.path
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -416,13 +417,17 @@ class TestExecuteDeepSearch(unittest.TestCase):
             ),
         }
 
-        res = agentic_search.execute_unified_search(
-            query="https://docs.searxng.org/guide",
-            search_func=mock_search,
-            scrape_func=mock_scrape,
-            mode="auto",
-            focus_query="json_lite format",
-        )
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ):
+            res = agentic_search.execute_unified_search(
+                query="https://docs.searxng.org/guide",
+                search_func=mock_search,
+                scrape_func=mock_scrape,
+                mode="auto",
+                focus_query="json_lite format",
+            )
         mock_search.assert_not_called()
         mock_scrape.assert_called_once()
         self.assertEqual(res["mode"], "scrape")
@@ -641,10 +646,14 @@ class TestExecuteDeepSearch(unittest.TestCase):
         def boom_scrape(url: str, **kwargs):
             raise MemoryError("scraper exploded")
 
-        scrape_err = agentic_search.execute_scrape_pipeline(
-            url="https://example.com/page",
-            scrape_func=boom_scrape,
-        )
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ):
+            scrape_err = agentic_search.execute_scrape_pipeline(
+                url="https://example.com/page",
+                scrape_func=boom_scrape,
+            )
         self.assertIn("error", scrape_err)
         self.assertIn("scraper exploded", scrape_err["error"])
 
@@ -1222,6 +1231,31 @@ class TestAgenticSearchRegressionFixes(unittest.TestCase):
         self.assertEqual(len(recorded_calls), 1)
         self.assertEqual(recorded_calls[0].get("engines"), "google")
         self.assertEqual(recorded_calls[0].get("categories"), "")
+
+    def test_balanced_mode_propagates_max_tokens_and_unclosed_fences_linear_time(self) -> None:
+        ranker = agentic_search.BM25PassageExtractor()
+        # Thousands of unclosed code fences must complete linearly without regex backtracking
+        malicious_md = ("```\nunclosed fence block line\n\nparagraph\n") * 2000
+        blocks = ranker.split_passages(malicious_md, min_chars=5, max_chars=400)
+        self.assertGreaterEqual(len(blocks), 1)
+
+        out = agentic_search.execute_unified_search(
+            query="python asyncio",
+            search_func=lambda **_kw: {
+                "results": [
+                    {
+                        "url": "https://docs.python.org/3/library/asyncio.html",
+                        "title": "Asyncio",
+                        "content": "Asyncio event loop documentation.",
+                    }
+                ]
+            },
+            scrape_func=lambda *_a, **_k: {},
+            mode="balanced",
+            max_tokens=1800,
+        )
+        self.assertEqual(out["mode"], "balanced")
+        self.assertEqual(out["max_tokens"], 1800)
 
 
 if __name__ == "__main__":

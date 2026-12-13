@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+import urllib.parse
 from typing import Any
 
 # Ensure the tools directory is in sys.path so searxng_client can be imported
@@ -33,9 +34,10 @@ SERVER_VERSION = "2.0.0"
 _SEARCH_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "query": {"type": "string"},
+        "query": {"type": ["string", "object"]},
         "mode": {"type": "string"},
         "answer": {"type": ["string", "null"]},
+        "report": {"type": ["string", "null"]},
         "results": {
             "type": "array",
             "items": {
@@ -49,6 +51,7 @@ _SEARCH_OUTPUT_SCHEMA: dict[str, Any] = {
                 },
             },
         },
+        "sources": {"type": "array"},
         "warnings": {"type": "array", "items": {"type": "string"}},
     },
 }
@@ -520,7 +523,7 @@ def handle_initialize(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
 
 def _use_consolidated_toolset(explicit: bool | None = None) -> bool:
     if explicit is not None:
-        return bool(explicit)
+        return explicit
     raw = (os.environ.get("SEARXNG_MCP_TOOLSET") or "").strip().lower()
     return raw in ("consolidated", "v2", "clean")
 
@@ -610,6 +613,15 @@ def _clean_domain_list(raw: Any) -> list[str] | None:
         return None
     cleaned = [str(d).strip() for d in raw if d and str(d).strip()]
     return cleaned if cleaned else None
+
+
+def _build_structured_content(data: Any, defaults: dict[str, Any]) -> dict[str, Any]:
+    """Sanitize a dict payload for MCP ``structuredContent`` and ensure schema-expected keys exist."""
+    raw = _sanitize_json_value(dict(data)) if isinstance(data, dict) else {}
+    out: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    for key, val in defaults.items():
+        out.setdefault(key, val)
+    return out
 
 
 def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
@@ -854,6 +866,14 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         if w_mode == "research":
             data = searxng_client.research_query(query=query, max_results=count)
             is_error = bool(data.get("error"))
+            structured_research = _build_structured_content(
+                data,
+                {
+                    "query": query,
+                    "mode": "research",
+                    "results": (data.get("sources") or []) if isinstance(data, dict) else [],
+                },
+            )
             formatted_text = (
                 json.dumps(_sanitize_json_value(data), ensure_ascii=False, indent=2, allow_nan=False)
                 if out_format == "json_ai"
@@ -864,7 +884,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
                 "id": msg_id,
                 "result": {
                     "content": [{"type": "text", "text": formatted_text}],
-                    "structuredContent": _sanitize_json_value(data),
+                    "structuredContent": structured_research,
                     "isError": is_error,
                 },
             }
@@ -909,7 +929,10 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             "id": msg_id,
             "result": {
                 "content": [{"type": "text", "text": formatted_text}],
-                "structuredContent": _sanitize_json_value(data),
+                "structuredContent": _build_structured_content(
+                    data,
+                    {"query": query, "mode": w_mode, "results": []},
+                ),
                 "isError": is_error,
             },
         }
@@ -956,6 +979,10 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             chunks_per_source=chunks_per_source,
         )
         is_error = bool(data.get("error") or (not data.get("results") and data.get("failed_results")))
+        structured_extract = _build_structured_content(
+            data,
+            {"results": [], "failed_results": []},
+        )
         parts = [
             f"## {r.get('url')}\n\n{str(r.get('raw_content') or '')[:max_length]}" for r in data.get("results") or []
         ]
@@ -970,7 +997,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             "id": msg_id,
             "result": {
                 "content": [{"type": "text", "text": "\n\n---\n\n".join(parts) or "No content extracted."}],
-                "structuredContent": _sanitize_json_value(data),
+                "structuredContent": structured_extract,
                 "isError": is_error,
             },
         }
@@ -1014,6 +1041,10 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             md_out = f"## Site Crawl: `{url}` ({len(crawled)} pages)\n\n" + "\n\n---\n\n".join(md_blocks)
 
         is_error = bool(data.get("error"))
+        structured_crawl = _build_structured_content(
+            data,
+            {"base_url": url, "results": [], "response_time": 0.0},
+        )
         if is_error:
             md_out = f"### Crawl Error\n\n{data.get('error')}"
         return {
@@ -1021,7 +1052,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             "id": msg_id,
             "result": {
                 "content": [{"type": "text", "text": md_out}],
-                "structuredContent": _sanitize_json_value(data),
+                "structuredContent": structured_crawl,
                 "isError": is_error,
             },
         }
@@ -1055,7 +1086,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             "id": msg_id,
             "result": {
                 "content": [{"type": "text", "text": md_out}],
-                "structuredContent": _sanitize_json_value(data),
+                "structuredContent": _build_structured_content(data, {"results": []}),
                 "isError": is_error,
             },
         }
@@ -1150,6 +1181,81 @@ def process_message(line: str, *, consolidated: bool | None = None) -> dict[str,
         return make_jsonrpc_error(msg_id, -32601, f"Method not found: '{method}'")
 
 
+_MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+
+
+def _create_mcp_http_handler(use_consolidated: bool | None) -> type[Any]:
+    """Build the BaseHTTPRequestHandler subclass for ``--transport http``."""
+    from http.server import BaseHTTPRequestHandler
+
+    class _MCPHandler(BaseHTTPRequestHandler):
+        def _send_json_error(self, status_code: int, message: str, rpc_code: int = -32600) -> None:
+            out_bytes = json.dumps(
+                make_jsonrpc_error(None, rpc_code, message),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out_bytes)))
+            self.end_headers()
+            self.wfile.write(out_bytes)
+
+        def do_POST(self) -> None:
+            parsed_path = urllib.parse.urlsplit(self.path)
+            if parsed_path.path.rstrip("/") not in ("/mcp", ""):
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None:
+                length = 0
+            else:
+                try:
+                    length = int(raw_cl.strip())
+                except ValueError:
+                    self._send_json_error(400, "Invalid Content-Length header")
+                    return
+                if length < 0:
+                    self._send_json_error(400, "Negative Content-Length header")
+                    return
+                if length > _MAX_HTTP_BODY_BYTES:
+                    self._send_json_error(413, "Request body too large")
+                    return
+
+            raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
+            if not raw_body.strip():
+                self._send_json_error(400, "Empty JSON-RPC body", rpc_code=-32700)
+                return
+
+            qs = urllib.parse.parse_qs(parsed_path.query)
+            req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
+            if req_toolset == "legacy":
+                req_consolidated: bool | None = False
+            elif req_toolset == "consolidated":
+                req_consolidated = True
+            else:
+                req_consolidated = use_consolidated
+
+            resp = process_message(raw_body, consolidated=req_consolidated)
+            if resp is None:
+                self.send_response(202)
+                self.end_headers()
+                return
+            out_bytes = json.dumps(_sanitize_json_value(resp), ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out_bytes)))
+            self.end_headers()
+            self.wfile.write(out_bytes)
+
+        def log_message(self, format: str, *log_args: Any) -> None:
+            log_debug(format % log_args)
+
+    return _MCPHandler
+
+
 def main(argv: list[str] | None = None) -> None:
     """Main entrypoint for the MCP server (stdio default, or standalone Streamable HTTP)."""
     import argparse
@@ -1168,38 +1274,13 @@ def main(argv: list[str] | None = None) -> None:
     use_consolidated = True if args.consolidated else None
 
     if args.transport == "http":
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from http.server import ThreadingHTTPServer
 
-        class _MCPHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                if self.path.rstrip("/") not in ("/mcp", ""):
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    length = 0
-                raw_body = self.rfile.read(min(length, 2 * 1024 * 1024)).decode("utf-8", errors="replace")
-                resp = process_message(raw_body, consolidated=use_consolidated)
-                if resp is None:
-                    self.send_response(202)
-                    self.end_headers()
-                    return
-                out_bytes = json.dumps(_sanitize_json_value(resp), ensure_ascii=False, allow_nan=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(out_bytes)))
-                self.end_headers()
-                self.wfile.write(out_bytes)
-
-            def log_message(self, format: str, *log_args: Any) -> None:
-                log_debug(format % log_args)
-
+        handler_cls = _create_mcp_http_handler(use_consolidated)
         log_debug(
             f"Starting {SERVER_NAME} v{SERVER_VERSION} (Streamable HTTP on http://{args.host}:{args.port}/mcp)..."
         )
-        srv = ThreadingHTTPServer((args.host, args.port), _MCPHandler)
+        srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:

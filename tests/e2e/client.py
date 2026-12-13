@@ -11,10 +11,12 @@ Supports automatic test server management:
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import logging
 import os
+import socketserver
 import subprocess
 import sys
 import threading
@@ -122,6 +124,8 @@ def start_test_server() -> str:
         from werkzeug.serving import make_server
 
         srv = make_server("127.0.0.1", 0, app, threaded=True)
+        if isinstance(srv, socketserver.ThreadingMixIn):
+            srv.daemon_threads = True
         port = srv.port
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
@@ -156,6 +160,9 @@ def stop_test_server() -> None:
                 else:
                     os.environ[env_key] = prev_val
             _PREV_ENV.clear()
+
+
+atexit.register(stop_test_server)
 
 
 class E2EClient:

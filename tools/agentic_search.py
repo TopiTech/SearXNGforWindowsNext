@@ -592,15 +592,53 @@ class BM25PassageExtractor:
         """Tokenize text into lowercase words and CJK fragments with Unicode NFKC normalization."""
         return MultilingualTokenizer.tokenize(text)
 
+    @staticmethod
+    def _split_markdown_blocks(text: str) -> list[str]:
+        """Split normalized Markdown text into fenced code blocks and paragraphs in O(n) time."""
+        lines = text.replace("\r\n", "\n").strip().split("\n")
+        blocks: list[str] = []
+        para_lines: list[str] = []
+        code_lines: list[str] = []
+        in_code = False
+
+        for line in lines:
+            stripped = line.strip()
+            if not in_code:
+                if stripped.startswith("```"):
+                    if para_lines:
+                        blocks.append("\n".join(para_lines))
+                        para_lines = []
+                    if len(stripped) > 3 and stripped.endswith("```"):
+                        blocks.append(line)
+                    else:
+                        in_code = True
+                        code_lines = [line]
+                elif not stripped:
+                    if para_lines:
+                        blocks.append("\n".join(para_lines))
+                        para_lines = []
+                else:
+                    para_lines.append(line)
+            else:
+                code_lines.append(line)
+                if stripped.endswith("```"):
+                    blocks.append("\n".join(code_lines))
+                    code_lines = []
+                    in_code = False
+
+        if code_lines:
+            blocks.append("\n".join(code_lines))
+        if para_lines:
+            blocks.append("\n".join(para_lines))
+        return blocks
+
     def split_passages(self, text: str, min_chars: int = 40, max_chars: int = 800) -> list[str]:
         """Split text into coherent paragraphs and code blocks."""
         if not text or max_chars <= 0:
             return []
         eff_min = max(0, min_chars)
 
-        # Normalize CRLF and wrap with newline so start/end code blocks are captured cleanly
-        clean_text = "\n" + text.replace("\r\n", "\n").strip() + "\n"
-        raw_blocks = re.split(r"(\n```[\s\S]*?```\n|\n\n+)", clean_text)
+        raw_blocks = self._split_markdown_blocks(text)
         passages: list[str] = []
         buffer = ""
 
@@ -775,7 +813,7 @@ class SpeculativeFetcher:
     ) -> None:
         self.scrape_func = scrape_func
         self.max_workers = max(1, max_workers)
-        self.resolve_dns = bool(resolve_dns)
+        self.resolve_dns = resolve_dns
 
     def fetch_pages(
         self,
@@ -804,7 +842,7 @@ class SpeculativeFetcher:
                     eff_timeout = t_val
             except (ValueError, TypeError, OverflowError):
                 pass
-        eff_resolve_dns = self.resolve_dns if resolve_dns is None else bool(resolve_dns)
+        eff_resolve_dns = self.resolve_dns if resolve_dns is None else resolve_dns
         sem = threading.Semaphore(self.max_workers)
         deadline = time.monotonic() + eff_timeout
 
@@ -1266,6 +1304,10 @@ def execute_unified_search(
     elif norm_mode != "scrape":
         norm_mode = "deep"
 
+    max_res = _coerce_bounded_int(max_results, default=5, minimum=1, maximum=50)
+    max_tok = _coerce_bounded_int(max_tokens, default=3000, minimum=500, maximum=16000)
+    scrape_len = _coerce_bounded_int(max_scrape_length, default=8000, minimum=500, maximum=50000)
+
     # Balanced Retrieval Pipeline
     if norm_mode == "balanced":
         retrieval_resp = execute_retrieval_search(
@@ -1273,12 +1315,13 @@ def execute_unified_search(
             search_func=search_func,
             scrape_func=scrape_func,
             mode="balanced",
-            count=_coerce_bounded_int(max_results, default=5, minimum=1, maximum=50),
+            count=max_res,
             categories=categories or "",
             engines=engines or "",
             time_range=time_range or "",
             include_domains=include_domains,
             exclude_domains=exclude_domains,
+            max_tokens=max_tok,
             pageno=page_val,
             base_url=base_url,
             timeout=eff_timeout,
@@ -1289,6 +1332,7 @@ def execute_unified_search(
         out["rag_prompt"] = TokenBudgeter.build_rag_prompt(raw_input, out["markdown"])
         out["mode"] = "balanced"
         out["search_depth"] = norm_depth
+        out["max_tokens"] = max_tok
         out["results_count"] = len(out.get("results", []))
         out["scraped_count"] = sum(1 for r in retrieval_resp.results if r.is_scraped)
         out["page"] = page_val
@@ -1306,10 +1350,6 @@ def execute_unified_search(
             base_url=base_url,
             timeout=eff_timeout,
         )
-
-    max_res = _coerce_bounded_int(max_results, default=5, minimum=1, maximum=50)
-    max_tok = _coerce_bounded_int(max_tokens, default=3000, minimum=500, maximum=16000)
-    scrape_len = _coerce_bounded_int(max_scrape_length, default=8000, minimum=500, maximum=50000)
 
     # 2. Search Pipeline (Fast json_lite or Deep BM25 + Parallel Scrape)
     clean_q, explicit_inc, explicit_exc = QueryOptimizer.parse_query(raw_input)

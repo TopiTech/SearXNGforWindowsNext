@@ -36,7 +36,7 @@ if REPO_ROOT not in sys.path:
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-from tests.e2e.client import E2EClient, start_test_server
+from tests.e2e.client import E2EClient, start_test_server, stop_test_server
 
 
 class TestStaticGateBypassResistance(unittest.TestCase):
@@ -119,6 +119,10 @@ class TestE2EConcurrencyAndStress(unittest.TestCase):
     def setUpClass(cls) -> None:
         start_test_server()
         cls.client = E2EClient()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        stop_test_server()
 
     def test_high_concurrency_mixed_traffic(self) -> None:
         """Issue 30 rapid concurrent queries across varied endpoints without server crash."""

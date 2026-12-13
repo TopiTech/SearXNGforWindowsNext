@@ -7,6 +7,7 @@ import email.message
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import time
@@ -171,7 +172,10 @@ class TestSearXNGClient(unittest.TestCase):
         mock_resp.read.return_value = json.dumps(mock_payload).encode("utf-8")
         mock_urlopen.return_value.__enter__.return_value = mock_resp
 
-        res = searxng_client.scrape("https://example.com/article", max_length=1000)
+        with patch(
+            "socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        ):
+            res = searxng_client.scrape("https://example.com/article", max_length=1000)
         self.assertNotIn("error", res)
         self.assertEqual(len(res["content"]), 1000)
         self.assertTrue(res["is_truncated"])
@@ -245,7 +249,10 @@ class TestSearXNGClient(unittest.TestCase):
         mock_resp.read.return_value = json.dumps({"url": "https://example.com", "content": "A" * 100}).encode("utf-8")
         mock_urlopen.return_value.__enter__.return_value = mock_resp
 
-        res_str = searxng_client.scrape("https://example.com", max_length="50")
+        with patch(
+            "socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        ):
+            res_str = searxng_client.scrape("https://example.com", max_length="50")
         self.assertNotIn("error", res_str)
         self.assertEqual(len(res_str["content"]), 50)
         self.assertTrue(res_str["is_truncated"])
@@ -895,7 +902,10 @@ class TestSearXNGCLI(unittest.TestCase):
         mock_resp.read.return_value = json.dumps({"content": None}).encode("utf-8")
         mock_urlopen.return_value.__enter__.return_value = mock_resp
 
-        res = searxng_client.scrape("https://example.com")
+        with patch(
+            "socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        ):
+            res = searxng_client.scrape("https://example.com")
         self.assertNotIn("error", res)
         self.assertEqual(res["content"], "")
         self.assertFalse(res["is_truncated"])
@@ -1543,6 +1553,49 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
             self.assertNotIn("NaN", out)
             parsed = json.loads(out, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
             self.assertIsNone(parsed["results"][0]["score"])
+
+    @patch("urllib.request.urlopen")
+    def test_client_scrape_forwards_api_key_header(self, mock_urlopen: MagicMock) -> None:
+        """scrape() must forward Bearer auth just like _post_local_json when SEARXNG_API_KEY is set."""
+
+        class _FakeResp:
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self, n: int = -1) -> bytes:
+                return json.dumps({"content": "Authed body"}).encode("utf-8")
+
+        mock_urlopen.return_value = _FakeResp()
+        with patch.dict(os.environ, {"SEARXNG_API_KEY": "my-secret-key"}, clear=False):
+            res = searxng_client.scrape("https://93.184.216.34/private")
+        self.assertEqual(res["content"], "Authed body")
+        sent_req = mock_urlopen.call_args.args[0]
+        self.assertEqual(sent_req.get_header("Authorization"), "Bearer my-secret-key")
+
+    def test_mcp_web_search_research_schema_conformance(self) -> None:
+        with patch(
+            "searxng_client.research_query",
+            return_value={"report": "Deep synthesis [src_01]", "sources": [{"url": "https://example.org"}]},
+        ):
+            resp = mcp_server.process_message(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 42,
+                        "method": "tools/call",
+                        "params": {"name": "web_search", "arguments": {"query": "asyncio", "mode": "research"}},
+                    }
+                )
+            )
+        assert resp is not None
+        sc = resp["result"]["structuredContent"]
+        self.assertEqual(sc["mode"], "research")
+        self.assertEqual(sc["query"], "asyncio")
+        self.assertIsInstance(sc["results"], list)
+        self.assertIn("object", mcp_server._SEARCH_OUTPUT_SCHEMA["properties"]["query"]["type"])
 
 
 if __name__ == "__main__":

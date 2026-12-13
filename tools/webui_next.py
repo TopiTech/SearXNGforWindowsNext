@@ -44,6 +44,7 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 import agentic_search
+import callable_compat
 import compat_api
 import content_extractor
 import llm_layer
@@ -293,7 +294,11 @@ def _scrape_url_direct(
                 return True
         elif url_normalizer._is_reserved_scrape_host(host_clean):
             return True
-        if webapp_mod._is_blocked_scrape_host(host_clean):
+        if callable_compat.call_with_supported_kwargs(
+            webapp_mod._is_blocked_scrape_host,
+            host_clean,
+            resolve_dns=False,
+        ):
             return True
         if "%" in host_clean:
             host_clean = host_clean.split("%", 1)[0]
@@ -791,8 +796,16 @@ def execute_server_deep_search(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run the unified Search & Scrape pipeline in-process with token & timing telemetry."""
-    norm_mode = (str(mode).strip().lower() if mode is not None else "") or "auto"
-    depth = (str(search_depth).strip().lower() if search_depth is not None else "") or "advanced"
+    norm_mode = (
+        mode.strip().lower() if isinstance(mode, str) else str(mode).strip().lower() if mode is not None else ""
+    ) or "auto"
+    depth = (
+        search_depth.strip().lower()
+        if isinstance(search_depth, str)
+        else str(search_depth).strip().lower()
+        if search_depth is not None
+        else ""
+    ) or "advanced"
     if depth not in ("basic", "advanced", "code", "fast", "balanced"):
         depth = "advanced"
 
@@ -2256,7 +2269,9 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
               return r.text().then(function (txt) {
                 var msg = 'HTTP ' + r.status;
                 try { var p = JSON.parse(txt); if (p && p.error) msg = p.error; } catch (e) {}
-                throw new Error(msg);
+                var err = new Error(msg);
+                err.status = r.status;
+                throw err;
               });
             }
             return r.json();
@@ -2299,7 +2314,9 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
           })
           .catch(function (err) {
             scrapeBtn.disabled = false;
-            box.innerHTML = '<div style="color:#ef4444;">⚠️ 通信エラー: ' + escapeHtml(err) + '</div>';
+            var label = (err && typeof err.status === 'number') ? '抽出エラー: ' : '通信エラー: ';
+            var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
+            box.innerHTML = '<div style="color:#ef4444;">⚠️ ' + label + escapeHtml(msg) + '</div>';
           });
       });
 
@@ -2358,7 +2375,9 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
               return r.text().then(function (txt) {
                 var msg = 'HTTP ' + r.status;
                 try { var p = JSON.parse(txt); if (p && p.error) msg = p.error; } catch (e) {}
-                throw new Error(msg);
+                var err = new Error(msg);
+                err.status = r.status;
+                throw err;
               });
             }
             return r.json();
@@ -2413,7 +2432,9 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
             deepDrawer.appendChild(pre);
           })
           .catch(function (err) {
-            deepDrawer.innerHTML = '<div style="color:#ef4444;">⚠️ Deep Search 通信エラー: ' + escapeHtml(err) + '</div>';
+            var label = (err && typeof err.status === 'number') ? 'Deep Search エラー: ' : 'Deep Search 通信エラー: ';
+            var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
+            deepDrawer.innerHTML = '<div style="color:#ef4444;">⚠️ ' + label + escapeHtml(msg) + '</div>';
           });
       });
     }
@@ -4606,6 +4627,13 @@ footer.ws-footer {
         return fetch(url, options).then(parseJsonResponse);
       }
 
+      function formatFetchErrorInfo(err, httpLabel, netLabel) {
+        var isHttp = Boolean(err && typeof err.status === 'number');
+        var heading = isHttp ? httpLabel : (netLabel || '通信エラー');
+        var message = (err && err.message) ? String(err.message) : String(err || 'Unknown error');
+        return { isHttp: isHttp, heading: heading, message: message };
+      }
+
       function safeGetStorage(key, fallback) {
         try {
           var val = localStorage.getItem(key);
@@ -5675,7 +5703,8 @@ footer.ws-footer {
                 delete drawer.dataset.loading;
                 scrapeBtn.disabled = false;
                 drawer.dataset.failed = '1';
-                drawer.innerHTML = icon('alert') + ' 通信エラー: ' + escapeHtml(e && e.message ? e.message : e);
+                var errInfo = formatFetchErrorInfo(e, '抽出失敗', '通信エラー');
+                drawer.innerHTML = icon('alert') + ' ' + errInfo.heading + ': ' + escapeHtml(errInfo.message);
               });
           });
 
@@ -5845,7 +5874,8 @@ footer.ws-footer {
             container.setAttribute('aria-busy', 'false');
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 通信エラー</h2><p>' + escapeHtml(err) + '</p></div>';
+            var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
+            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
           });
       }
 
@@ -6234,7 +6264,8 @@ footer.ws-footer {
                 delete d.dataset.loading;
                 scrapeBtn.disabled = false;
                 d.dataset.failed = '1';
-                d.innerHTML = icon('alert') + ' 抽出エラー: ' + escapeHtml(e && e.message ? e.message : e);
+                var errInfo = formatFetchErrorInfo(e, '抽出エラー', '通信エラー');
+                d.innerHTML = icon('alert') + ' ' + errInfo.heading + ': ' + escapeHtml(errInfo.message);
               });
           });
 
@@ -6350,7 +6381,8 @@ footer.ws-footer {
             if (ansContainer) ansContainer.innerHTML = '';
             var pagBar = document.getElementById('classic-pagination-bar');
             if (pagBar) pagBar.style.display = 'none';
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 通信エラー</h2><p>' + escapeHtml(err) + '</p></div>';
+            var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
+            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
           });
       }
 
@@ -6489,7 +6521,8 @@ footer.ws-footer {
             var oldBar = document.querySelector('.telemetry-bar:not(#telemetry-bar)');
             if (oldBar) oldBar.remove();
             container.setAttribute('aria-busy', 'false');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 通信エラー</h2><p>' + escapeHtml(err) + '</p></div>';
+            var errInfo = formatFetchErrorInfo(err, '抽出エラー', '通信エラー');
+            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
           });
       }
 
@@ -7783,6 +7816,10 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             payload = request.get_json(silent=True) if request.is_json else None
             payload = payload if isinstance(payload, dict) else {}
             data = save_engines_settings_data(webapp_mod, payload)
+            if payload.get("enabled_engines") is not None or payload.get("disabled_engines") is not None:
+                srv_cache = _active_server_cache()
+                if srv_cache is not None:
+                    srv_cache.invalidate_search()
             resp = jsonify(data)
             apply_settings_cookies(resp, payload)
             return resp
@@ -7946,7 +7983,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         )
 
         if out_fmt in ("json_ai", "evidence_json", "ai") or mode in ("balanced", "retrieval"):
-            ret_mode = "balanced" if mode in ("balanced", "retrieval", "auto") else str(mode)
+            ret_mode = "balanced" if mode in ("balanced", "retrieval", "auto") else mode
             res = execute_server_retrieval_search(
                 query=query.strip(),
                 webapp_mod=webapp_mod,
@@ -7968,7 +8005,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         res = execute_server_deep_search(
             query=query.strip(),
             webapp_mod=webapp_mod,
-            search_depth=str(depth),
+            search_depth=depth,
             max_results=max_results,
             include_highlights=inc_hl,
             include_domains=inc_domains or None,
@@ -7977,7 +8014,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             engines=engines,
             time_range=time_range,
             max_tokens=max_tokens,
-            mode=str(mode),
+            mode=mode,
             focus_query=str(focus_query),
             max_scrape_length=max_scrape_length,
             pageno=pageno,
@@ -8069,7 +8106,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         ret_kwargs: dict[str, Any] = {
             "query": query.strip(),
             "webapp_mod": webapp_mod,
-            "mode": str(mode),
+            "mode": mode,
             "count": count,
             "categories": categories,
             "engines": engines,
@@ -8276,7 +8313,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         if not raw_body.strip():
             return jsonify(mcp_server.make_jsonrpc_error(None, -32700, "Empty JSON-RPC body")), 400
 
-        toolset = str(request.args.get("toolset") or "consolidated").strip().lower()
+        toolset = (request.args.get("toolset") or "consolidated").strip().lower()
         use_consolidated = toolset != "legacy"
         resp = mcp_server.process_message(raw_body, consolidated=use_consolidated)
         if resp is None:
