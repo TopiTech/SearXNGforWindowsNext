@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import zlib
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from flask import Flask
 
@@ -150,6 +150,22 @@ class TestContentExtractorAndSemanticRerank(unittest.TestCase):
             "2025-11-09T00:00:00Z",
         )
 
+    def test_html_title_extraction(self) -> None:
+        """The <title> (or og:title fallback) must be exposed by the shared extractor."""
+        html = "<html><head><title>  FastAPI &amp; Lifespan\n Events </title></head><body>x</body></html>"
+        self.assertEqual(content_extractor.extract_html_title(html), "FastAPI & Lifespan Events")
+        self.assertEqual(content_extractor.extract_html_title("<title>First</title><title>Second</title>"), "First")
+        self.assertEqual(
+            content_extractor.extract_html_title('<meta property="og:title" content="  Open Graph  Title ">'),
+            "Open Graph Title",
+        )
+        self.assertEqual(content_extractor.extract_html_title("<body>no title here</body>"), "")
+        self.assertEqual(content_extractor.extract_html_title(""), "")
+
+        extracted = content_extractor.extract_html_content(html, url="https://example.org/")
+        self.assertEqual(extracted["title"], "FastAPI & Lifespan Events")
+        self.assertEqual(content_extractor.extract_html_content("")["title"], "")
+
     def test_pdf_extraction_stdlib_flate(self) -> None:
         stream_content = zlib.compress(b"BT /F1 12 Tf 72 720 Td (SearXNG GenAI PDF Retrieval) Tj ET")
         pdf_bytes = (
@@ -172,6 +188,20 @@ class TestContentExtractorAndSemanticRerank(unittest.TestCase):
         fp_c = content_extractor.compute_simhash(doc_c)
         self.assertLessEqual(content_extractor.hamming_distance(fp_a, fp_b), 4)
         self.assertGreater(content_extractor.hamming_distance(fp_a, fp_c), 10)
+
+    def test_malformed_byo_embeddings_response_degrades(self) -> None:
+        """A non-dict row in an embeddings response must not crash scoring."""
+        reranker = semantic_rerank.SemanticReranker(
+            config=semantic_rerank.SemanticConfig(embed_base_url="http://127.0.0.1:9/v1")
+        )
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps({"data": [None, "bad", {"embedding": "x"}]}).encode("utf-8")
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = mock_resp
+            scores = reranker.score_texts("asyncio runner", ["asyncio runner guide", "cooking recipe"])
+        self.assertEqual(len(scores), 2)
+        self.assertTrue(all(0.0 <= s <= 1.0 for s in scores))
+        self.assertGreater(scores[0], scores[1])
 
     def test_semantic_proximity_and_mmr(self) -> None:
         tight = "FastAPI lifespan context manager handles startup and shutdown cleanly."
@@ -335,6 +365,84 @@ class TestCrawlerAndLLMLayer(unittest.TestCase):
             )
         self.assertEqual([r.url for r in sim_resp.results], ["https://alt.example.net/guide"])
 
+    def test_find_similar_degrades_when_seed_scrape_raises(self) -> None:
+        """A failing seed scrape must degrade to a keyword query, not raise."""
+
+        def raising_scrape(url: str, **kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("seed backend exploded")
+
+        def fake_search(**kwargs: Any) -> dict[str, Any]:
+            return {
+                "results": [
+                    {
+                        "url": "https://alt.example.net/guide",
+                        "title": "Alternative Package Guide",
+                        "content": "Alternative install package guide",
+                    }
+                ]
+            }
+
+        with patch("crawler.is_safe_retrieval_url", return_value=True):
+            resp = crawler.find_similar(
+                "https://docs.example.org/guide/install",
+                search_func=fake_search,
+                scrape_func=raising_scrape,
+                exclude_source_domain=True,
+            )
+        self.assertEqual([r.url for r in resp.results], ["https://alt.example.net/guide"])
+        self.assertTrue(any("Seed page extraction failed" in w for w in resp.warnings))
+
+    def test_find_similar_derives_seed_title_from_html(self) -> None:
+        """The seed signature must use the shared <title> extractor, not a private regex."""
+        captured: list[str] = []
+
+        def fake_scrape(url: str, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "content": "Asyncio runners execute the main coroutine.",
+                "raw_html": "<html><head><title>Asyncio Runners &amp; Event Loops</title></head><body>x</body></html>",
+            }
+
+        def fake_search(**kwargs: Any) -> dict[str, Any]:
+            captured.append(str(kwargs.get("query") or ""))
+            return {"results": []}
+
+        with patch("crawler.is_safe_retrieval_url", return_value=True):
+            crawler.find_similar(
+                "https://docs.example.org/asyncio",
+                search_func=fake_search,
+                scrape_func=fake_scrape,
+            )
+        self.assertTrue(captured)
+        self.assertIn("Asyncio Runners & Event Loops", captured[0])
+
+    def test_research_elapsed_uses_a_single_clock(self) -> None:
+        """run_research() must not mix time.monotonic() with time.perf_counter()."""
+
+        class StubService:
+            def search(self, **kwargs: Any) -> RetrievalResponse:
+                return RetrievalResponse(
+                    results=[
+                        RetrievalResultItem(
+                            id="src_01",
+                            title="Asyncio Runners",
+                            url="https://docs.python.org/3/library/asyncio-runner.html",
+                            snippet="asyncio.run() executes the main coroutine and closes the event loop.",
+                        )
+                    ]
+                )
+
+        layer = llm_layer.OptionalLLMLayer(llm_layer.LLMConfig(enabled=False))
+        with (
+            patch(
+                "llm_layer.time.monotonic",
+                side_effect=[1000.0, 1000.0, 1000.25],
+            ),
+            patch("llm_layer.time.perf_counter", side_effect=AssertionError("mixed clock")),
+        ):
+            res = layer.run_research("asyncio runners", retrieval_service=StubService(), max_rounds=1, max_results=2)
+        self.assertGreaterEqual(res["elapsed_ms"], 0.0)
+        self.assertAlmostEqual(float(res["elapsed_ms"]), 250.0, places=1)
+
     def test_llm_layer_extractive_and_mocked_byo_llm(self) -> None:
         item = RetrievalResultItem(
             id="src_01",
@@ -387,6 +495,7 @@ class TestCompatAPIsAndMCPHttp(unittest.TestCase):
             "url": "https://docs.python.org/3/library/asyncio.html",
             "content": "# asyncio\n\n## Runners\nasyncio.run() runs the main coroutine.",
             "markdown": "# asyncio\n\n## Runners\nasyncio.run() runs the main coroutine.",
+            "raw_html": "<html><head><title>Asyncio Runners</title></head><body><p>x</p></body></html>",
             "images": ["https://docs.python.org/_static/py.png"],
             "favicon": "https://docs.python.org/favicon.ico",
         }
@@ -424,6 +533,14 @@ class TestCompatAPIsAndMCPHttp(unittest.TestCase):
             self.assertEqual(d_exa["resolvedSearchType"], "hybrid")
             self.assertIn("highlights", d_exa["results"][0])
             self.assertIn("summary", d_exa["results"][0])
+
+            r_cnt = self.client.post(
+                "/exa/contents",
+                json={"urls": ["https://93.184.216.34/doc"], "text": True},
+            )
+            self.assertEqual(r_cnt.status_code, 200)
+            d_cnt = r_cnt.get_json()
+            self.assertEqual(d_cnt["results"][0]["title"], "Asyncio Runners")
 
             r_ext = self.client.post(
                 "/tavily/extract",

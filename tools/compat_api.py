@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from callable_compat import call_with_supported_kwargs
-from content_extractor import extract_html_content, markdown_to_plain_text
+from content_extractor import extract_html_title, markdown_to_plain_text
 from crawler import crawl_site, find_similar, map_site
 from llm_layer import OptionalLLMLayer
 from passage_chunker import HeadingPassageChunker
@@ -637,10 +637,11 @@ def handle_exa_contents(
         statuses.append({"id": u, "status": "success"})
         body = str(res["content"])
         raw_html = str(res.get("raw_html") or "")
-        title = str(res.get("title") or "")
+        title = str(res.get("title") or "").strip()
         if not title and raw_html:
-            parsed_html = extract_html_content(raw_html, url=u, output_format="markdown")
-            _ = parsed_html
+            # Scrapers do not always report a title; derive it from the fetched HTML
+            # instead of returning the raw URL as the Exa result title.
+            title = extract_html_title(raw_html)
         item: dict[str, Any] = {"id": u, "url": u, "title": title or u}
         if want_text:
             item["text"] = body[:text_max_chars]

@@ -248,14 +248,21 @@ def markdown_to_plain_text(md_text: str) -> str:
 class _AssetAndLinkParser(HTMLParser):
     """Single-pass HTML parser extracting safe links, images, and favicon."""
 
+    # Document titles are short; cap the buffer so a malformed document cannot
+    # make the parser retain megabytes of <title> text.
+    _MAX_TITLE_CHARS = 500
+
     def __init__(self, base_url: str = "") -> None:
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self.links: list[str] = []
         self.images: list[str] = []
         self.favicon: str = ""
+        self.title: str = ""
         self._seen_links: set[str] = set()
         self._seen_images: set[str] = set()
+        self._in_title = False
+        self._title_parts: list[str] = []
 
     def _resolve_http(self, raw_url: str) -> str:
         val = (raw_url or "").strip()
@@ -267,9 +274,24 @@ class _AssetAndLinkParser(HTMLParser):
             return ""
         return joined
 
+    def _finish_title(self) -> None:
+        """Commit the buffered <title> text as the document title once, collapsing whitespace."""
+        if not self.title:
+            joined = " ".join("".join(self._title_parts).split())
+            if joined:
+                self.title = joined[: self._MAX_TITLE_CHARS]
+        self._title_parts = []
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag_l == "title":
+            # Only the first <title> in the document counts; nested duplicates
+            # (common in malformed pages) must not overwrite it.
+            if not self.title and not self._in_title:
+                self._in_title = True
+                self._title_parts = []
+            return
         if tag_l == "a":
             resolved = self._resolve_http(attr_map.get("href", ""))
             if resolved and resolved not in self._seen_links and len(self.links) < 500:
@@ -294,12 +316,42 @@ class _AssetAndLinkParser(HTMLParser):
                 if resolved and resolved not in self._seen_images and len(self.images) < 50:
                     self._seen_images.add(resolved)
                     self.images.append(resolved)
+            elif not self.title and not self._in_title and prop in ("og:title", "twitter:title"):
+                # Social-card titles are used only when no <title> was present.
+                social_title = " ".join(attr_map.get("content", "").split())
+                if social_title:
+                    self.title = social_title[: self._MAX_TITLE_CHARS]
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title" and self._in_title:
+            self._in_title = False
+            self._finish_title()
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title and not self.title:
+            self._title_parts.append(data)
+
+
+def extract_html_title(raw_html: str) -> str:
+    """Return the document title from ``<title>`` (or an og/twitter title fallback).
+
+    Single linear pass over a size-capped prefix, so callers that only need the
+    title do not have to run full content extraction (trafilatura + asset scan)
+    just to read ``<head>``.
+    """
+    if not raw_html:
+        return ""
+    parser = _AssetAndLinkParser()
+    with contextlib.suppress(Exception):
+        parser.feed(raw_html[:200_000])
+        parser.close()
+    return parser.title
 
 
 def extract_links_and_assets(raw_html: str, base_url: str = "") -> dict[str, Any]:
-    """Extract safe HTTP(S) links, image URLs, and favicon from raw HTML."""
+    """Extract safe HTTP(S) links, image URLs, favicon, and document title from raw HTML."""
     if not raw_html:
-        return {"links": [], "images": [], "favicon": ""}
+        return {"links": [], "images": [], "favicon": "", "title": ""}
     parser = _AssetAndLinkParser(base_url=base_url)
     with contextlib.suppress(Exception):
         parser.feed(raw_html[:1_000_000])
@@ -313,6 +365,7 @@ def extract_links_and_assets(raw_html: str, base_url: str = "") -> dict[str, Any
         "links": parser.links,
         "images": parser.images,
         "favicon": favicon,
+        "title": parser.title,
     }
 
 
@@ -330,6 +383,7 @@ def extract_html_content(
             "content": "",
             "markdown": "",
             "text": "",
+            "title": "",
             "images": [],
             "favicon": "",
             "links": [],
@@ -385,6 +439,7 @@ def extract_html_content(
         "content": primary_content,
         "markdown": md_text,
         "text": plain_text,
+        "title": assets["title"],
         "images": assets["images"] if include_images else [],
         "favicon": assets["favicon"],
         "links": assets["links"],

@@ -367,5 +367,9 @@ class OptionalLLMLayer:
             "results": [it.to_dict() for it in merged_items],
             "sub_queries": executed_queries,
             "rounds_executed": rounds_executed,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            # ``t0``/``deadline`` use time.monotonic(); the elapsed value must use
+            # the same clock. perf_counter() has a different (and on some
+            # platforms unrelated) reference point, so mixing the two produced
+            # negative or wildly inflated elapsed_ms values.
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }

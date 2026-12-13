@@ -817,7 +817,9 @@ def _post_local_json(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    # dump_json_safe() also replaces NaN/Infinity so this client can never put an
+    # RFC 8259-invalid body on the wire, matching what it accepts from the server.
+    body = dump_json_safe(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=t) as resp:

@@ -37,6 +37,15 @@ _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a
 _WORD_OR_SUB_RE = re.compile(r"[a-z0-9_+#.-]{2,}", re.IGNORECASE)
 
 
+def _embedding_row_index(row: object) -> int:
+    """Sort key for OpenAI-style embedding rows (non-dict rows sort first)."""
+    if isinstance(row, dict):
+        idx = row.get("index", 0)
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            return idx
+    return 0
+
+
 def _env_truthy(name: str, default: bool = False) -> bool:
     raw = (os.environ.get(name) or "").strip().lower()
     if not raw:
@@ -204,6 +213,27 @@ class SemanticReranker:
             finally:
                 self._embed_attempted = True
 
+    @staticmethod
+    def _coerce_embedding_rows(rows: list[object], expected: int) -> list[list[float]] | None:
+        """Convert untrusted embedding rows to float vectors, or None when malformed.
+
+        Accepts both bare vectors (``embeddings`` style) and ``{embedding: [...]}``
+        rows (``data`` style). Every element is type-checked because a provider
+        error body can contain nulls or strings in place of vectors.
+        """
+        if len(rows) != expected:
+            return None
+        out: list[list[float]] = []
+        for row in rows:
+            vec = row.get("embedding") if isinstance(row, dict) else row
+            if not isinstance(vec, list) or not vec:
+                return None
+            try:
+                out.append([float(x) for x in vec])
+            except (TypeError, ValueError):
+                return None
+        return out
+
     def _http_embeddings(self, texts: list[str]) -> list[list[float]] | None:
         """Query optional BYO OpenAI-compatible or Ollama embeddings endpoint."""
         base = self.config.embed_base_url
@@ -225,15 +255,19 @@ class SemanticReranker:
         except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
             return None
 
+        # The response body is untrusted: a provider error object can carry
+        # null/string rows, and indexing or sorting those without a type check
+        # raised AttributeError outside the request try/except.
         if isinstance(data, dict) and isinstance(data.get("data"), list):
-            # OpenAI /v1/embeddings format
-            vecs = [row.get("embedding") for row in sorted(data["data"], key=lambda x: x.get("index", 0))]
-            if len(vecs) == len(texts) and all(isinstance(v, list) and v for v in vecs):
-                return vecs
+            # OpenAI /v1/embeddings format; rows are ordered by "index".
+            ordered = sorted(data["data"], key=_embedding_row_index)
+            parsed = self._coerce_embedding_rows(ordered, len(texts))
+            if parsed is not None:
+                return parsed
         if isinstance(data, dict) and isinstance(data.get("embeddings"), list):
-            vecs = data["embeddings"]
-            if len(vecs) == len(texts) and all(isinstance(v, list) and v for v in vecs):
-                return vecs
+            parsed = self._coerce_embedding_rows(data["embeddings"], len(texts))
+            if parsed is not None:
+                return parsed
         return None
 
     def _http_rerank(self, query: str, texts: list[str]) -> list[float] | None:
@@ -265,7 +299,9 @@ class SemanticReranker:
                 continue
             idx = row.get("index")
             sc = row.get("relevance_score", row.get("score"))
-            if isinstance(idx, int) and 0 <= idx < len(texts) and isinstance(sc, (int, float)):
+            idx_ok = isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(texts)
+            sc_ok = isinstance(sc, (int, float)) and not isinstance(sc, bool) and math.isfinite(float(sc))
+            if idx_ok and sc_ok and isinstance(idx, int) and isinstance(sc, (int, float)):
                 scores[idx] = float(sc)
         return scores
 

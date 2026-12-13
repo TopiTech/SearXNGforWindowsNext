@@ -21,7 +21,13 @@ from collections.abc import Callable
 from typing import Any
 
 from callable_compat import call_with_supported_kwargs
-from content_extractor import compute_simhash, extract_html_content, extract_links_and_assets, hamming_distance
+from content_extractor import (
+    compute_simhash,
+    extract_html_content,
+    extract_html_title,
+    extract_links_and_assets,
+    hamming_distance,
+)
 from lexical_rerank import MultilingualTokenizer
 from passage_chunker import HeadingPassageChunker, SecurityScanner
 from retrieval_models import RetrievalResponse, RetrievalResultItem
@@ -440,15 +446,19 @@ def find_similar(
 
     seed_norm = normalize_url(clean_url) or clean_url
     seed_dom = extract_domain(seed_norm)
-    seed_scrape = call_with_supported_kwargs(scrape_func, clean_url, max_length=6000, timeout=min(8.0, timeout))
+    seed_scrape_error = ""
+    try:
+        seed_scrape = call_with_supported_kwargs(scrape_func, clean_url, max_length=6000, timeout=min(8.0, timeout))
+    except Exception as exc:  # noqa: BLE001 - a seed scrape failure must not fail findSimilar
+        # The seed page supplies the similarity signature. A scraper backend
+        # failure (network error, unexpected exception) must degrade to a
+        # URL/keyword-based query, not abort the whole request with a 500.
+        seed_scrape = {"error": str(exc)}
+        seed_scrape_error = str(exc)
     seed_body = str(seed_scrape.get("content") or "") if isinstance(seed_scrape, dict) else ""
     seed_title = str(seed_scrape.get("title") or "") if isinstance(seed_scrape, dict) else ""
     if not seed_title and isinstance(seed_scrape, dict) and seed_scrape.get("raw_html"):
-        m_title = re.search(
-            r"<title[^>]*>(.*?)</title>", str(seed_scrape["raw_html"])[:50000], re.IGNORECASE | re.DOTALL
-        )
-        if m_title:
-            seed_title = re.sub(r"\s+", " ", m_title.group(1)).strip()
+        seed_title = extract_html_title(str(seed_scrape["raw_html"]))
 
     seed_query = _extract_seed_signature(seed_body, title=seed_title, url=seed_norm)
 
@@ -484,4 +494,6 @@ def find_similar(
     for idx, item in enumerate(capped, start=1):
         item.id = f"src_{idx:02d}"
     resp.results = capped
+    if seed_scrape_error and seed_scrape_error not in resp.warnings:
+        resp.warnings.append(f"Seed page extraction failed: {seed_scrape_error[:200]}")
     return resp

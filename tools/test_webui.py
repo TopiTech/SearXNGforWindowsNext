@@ -1271,7 +1271,11 @@ class TestWebUIMarkdownAndSanitization(unittest.TestCase):
           imgBad2: imgBad2,
         }));
         """
-        proc = subprocess.run([node_bin, "-e", js_code], capture_output=True, text=True, check=True)
+        # Node writes UTF-8; decode explicitly so the test does not depend on the
+        # Windows console code page (cp932 cannot decode UTF-8 multi-byte text).
+        proc = subprocess.run(
+            [node_bin, "-e", js_code], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True
+        )
         data = json.loads(proc.stdout)
         self.assertIn("echo $1 $2 $&amp; $$ $price", data["md"])
         self.assertIn("<code>$100</code>", data["md"])
@@ -1407,7 +1411,9 @@ const out2 = renderSimpleMarkdown(built);
 console.log(JSON.stringify({ out1: out1, out2: out2 }));
 """
         )
-        proc = subprocess.run([node_bin, "-e", driver], capture_output=True, text=True, check=True)
+        proc = subprocess.run(
+            [node_bin, "-e", driver], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True
+        )
         parsed = json.loads(proc.stdout)
         self.assertEqual(parsed["out1"].count("<a "), 2)
         self.assertIn(">dir\\</a>", parsed["out1"])
@@ -2627,7 +2633,14 @@ class TestReviewBatch4WebUIFixes(unittest.TestCase):
             ]
             + "\nconsole.log(JSON.stringify({ tok: estimateTokens('안녕하세요'), md: escapeMdLink('a\\\\[b]', 'https://e.co/(x)') }));"
         )
-        proc1 = subprocess.run([node_bin, "-e", embed_script], capture_output=True, text=True, check=True)
+        proc1 = subprocess.run(
+            [node_bin, "-e", embed_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
         out1 = json.loads(proc1.stdout)
         self.assertGreaterEqual(out1["tok"], 3)
         self.assertEqual(out1["md"]["title"], "a\\\\\\[b\\]")
@@ -2671,7 +2684,14 @@ const retrievalSample = {
 console.log(JSON.stringify(normalizeSearchResponse(retrievalSample, 'balanced', 'q')));
 """
         )
-        proc2 = subprocess.run([node_bin, "-e", norm_script], capture_output=True, text=True, check=True)
+        proc2 = subprocess.run(
+            [node_bin, "-e", norm_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
         norm_out = json.loads(proc2.stdout)
         self.assertEqual(norm_out["depthLabel"], "balanced")
         self.assertEqual(norm_out["intentLabel"], "code")

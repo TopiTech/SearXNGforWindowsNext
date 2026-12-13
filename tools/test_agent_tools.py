@@ -131,6 +131,28 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertEqual(res["answers"], ["async/await was added in Python 3.5"])
 
     @patch("urllib.request.urlopen")
+    def test_post_local_json_never_sends_non_finite_numbers(self, mock_urlopen: MagicMock) -> None:
+        """A NaN/Infinity payload value must not reach the wire as invalid JSON."""
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = b'{"ok": true}'
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+        res = searxng_client._post_local_json(
+            "/api/answer",
+            {"query": "q", "n": float("nan"), "i": float("inf"), "s": "keep"},
+        )
+        self.assertEqual(res, {"ok": True})
+
+        request = mock_urlopen.call_args[0][0]
+        body = request.data.decode("utf-8")
+        self.assertNotIn("NaN", body)
+        self.assertNotIn("Infinity", body)
+        parsed = json.loads(body)
+        self.assertIsNone(parsed["n"])
+        self.assertIsNone(parsed["i"])
+        self.assertEqual(parsed["s"], "keep")
+
+    @patch("urllib.request.urlopen")
     def test_search_mocked_offline(self, mock_urlopen: MagicMock) -> None:
         import urllib.error
 
