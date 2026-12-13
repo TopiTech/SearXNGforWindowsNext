@@ -778,10 +778,19 @@ def _coerce_scrape_result(raw: Any) -> dict[str, Any]:
             "content": "",
             "is_truncated": False,
             "original_length": 0,
+            "error_code": "fetch_error",
         }
     raw_error = raw.get("error")
     if raw_error:
-        return {"error": str(raw_error), "content": "", "is_truncated": False, "original_length": 0}
+        # Preserve the machine-readable error_code (e.g. "blocked") so callers
+        # do not have to re-derive the failure class from localized message text.
+        return {
+            "error": str(raw_error),
+            "content": "",
+            "is_truncated": False,
+            "original_length": 0,
+            "error_code": str(raw.get("error_code") or ""),
+        }
     raw_content = raw.get("content")
     if raw_content is None:
         content = ""
@@ -1147,6 +1156,7 @@ def execute_scrape_pipeline(
             "char_count": 0,
             "estimated_tokens": 0,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "error_code": "blocked",
             "error": err_msg,
             "markdown": f"### 本文抽出エラー\n\n{err_msg}",
             "rag_prompt": "",
@@ -1181,6 +1191,7 @@ def execute_scrape_pipeline(
             "char_count": 0,
             "estimated_tokens": 0,
             "elapsed_ms": elapsed_ms,
+            "error_code": payload.get("error_code") or "",
             "error": err_msg,
             "markdown": f"### 本文抽出エラー\n\n{err_msg}",
             "rag_prompt": "",

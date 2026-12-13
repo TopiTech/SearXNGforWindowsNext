@@ -608,7 +608,12 @@ def _scrape_url_direct(
                 content_text = raw_text[:5000]
 
         if not content_text:
-            return {"url": clean_url, "content": "", "error": "本文テキストを抽出できませんでした。"}
+            return {
+                "url": clean_url,
+                "content": "",
+                "error_code": "extract_error",
+                "error": "本文テキストを抽出できませんでした。",
+            }
 
         orig_len = len(content_text)
         is_truncated = False
@@ -631,7 +636,12 @@ def _scrape_url_direct(
             "original_length": orig_len,
         }
     except too_large_exc_cls:
-        return {"url": clean_url, "content": "", "error": "レスポンスサイズが上限を超えています。"}
+        return {
+            "url": clean_url,
+            "content": "",
+            "error_code": "too_large",
+            "error": "レスポンスサイズが上限を超えています。",
+        }
     except blocked_exc_cls as exc:
         return {
             "url": clean_url,
@@ -640,7 +650,12 @@ def _scrape_url_direct(
             "error_code": "blocked",
         }
     except Exception as exc:  # noqa: BLE001
-        return {"url": clean_url, "content": "", "error": f"取得失敗: {str(exc)[:120]}"}
+        return {
+            "url": clean_url,
+            "content": "",
+            "error_code": "fetch_error",
+            "error": f"取得失敗: {str(exc)[:120]}",
+        }
 
 
 def _parse_valid_port(raw_port: str) -> int | None:
@@ -7860,18 +7875,37 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             timeout=timeout,
         )
         err = str(res.get("error") or "")
-        err_lower = err.lower()
-        is_blocked = res.get("error_code") == "blocked" or (
-            "拒否" in err
-            or "400" in err
-            or "blocked" in err_lower
-            or "private" in err_lower
-            or "invalid port" in err_lower
-            or "loopback" in err_lower
-            or "ssrf" in err_lower
-            or "credentials" in err_lower
-            or "backslash" in err_lower
-        )
+        code = str(res.get("error_code") or "").strip().lower()
+        if code == "blocked":
+            is_blocked = True
+        elif code:
+            # Explicit non-block failure from the scraper/pipeline
+            # (fetch_error / extract_error / too_large / invalid_request).
+            # Never classify these as SSRF blocks: an upstream origin can
+            # legitimately return HTTP 400/403 and a public URL/path may contain
+            # words like "private" or "ssrf", which broad message substrings
+            # previously mislabelled as a local security rejection (HTTP 400).
+            is_blocked = False
+        else:
+            # No machine-readable code (third-party/custom scrape_func):
+            # conservative phrasing fallback. Match specific SSRF/validation
+            # markers only — never bare HTTP status digits or generic words that
+            # also occur in normal upstream errors and public URL paths.
+            err_lower = err.lower()
+            is_blocked = (
+                "拒否" in err
+                or "ssrf" in err_lower
+                or "loopback" in err_lower
+                or "private network" in err_lower
+                or "private ip" in err_lower
+                or "invalid port" in err_lower
+                or "credentials" in err_lower
+                or "backslash" in err_lower
+                or "blocked unsafe" in err_lower
+                or "許可されていないスキーム" in err
+                or "プライベート" in err
+                or "ループバック" in err
+            )
         status_code = 400 if is_blocked else (422 if err else 200)
         return jsonify(res), status_code
 

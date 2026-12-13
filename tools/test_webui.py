@@ -975,6 +975,73 @@ class TestWebUIRouteParameterForwarding(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(recorded_args.get("timeout"), 14.0)
 
+    def test_scrape_analyze_upstream_http_error_is_not_ssrf_block(self) -> None:
+        """An origin HTTP 4xx (e.g. 400) is a fetch failure, not an SSRF block.
+
+        The route used to classify errors with broad message substrings, so an
+        upstream ``400 Bad Request`` (or a public URL/path containing words such
+        as ``private``/``ssrf``) was returned as HTTP 400 with security-block
+        semantics. Built-in scrapers now emit an explicit non-block
+        ``error_code``; the route must map those to 422 and reserve 400 for
+        ``error_code='blocked'`` / specific SSRF phrasing.
+        """
+        webui_next._RATE_BUCKETS.clear()
+        upstream_400 = "Fetch failed: Client error '400 Bad Request' for url 'https://example.com/'"
+
+        # Explicit machine-readable fetch failure from the in-process scraper.
+        with patch.object(
+            webui_next,
+            "execute_scrape_analyze",
+            return_value={
+                "url": "https://example.com/",
+                "content": "",
+                "error": upstream_400,
+                "error_code": "fetch_error",
+            },
+        ):
+            resp = self.client.get("/api/scrape_analyze?url=https://example.com/")
+            self.assertEqual(resp.status_code, 422)
+
+        # Code-less backend with the same neutral upstream text must also avoid
+        # the old bare "400" heuristic (no SSRF marker in this message).
+        with patch.object(
+            webui_next,
+            "execute_scrape_analyze",
+            return_value={"url": "https://example.com/", "content": "", "error": upstream_400},
+        ):
+            resp = self.client.get("/api/scrape_analyze?url=https://example.com/")
+            self.assertEqual(resp.status_code, 422)
+
+    def test_scrape_analyze_genuine_block_still_returns_400(self) -> None:
+        """SSRF blocks (explicit code or specific phrasing) still map to HTTP 400."""
+        webui_next._RATE_BUCKETS.clear()
+
+        with patch.object(
+            webui_next,
+            "execute_scrape_analyze",
+            return_value={
+                "url": "http://127.0.0.1/",
+                "content": "",
+                "error": "Scrape rejected: loopback/private address (SSRF protection)",
+                "error_code": "blocked",
+            },
+        ):
+            resp = self.client.get("/api/scrape_analyze?url=http://127.0.0.1/")
+            self.assertEqual(resp.status_code, 400)
+
+        # Legacy/custom backend that emits no error_code but a clear SSRF phrase.
+        with patch.object(
+            webui_next,
+            "execute_scrape_analyze",
+            return_value={
+                "url": "http://127.0.0.1/",
+                "content": "",
+                "error": "Scrape blocked: loopback and private network destinations are not allowed (ssrf)",
+            },
+        ):
+            resp = self.client.get("/api/scrape_analyze?url=http://127.0.0.1/")
+            self.assertEqual(resp.status_code, 400)
+
 
 class TestScrapeUrlValidation(unittest.TestCase):
     """The scraping transport must reject the same characters as the SSRF validator."""

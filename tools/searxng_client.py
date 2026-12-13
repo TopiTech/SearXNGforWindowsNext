@@ -405,6 +405,7 @@ def scrape(
         return {
             "url": clean_url,
             "content": "",
+            "error_code": "blocked",
             "error": (
                 f"スクレイピング拒否 (400): 対象 URL ({clean_url}) はプライベートネットワーク、"
                 "ループバック、または許可されていないスキームのため安全機構 (SSRF対策) によりブロックされました。"
