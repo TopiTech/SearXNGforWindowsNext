@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Optional Cross-Encoder Reranker for SearXNG Retrieval Pipeline.
 
-Provides optional semantic reranking using Cross-Encoder models (sentence-transformers / ONNX)
-with graceful fallback when dependencies or models are not installed.
+Supports lightweight CPU ONNX reranking (via ``fastembed``) as well as
+``sentence-transformers`` CrossEncoder models (including multilingual models
+like ``BAAI/bge-reranker-v2-m3``), with graceful fallback to a no-op when
+optional neural dependencies or models are unavailable.
 """
 
 from __future__ import annotations
@@ -10,11 +12,14 @@ from __future__ import annotations
 import importlib
 import logging
 import math
+import os
 import threading
 from dataclasses import dataclass
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MULTILINGUAL_RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 
 
 @dataclass(frozen=True)
@@ -23,35 +28,62 @@ class CrossEncoderConfig:
 
     enabled: bool = False
     model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    top_candidates: int = 5
+    top_candidates: int = 12
     max_length: int = 512
+    backend: str = "auto"  # "auto" | "fastembed" | "sentence_transformers"
+
+
+def _env_truthy(name: str, default: bool = False) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on", "enable", "enabled")
+
+
+def config_from_env() -> CrossEncoderConfig:
+    """Build CrossEncoderConfig from environment variables (disabled by default)."""
+    enabled = _env_truthy("SEARXNG_ENABLE_CROSS_ENCODER", False) or _env_truthy("SEARXNG_ENABLE_NEURAL_RERANK", False)
+    model = (os.environ.get("SEARXNG_RERANK_MODEL") or "").strip() or DEFAULT_MULTILINGUAL_RERANK_MODEL
+    backend = (os.environ.get("SEARXNG_RERANK_BACKEND") or "auto").strip().lower()
+    return CrossEncoderConfig(enabled=enabled, model_name=model, backend=backend)
 
 
 class CrossEncoderReranker:
-    """Optional Cross-Encoder reranker.
+    """Optional Cross-Encoder reranker supporting ONNX (fastembed) and sentence-transformers.
 
-    Fails gracefully to a no-op if sentence-transformers is not installed,
+    Fails gracefully to a no-op if optional packages or weights are unavailable,
     ensuring zero crashes or mandatory heavy PyTorch dependencies.
     """
 
     def __init__(self, config: CrossEncoderConfig | None = None) -> None:
         self.config = config or CrossEncoderConfig()
         self._model: Any = None
+        self._active_backend: str = ""
         self._load_attempted: bool = False
         self._lock = threading.Lock()
 
     def is_available(self) -> bool:
-        """Check if sentence-transformers is available in the current Python environment."""
+        """Check if a configured neural reranker backend is importable."""
         if not self.config.enabled:
             return False
-        try:
-            importlib.import_module("sentence_transformers")
-            return True
-        except ImportError:
-            return False
+        backend = self.config.backend
+        if backend in ("auto", "fastembed"):
+            try:
+                importlib.import_module("fastembed.rerank.cross_encoder")
+                return True
+            except ImportError:
+                if backend == "fastembed":
+                    return False
+        if backend in ("auto", "sentence_transformers"):
+            try:
+                importlib.import_module("sentence_transformers")
+                return True
+            except ImportError:
+                return False
+        return False
 
     def _ensure_model(self) -> Any:
-        """Lazily load the cross-encoder model without failing if unavailable or offline."""
+        """Lazily load fastembed ONNX or sentence-transformers CrossEncoder."""
         if not self.config.enabled:
             return None
         if self._load_attempted:
@@ -60,20 +92,67 @@ class CrossEncoderReranker:
         with self._lock:
             if self._load_attempted:
                 return self._model
+            backend = self.config.backend
             try:
-                mod = importlib.import_module("sentence_transformers")
-                cross_encoder_cls = mod.CrossEncoder
-                self._model = cross_encoder_cls(
-                    self.config.model_name,
-                    max_length=self.config.max_length,
-                )
-                return self._model
-            except Exception as exc:  # noqa: BLE001 - graceful fallback if PyTorch or weights fail to load
-                logger.debug("CrossEncoder could not be initialized (%s); using lexical ranking only.", exc)
+                if backend in ("auto", "fastembed"):
+                    try:
+                        fe_mod = importlib.import_module("fastembed.rerank.cross_encoder")
+                        self._model = fe_mod.TextCrossEncoder(model_name=self.config.model_name)
+                        self._active_backend = "fastembed"
+                        return self._model
+                    except Exception as exc:
+                        if backend == "fastembed":
+                            raise
+                        logger.debug("fastembed TextCrossEncoder unavailable (%s); trying sentence_transformers.", exc)
+
+                if backend in ("auto", "sentence_transformers"):
+                    mod = importlib.import_module("sentence_transformers")
+                    cross_encoder_cls = mod.CrossEncoder
+                    self._model = cross_encoder_cls(
+                        self.config.model_name,
+                        max_length=self.config.max_length,
+                    )
+                    self._active_backend = "sentence_transformers"
+                    return self._model
+
+                return None
+            except Exception as exc:  # noqa: BLE001 - graceful fallback if weights or runtime fail
+                logger.debug("CrossEncoder could not be initialized (%s); using fallback ranking.", exc)
                 self._model = None
+                self._active_backend = ""
                 return None
             finally:
                 self._load_attempted = True
+
+    def score_texts(self, query: str, texts: list[str]) -> list[float] | None:
+        """Score arbitrary passage/document strings against ``query``; returns None if unavailable."""
+        if not self.config.enabled or not texts or not isinstance(query, str) or not query.strip():
+            return None
+        model = self._ensure_model()
+        if model is None:
+            return None
+
+        try:
+            if self._active_backend == "fastembed":
+                raw_scores = list(model.rerank(query, texts))
+            else:
+                pairs = [[query, t] for t in texts]
+                raw_scores = list(model.predict(pairs))
+
+            if len(raw_scores) != len(texts):
+                return None
+            parsed: list[float] = []
+            for sc in raw_scores:
+                if isinstance(sc, bool):
+                    return None
+                val = float(sc)
+                if not math.isfinite(val):
+                    return None
+                parsed.append(val)
+            return parsed
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("CrossEncoder inference failed: %s", exc)
+            return None
 
     def rerank(
         self,
@@ -86,10 +165,6 @@ class CrossEncoderReranker:
         If Cross-Encoder is disabled or unavailable, returns items unmodified.
         """
         if not self.config.enabled or not items or not isinstance(query, str) or not query.strip():
-            return items
-
-        model = self._ensure_model()
-        if model is None:
             return items
 
         if top_k is None:
@@ -106,28 +181,17 @@ class CrossEncoderReranker:
             return items
 
         candidates = items[:k]
-        pairs = []
+        texts: list[str] = []
         for it in candidates:
             title = str(it.get("title") or "")
-            body = str(it.get("content") or it.get("snippet") or "")
-            pairs.append([query, f"{title}. {body}"])
+            body = str(it.get("raw_content") or it.get("content") or it.get("snippet") or "")[:1500]
+            texts.append(f"{title}. {body}")
 
-        try:
-            raw_scores = list(model.predict(pairs))
-            if len(raw_scores) != len(candidates):
-                return items
-            parsed_scores: list[float] = []
-            for sc in raw_scores:
-                if isinstance(sc, bool):
-                    return items
-                val = float(sc)
-                if not math.isfinite(val):
-                    return items
-                parsed_scores.append(val)
-            for idx, val in enumerate(parsed_scores):
-                candidates[idx]["cross_encoder_score"] = val
-            candidates.sort(key=lambda x: float(x.get("cross_encoder_score") or 0.0), reverse=True)
-            return candidates + items[k:]
-        except Exception as exc:  # noqa: BLE001 - graceful fallback to standard scores on model inference errors
-            logger.debug("CrossEncoder prediction failed: %s; falling back to standard scores.", exc)
+        parsed_scores = self.score_texts(query, texts)
+        if parsed_scores is None:
             return items
+
+        for idx, val in enumerate(parsed_scores):
+            candidates[idx]["cross_encoder_score"] = val
+        candidates.sort(key=lambda x: float(x.get("cross_encoder_score") or 0.0), reverse=True)
+        return candidates + items[k:]

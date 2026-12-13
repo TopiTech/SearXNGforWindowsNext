@@ -1,0 +1,14 @@
+# Optional GenAI Enhancements for SearXNG for Windows Next
+# Install with: .\python\python.exe -m pip install -r config\requirements-ai.txt
+# All components below are strictly optional; the core server falls back
+# cleanly to multilingual BM25 + subword cosine + zero-dep PDF/Markdown extraction.
+
+# Lightweight CPU ONNX embeddings & multilingual reranking (no PyTorch required)
+fastembed>=0.4.0
+onnxruntime>=1.19.0
+
+# High-fidelity PDF text extraction (fallback uses stdlib zlib Flate parser)
+pypdf>=5.0.0
+
+# Optional SPA/JS-rendered page fallback (opt-in via SEARXNG_ENABLE_JS_RENDER=true)
+# playwright>=1.49.0

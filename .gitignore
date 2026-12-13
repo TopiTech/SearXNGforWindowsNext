@@ -119,6 +119,7 @@ changed_files.txt
 .patches_report.json
 .patches_backup/
 /scratch/
+/data/
 python/.patches_cache.json
 python/.patches_report.json
 python/.patches_backup/

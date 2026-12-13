@@ -27,7 +27,184 @@ import searxng_client
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "searxng-for-windows"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "2.0.0"
+
+_SEARCH_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string"},
+        "mode": {"type": "string"},
+        "answer": {"type": ["string", "null"]},
+        "results": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "url": {"type": "string"},
+                    "score": {"type": "number"},
+                    "snippet": {"type": "string"},
+                },
+            },
+        },
+        "warnings": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+_EXTRACT_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "results": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "raw_content": {"type": "string"},
+                },
+            },
+        },
+        "failed_results": {"type": "array"},
+    },
+}
+
+_CRAWL_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "base_url": {"type": "string"},
+        "results": {"type": "array"},
+        "response_time": {"type": "number"},
+    },
+}
+
+_SIMILAR_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "results": {"type": "array"},
+    },
+}
+
+CONSOLIDATED_TOOLS_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "web_search",
+        "description": (
+            "Search the web with GenAI-grade ranking, vertical routing, and grounded evidence passages. "
+            "WHEN TO USE: Open-ended keyword/question search, code/docs lookup, news, papers, or multi-round research (mode='research'). "
+            "WHEN NOT TO USE: If you already have specific URL(s) to read (use web_extract) or want sites similar to a known URL (use find_similar)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search keywords or natural-language question."},
+                "mode": {
+                    "type": "string",
+                    "description": "Search mode: 'fast' (snippets only), 'balanced' (top pages + evidence, default), 'deep' (multi-query + multi-round), or 'research' (iterative cited report).",
+                    "enum": ["fast", "balanced", "deep", "research"],
+                    "default": "balanced",
+                },
+                "count": {"type": "integer", "default": 5, "minimum": 1, "maximum": 50},
+                "topic": {
+                    "type": "string",
+                    "description": "Vertical topic: 'general', 'news', or 'finance'.",
+                    "enum": ["general", "news", "finance"],
+                },
+                "category": {
+                    "type": "string",
+                    "description": "Content vertical filter (e.g. 'code', 'research paper', 'github', 'news', 'pdf', 'it', 'science').",
+                },
+                "engines": {"type": "string", "description": "Optional comma-separated engine names."},
+                "time_range": {"type": "string", "enum": ["day", "week", "month", "year"]},
+                "start_date": {"type": "string", "description": "Optional ISO start date filter (YYYY-MM-DD)."},
+                "end_date": {"type": "string", "description": "Optional ISO end date filter (YYYY-MM-DD)."},
+                "include_domains": {"type": "array", "items": {"type": "string"}},
+                "exclude_domains": {"type": "array", "items": {"type": "string"}},
+                "include_answer": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include citation-grounded answer synthesis.",
+                },
+                "max_tokens": {"type": "integer", "default": 3000, "minimum": 500, "maximum": 16000},
+                "page": {"type": "integer", "default": 1, "minimum": 1},
+                "format": {"type": "string", "enum": ["markdown", "json_ai"], "default": "markdown"},
+            },
+            "required": ["query"],
+        },
+        "outputSchema": _SEARCH_OUTPUT_SCHEMA,
+    },
+    {
+        "name": "web_extract",
+        "description": (
+            "Extract clean Markdown/text and focused passages from one or more known URLs (HTML and PDF supported). "
+            "WHEN TO USE: You already know the target URL(s) and want their body or query-relevant highlights. "
+            "WHEN NOT TO USE: You don't have URLs yet (use web_search) or want to discover pages across an entire site (use web_crawl)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of 1 to 20 URLs to extract.",
+                },
+                "url": {"type": "string", "description": "Single URL shorthand when extracting one page."},
+                "query": {"type": "string", "description": "Optional focus keywords to rank/select relevant passages."},
+                "format": {"type": "string", "enum": ["markdown", "text"], "default": "markdown"},
+                "max_length": {"type": "integer", "default": 6000, "minimum": 500, "maximum": 50000},
+                "chunks_per_source": {"type": "integer", "default": 3, "minimum": 1, "maximum": 8},
+            },
+        },
+        "outputSchema": _EXTRACT_OUTPUT_SCHEMA,
+    },
+    {
+        "name": "web_crawl",
+        "description": (
+            "Discover links (map) or crawl multiple pages within a website/documentation domain safely. "
+            "WHEN TO USE: Exploring documentation trees, finding subpages under a seed URL, or mapping site structure. "
+            "WHEN NOT TO USE: Reading a single known page (use web_extract) or broad multi-site web search (use web_search)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Seed URL to crawl or map."},
+                "mode": {"type": "string", "enum": ["crawl", "map"], "default": "crawl"},
+                "instructions": {
+                    "type": "string",
+                    "description": "Optional natural-language focus instructions to rank pages/chunks.",
+                },
+                "max_depth": {"type": "integer", "default": 1, "minimum": 1, "maximum": 3},
+                "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
+                "select_paths": {"type": "array", "items": {"type": "string"}},
+                "exclude_paths": {"type": "array", "items": {"type": "string"}},
+                "allow_external": {"type": "boolean", "default": False},
+                "format": {"type": "string", "enum": ["markdown", "text"], "default": "markdown"},
+            },
+            "required": ["url"],
+        },
+        "outputSchema": _CRAWL_OUTPUT_SCHEMA,
+    },
+    {
+        "name": "find_similar",
+        "description": (
+            "Find web pages semantically and topically similar to a reference URL. "
+            "WHEN TO USE: Discovering alternatives, competitors, related docs, or follow-up articles given an example URL. "
+            "WHEN NOT TO USE: Searching by keywords (use web_search) or reading the URL itself (use web_extract)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Reference URL to find similar pages for."},
+                "num_results": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
+                "exclude_source_domain": {"type": "boolean", "default": True},
+                "include_domains": {"type": "array", "items": {"type": "string"}},
+                "exclude_domains": {"type": "array", "items": {"type": "string"}},
+                "category": {"type": "string"},
+            },
+            "required": ["url"],
+        },
+        "outputSchema": _SIMILAR_OUTPUT_SCHEMA,
+    },
+]
 
 # Tool schemas exposed via MCP tools/list
 TOOLS_DEFINITIONS: list[dict[str, Any]] = [
@@ -283,12 +460,15 @@ TOOLS_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "searxng_health",
-        "description": ("Check the health and reachability of the local SearXNG server instance."),
+        "description": (
+            "[Deprecated alias — check server health] Check the health and reachability of the local SearXNG server instance."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {},
         },
     },
+    *CONSOLIDATED_TOOLS_DEFINITIONS,
 ]
 
 
@@ -337,13 +517,22 @@ def handle_initialize(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def handle_tools_list(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+def _use_consolidated_toolset(explicit: bool | None = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = (os.environ.get("SEARXNG_MCP_TOOLSET") or "").strip().lower()
+    return raw in ("consolidated", "v2", "clean")
+
+
+def handle_tools_list(msg_id: Any, params: dict[str, Any], *, consolidated: bool | None = None) -> dict[str, Any]:
     """Handle tools/list request."""
+    _ = params
+    tools = CONSOLIDATED_TOOLS_DEFINITIONS if _use_consolidated_toolset(consolidated) else TOOLS_DEFINITIONS
     return {
         "jsonrpc": "2.0",
         "id": msg_id,
         "result": {
-            "tools": TOOLS_DEFINITIONS,
+            "tools": tools,
         },
     }
 
@@ -642,6 +831,234 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             },
         }
 
+    elif tool_name == "web_search":
+        query = str(arguments.get("query") or "")
+        w_mode = str(arguments.get("mode") or "balanced").strip().lower()
+        count = _parse_bounded_int(_first_present(arguments.get("count"), 5), default=5, minimum=1, maximum=50)
+        topic = str(arguments.get("topic") or "").strip()
+        category = str(arguments.get("category") or "").strip()
+        engines = str(arguments.get("engines") or "").strip()
+        time_range = str(arguments.get("time_range") or "").strip()
+        start_date = arguments.get("start_date")
+        end_date = arguments.get("end_date")
+        include_domains = _clean_domain_list(arguments.get("include_domains"))
+        exclude_domains = _clean_domain_list(arguments.get("exclude_domains"))
+        include_answer = _parse_bool(arguments.get("include_answer"), default=False)
+        max_tokens = _parse_bounded_int(arguments.get("max_tokens", 3000), default=3000, minimum=500, maximum=16000)
+        page = _parse_bounded_int(
+            _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1
+        )
+        out_format = str(arguments.get("format") or "markdown").strip().lower()
+
+        if w_mode == "research":
+            data = searxng_client.research_query(query=query, max_results=count)
+            is_error = bool(data.get("error"))
+            formatted_text = (
+                json.dumps(_sanitize_json_value(data), ensure_ascii=False, indent=2, allow_nan=False)
+                if out_format == "json_ai"
+                else f"## Research Report: `{query}`\n\n{data.get('report') or data.get('answer') or ''}"
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": formatted_text}],
+                    "structuredContent": _sanitize_json_value(data),
+                    "isError": is_error,
+                },
+            }
+
+        if w_mode not in ("fast", "balanced", "deep"):
+            w_mode = "balanced"
+        ret_kwargs = {
+            "query": query,
+            "mode": w_mode,
+            "count": count,
+            "categories": category
+            if category in ("general", "it", "science", "news", "files", "images", "videos")
+            else "",
+            "engines": engines,
+            "time_range": time_range,
+            "include_domains": include_domains,
+            "exclude_domains": exclude_domains,
+            "topic": topic,
+            "category": category,
+            "start_date": str(start_date) if start_date else None,
+            "end_date": str(end_date) if end_date else None,
+            "max_tokens": max_tokens,
+        }
+        if page > 1:
+            ret_kwargs["pageno"] = page
+        data = searxng_client.retrieval_search(**ret_kwargs)
+        if include_answer and not data.get("error"):
+            ans_data = searxng_client.answer_query(query=query, mode=w_mode, num_results=count)
+            if ans_data.get("answer"):
+                data["answer"] = ans_data["answer"]
+                data["citations"] = ans_data.get("cited_ids", [])
+
+        is_error = bool(data.get("error"))
+        if out_format == "json_ai":
+            formatted_text = json.dumps(_sanitize_json_value(data), ensure_ascii=False, indent=2, allow_nan=False)
+        else:
+            ans_prefix = f"**Answer:** {data['answer']}\n\n" if data.get("answer") else ""
+            formatted_text = ans_prefix + searxng_client.format_markdown(data)
+
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": formatted_text}],
+                "structuredContent": _sanitize_json_value(data),
+                "isError": is_error,
+            },
+        }
+
+    elif tool_name == "web_extract":
+        raw_urls = arguments.get("urls")
+        single_u = str(arguments.get("url") or "").strip()
+        if isinstance(raw_urls, list):
+            url_list = [str(u).strip() for u in raw_urls if u and str(u).strip()]
+        elif isinstance(raw_urls, str) and raw_urls.strip():
+            url_list = [u.strip() for u in raw_urls.split(",") if u.strip()]
+        elif single_u:
+            url_list = [single_u]
+        else:
+            url_list = []
+
+        focus_q = str(arguments.get("query") or "").strip()
+        fmt = "text" if str(arguments.get("format") or "markdown").strip().lower() == "text" else "markdown"
+        max_length = _parse_bounded_int(arguments.get("max_length", 6000), default=6000, minimum=500, maximum=50000)
+        chunks_per_source = _parse_bounded_int(arguments.get("chunks_per_source", 3), default=3, minimum=1, maximum=8)
+
+        if len(url_list) == 1 and not focus_q and fmt == "markdown":
+            single_res = searxng_client.scrape(url=url_list[0], max_length=max_length)
+            if not single_res.get("error"):
+                data = {
+                    "results": [{"url": url_list[0], "raw_content": single_res.get("content", "")}],
+                    "failed_results": [],
+                }
+                text_out = searxng_client.format_scrape_markdown(single_res)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": text_out}],
+                        "structuredContent": _sanitize_json_value(data),
+                        "isError": False,
+                    },
+                }
+
+        data = searxng_client.extract_urls(
+            url_list,
+            output_format=fmt,
+            query=focus_q,
+            chunks_per_source=chunks_per_source,
+        )
+        is_error = bool(data.get("error") or (not data.get("results") and data.get("failed_results")))
+        parts = [
+            f"## {r.get('url')}\n\n{str(r.get('raw_content') or '')[:max_length]}" for r in data.get("results") or []
+        ]
+        if data.get("failed_results"):
+            parts.append(
+                "### Failed\n" + "\n".join(f"- {f.get('url')}: {f.get('error')}" for f in data["failed_results"])
+            )
+        if data.get("error") and not parts:
+            parts.append(f"### Extract Error\n\n{data['error']}")
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": "\n\n---\n\n".join(parts) or "No content extracted."}],
+                "structuredContent": _sanitize_json_value(data),
+                "isError": is_error,
+            },
+        }
+
+    elif tool_name == "web_crawl":
+        url = str(arguments.get("url") or "").strip()
+        c_mode = str(arguments.get("mode") or "crawl").strip().lower()
+        instructions = str(arguments.get("instructions") or "").strip()
+        max_depth = _parse_bounded_int(arguments.get("max_depth", 1), default=1, minimum=1, maximum=3)
+        limit = _parse_bounded_int(arguments.get("limit", 10), default=10, minimum=1, maximum=50)
+        select_paths = _clean_domain_list(arguments.get("select_paths"))
+        exclude_paths = _clean_domain_list(arguments.get("exclude_paths"))
+        allow_external = _parse_bool(arguments.get("allow_external"), default=False)
+        fmt = "text" if str(arguments.get("format") or "markdown").strip().lower() == "text" else "markdown"
+
+        if c_mode == "map":
+            data = searxng_client.map_url(
+                url,
+                instructions=instructions,
+                max_depth=max_depth,
+                limit=limit,
+                select_paths=select_paths,
+                exclude_paths=exclude_paths,
+                allow_external=allow_external,
+            )
+            urls_found = data.get("results") or []
+            md_out = f"## Site Map: `{url}` ({len(urls_found)} URLs)\n\n" + "\n".join(f"- {u}" for u in urls_found)
+        else:
+            data = searxng_client.crawl_url(
+                url,
+                instructions=instructions,
+                max_depth=max_depth,
+                limit=limit,
+                select_paths=select_paths,
+                exclude_paths=exclude_paths,
+                allow_external=allow_external,
+                output_format=fmt,
+            )
+            crawled = data.get("results") or []
+            md_blocks = [f"### {r.get('url')}\n\n{str(r.get('raw_content') or '')[:2000]}" for r in crawled]
+            md_out = f"## Site Crawl: `{url}` ({len(crawled)} pages)\n\n" + "\n\n---\n\n".join(md_blocks)
+
+        is_error = bool(data.get("error"))
+        if is_error:
+            md_out = f"### Crawl Error\n\n{data.get('error')}"
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": md_out}],
+                "structuredContent": _sanitize_json_value(data),
+                "isError": is_error,
+            },
+        }
+
+    elif tool_name == "find_similar":
+        url = str(arguments.get("url") or "").strip()
+        num_results = _parse_bounded_int(arguments.get("num_results", 10), default=10, minimum=1, maximum=50)
+        exc_src = _parse_bool(arguments.get("exclude_source_domain"), default=True)
+        include_domains = _clean_domain_list(arguments.get("include_domains"))
+        exclude_domains = _clean_domain_list(arguments.get("exclude_domains"))
+        category = str(arguments.get("category") or "").strip()
+
+        data = searxng_client.find_similar_urls(
+            url,
+            num_results=num_results,
+            exclude_source_domain=exc_src,
+            include_domains=include_domains,
+            exclude_domains=exclude_domains,
+            category=category,
+        )
+        is_error = bool(data.get("error"))
+        if is_error:
+            md_out = f"### Similar Search Error\n\n{data.get('error')}"
+        else:
+            rows = data.get("results") or []
+            md_out = f"## Similar Pages to `{url}`\n\n" + "\n".join(
+                f"- [{r.get('title') or r.get('url')}]({r.get('url')}) (score: {r.get('score', 0)})" for r in rows
+            )
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": md_out}],
+                "structuredContent": _sanitize_json_value(data),
+                "isError": is_error,
+            },
+        }
+
     elif tool_name == "searxng_health":
         is_healthy, status_msg = searxng_client.check_health()
         return {
@@ -668,7 +1085,7 @@ def _reject_json_constant(const: str) -> Any:
     raise ValueError(f"Non-standard JSON constant not allowed: {const}")
 
 
-def process_message(line: str) -> dict[str, Any] | None:
+def process_message(line: str, *, consolidated: bool | None = None) -> dict[str, Any] | None:
     """Process a single JSON-RPC request/notification line."""
     clean_line = line.strip()
     if not clean_line:
@@ -717,7 +1134,7 @@ def process_message(line: str) -> dict[str, Any] | None:
     elif method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
     elif method == "tools/list":
-        return handle_tools_list(msg_id, params)
+        return handle_tools_list(msg_id, params, consolidated=consolidated)
     elif method == "tools/call":
         try:
             return handle_tools_call(msg_id, params)
@@ -732,8 +1149,62 @@ def process_message(line: str) -> dict[str, Any] | None:
         return make_jsonrpc_error(msg_id, -32601, f"Method not found: '{method}'")
 
 
-def main() -> None:
-    """Main stdio loop for the MCP server."""
+def main(argv: list[str] | None = None) -> None:
+    """Main entrypoint for the MCP server (stdio default, or standalone Streamable HTTP)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="SearXNG GenAI MCP Server")
+    parser.add_argument(
+        "--consolidated",
+        action="store_true",
+        help="Expose only the 4 consolidated tools (web_search, web_extract, web_crawl, find_similar)",
+    )
+    parser.add_argument("--transport", choices=["stdio", "http"], default="stdio", help="MCP transport mode")
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8899, help="HTTP port when --transport http")
+    args, _ = parser.parse_known_args(argv)
+
+    use_consolidated = True if args.consolidated else None
+
+    if args.transport == "http":
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _MCPHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                if self.path.rstrip("/") not in ("/mcp", ""):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                raw_body = self.rfile.read(min(length, 2 * 1024 * 1024)).decode("utf-8", errors="replace")
+                resp = process_message(raw_body, consolidated=use_consolidated)
+                if resp is None:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                out_bytes = json.dumps(_sanitize_json_value(resp), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(out_bytes)))
+                self.end_headers()
+                self.wfile.write(out_bytes)
+
+            def log_message(self, format: str, *log_args: Any) -> None:
+                log_debug(format % log_args)
+
+        log_debug(
+            f"Starting {SERVER_NAME} v{SERVER_VERSION} (Streamable HTTP on http://{args.host}:{args.port}/mcp)..."
+        )
+        srv = ThreadingHTTPServer((args.host, args.port), _MCPHandler)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            srv.shutdown()
+        return
+
     # Ensure Windows stdio uses UTF-8
     with contextlib.suppress(Exception):
         if hasattr(sys.stdin, "reconfigure"):
@@ -749,7 +1220,7 @@ def main() -> None:
 
     try:
         for line in sys.stdin:
-            resp = process_message(line)
+            resp = process_message(line, consolidated=use_consolidated)
             if resp is not None:
                 send_response(resp)
     except KeyboardInterrupt:

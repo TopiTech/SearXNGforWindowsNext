@@ -777,7 +777,9 @@ class TestRetrievalModelsAndBudget(unittest.TestCase):
         fields = set(ModeBudget.__dataclass_fields__) - {"mode"}
         self.assertEqual(ENFORCED_BUDGET_FIELDS | ADVISORY_BUDGET_FIELDS, fields)
         self.assertEqual(ENFORCED_BUDGET_FIELDS & ADVISORY_BUDGET_FIELDS, set())
-        self.assertEqual(ADVISORY_BUDGET_FIELDS, {"max_response_bytes", "max_search_rounds"})
+        self.assertEqual(ADVISORY_BUDGET_FIELDS, set())
+        self.assertIn("max_response_bytes", ENFORCED_BUDGET_FIELDS)
+        self.assertIn("max_search_rounds", ENFORCED_BUDGET_FIELDS)
         for budget in BUDGETS.values():
             self.assertGreaterEqual(budget.max_queries, 1)
             self.assertGreater(budget.request_deadline_ms, 0)

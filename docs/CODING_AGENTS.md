@@ -201,6 +201,19 @@ python tools/searxng_cli.py scrape "https://docs.searxng.org" --max-chars 3000 -
 
 ## 📋 提供ツール仕様
 
+### 統合 MCP ツールセット（`--consolidated` または `POST /mcp` Streamable HTTP 推奨）
+
+LLM のツール選択ミスを防ぐため、4つの明確なツールに整理した統合セットを提供しています（`--consolidated`、環境変数 `SEARXNG_MCP_TOOLSET=consolidated`、または Streamable HTTP `/mcp` で有効化）。すべてのレスポンスは `outputSchema` / `structuredContent` に対応し、旧 `searxng_*` ツール名も後方互換エイリアスとして利用可能です。
+
+- **`web_search`**: Web 検索・垂直ルーティング・多段調査（`mode`: `fast` / `balanced` / `deep` / `research`, `topic`, `category`, `start_date`/`end_date`, `include_answer`）。
+- **`web_extract`**: 既知の 1〜20 件の URL から Markdown/テキスト（HTML & PDF）とフォーカスハイライトを一括抽出。
+- **`web_crawl`**: 指定サイト配下のリンク発見（`mode="map"`）および並列クロール（`mode="crawl"`, SSRF 防御付き）。
+- **`find_similar`**: 参照 URL と意味・トピックが類似するページを探索。
+
+---
+
+### レガシー互換ツール（後方互換エイリアス）
+
 ### 1. `searxng_deep_search` (Exa/Tavily スタイル深層検索) ★推奨★
 
 1 回の呼び出しで「メタ検索 → ドメインスコアリング → 並列非同期スクレイプ → BM25ハイライト抽出 → トークン制御」を一貫して実行します。AIエージェントのターン数とトークン消費を最小化しながら最高密度の回答コンテキストを返します。

@@ -1,0 +1,761 @@
+#!/usr/bin/env python3
+"""Enhanced Content Extraction, PDF Parsing, Date Normalization & SimHash Module.
+
+Provides:
+- High-fidelity Markdown extraction via trafilatura + O(n) HTMLParser fallback
+  preserving headings, fenced code blocks (with language tags), tables, and links
+- PDF text extraction (pypdf / pymupdf when installed, stdlib zlib fallback)
+- Optional Playwright JS-rendering fallback (strictly opt-in + SSRF-guarded)
+- ISO 8601 date normalization from JSON-LD, meta tags, <time>, URL paths, htmldate, and dateparser
+- 64-bit multilingual SimHash for near-duplicate detection across mirrors/reprints
+- Safe link, image, and favicon discovery for crawl/map/Tavily/Exa compatibility
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib
+import io
+import json
+import os
+import re
+import unicodedata
+import urllib.parse
+import zlib
+from datetime import UTC, datetime
+from html.parser import HTMLParser
+from typing import Any
+
+from url_normalizer import is_safe_retrieval_url
+
+try:
+    import trafilatura
+
+    _HAS_TRAFILATURA = True
+except ImportError:
+    trafilatura = None  # type: ignore[assignment]
+    _HAS_TRAFILATURA = False
+
+try:
+    import dateparser
+
+    _HAS_DATEPARSER = True
+except ImportError:
+    dateparser = None  # type: ignore[assignment]
+    _HAS_DATEPARSER = False
+
+try:
+    import htmldate
+
+    _HAS_HTMLDATE = True
+except ImportError:
+    htmldate = None  # type: ignore[assignment]
+    _HAS_HTMLDATE = False
+
+
+_CJK_BLOCK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
+_WORD_RE = re.compile(r"[a-z0-9_+#.-]{2,}", re.IGNORECASE)
+_URL_DATE_RE = re.compile(r"/(20\d{2})[-/](0?[1-9]|1[0-2])(?:[-/](0?[1-9]|[12]\d|3[01]))?(?:/|$|[.?])")
+_ISO_DATE_RE = re.compile(r"^(20\d{2}|19\d{2})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2}))?")
+
+
+def _env_truthy(name: str, default: bool = False) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on", "enable", "enabled")
+
+
+# =========================================================================
+# 1. O(n) Linear HTML-to-Markdown Converter & Link/Image/Favicon Extractors
+# =========================================================================
+
+
+class _LinearMarkdownHTMLParser(HTMLParser):
+    """Linear-time HTML-to-Markdown parser preserving headings, code blocks, lists, and tables."""
+
+    _IGNORE_TAGS = frozenset({"script", "style", "noscript", "iframe", "template", "svg", "head"})
+
+    def __init__(self, base_url: str = "", include_links: bool = True) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.include_links = include_links
+        self._out: list[str] = []
+        self._ignore_depth = 0
+        self._ignore_tag = ""
+        self._in_pre = False
+        self._in_code = False
+        self._code_lang = ""
+        self._link_href: str | None = None
+        self._link_text: list[str] = []
+        self._in_table_row = False
+        self._table_cells: list[str] = []
+        self._in_cell = False
+        self._cell_buf: list[str] = []
+        self._table_header_done = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if self._ignore_depth:
+            if tag_l == self._ignore_tag and tag_l not in ("br", "img", "hr", "meta", "link", "input"):
+                self._ignore_depth += 1
+            return
+
+        if tag_l in self._IGNORE_TAGS:
+            self._ignore_depth = 1
+            self._ignore_tag = tag_l
+            return
+
+        if tag_l in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            level = int(tag_l[1])
+            self._out.append(f"\n\n{'#' * level} ")
+        elif tag_l == "pre":
+            self._in_pre = True
+            self._code_lang = ""
+            cls_attr = attr_map.get("class", "")
+            lang_m = re.search(r"language-([a-z0-9_+-]+)", cls_attr, re.IGNORECASE)
+            if lang_m:
+                self._code_lang = lang_m.group(1).lower()
+            self._out.append(f"\n\n```{self._code_lang}\n")
+        elif tag_l == "code":
+            self._in_code = True
+            if self._in_pre and not self._code_lang:
+                cls_attr = attr_map.get("class", "")
+                lang_m = re.search(r"language-([a-z0-9_+-]+)", cls_attr, re.IGNORECASE)
+                if lang_m and self._out and self._out[-1].startswith("\n\n```"):
+                    self._code_lang = lang_m.group(1).lower()
+                    self._out[-1] = f"\n\n```{self._code_lang}\n"
+            elif not self._in_pre:
+                self._out.append("`")
+        elif tag_l in ("p", "div", "section", "article"):
+            if not self._in_pre:
+                self._out.append("\n\n")
+        elif tag_l == "br":
+            self._out.append("\n")
+        elif tag_l == "li":
+            self._out.append("\n- ")
+        elif tag_l == "blockquote":
+            self._out.append("\n> ")
+        elif tag_l == "table":
+            self._table_header_done = False
+            self._out.append("\n\n")
+        elif tag_l == "tr":
+            self._in_table_row = True
+            self._table_cells = []
+        elif tag_l in ("th", "td"):
+            self._in_cell = True
+            self._cell_buf = []
+        elif tag_l == "a" and self.include_links:
+            href = attr_map.get("href", "").strip()
+            if href and not href.lower().startswith(("javascript:", "mailto:", "data:", "#")):
+                self._link_href = urllib.parse.urljoin(self.base_url, href) if self.base_url else href
+                self._link_text = []
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if self._ignore_depth:
+            if tag_l == self._ignore_tag:
+                self._ignore_depth -= 1
+            return
+
+        if tag_l == "pre":
+            self._in_pre = False
+            self._code_lang = ""
+            self._out.append("\n```\n\n")
+        elif tag_l == "code":
+            if not self._in_pre and self._in_code:
+                self._out.append("`")
+            self._in_code = False
+        elif tag_l in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
+            self._out.append("\n\n")
+        elif tag_l in ("th", "td"):
+            if self._in_cell:
+                cell_txt = re.sub(r"\s+", " ", "".join(self._cell_buf)).strip().replace("|", "\\|")
+                self._table_cells.append(cell_txt)
+                self._in_cell = False
+                self._cell_buf = []
+        elif tag_l == "tr":
+            if self._in_table_row and self._table_cells:
+                row_line = "| " + " | ".join(self._table_cells) + " |"
+                self._out.append(row_line + "\n")
+                if not self._table_header_done:
+                    sep = "| " + " | ".join("---" for _ in self._table_cells) + " |"
+                    self._out.append(sep + "\n")
+                    self._table_header_done = True
+            self._in_table_row = False
+            self._table_cells = []
+        elif tag_l == "table":
+            self._out.append("\n")
+        elif tag_l == "a" and self._link_href is not None:
+            label = re.sub(r"\s+", " ", "".join(self._link_text)).strip()
+            if label:
+                safe_label = label.replace("[", "\\[").replace("]", "\\]")
+                self._out.append(f"[{safe_label}]({self._link_href})")
+            self._link_href = None
+            self._link_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._ignore_depth:
+            return
+        if self._in_cell:
+            self._cell_buf.append(data)
+            return
+        if self._link_href is not None:
+            self._link_text.append(data)
+            return
+        if self._in_pre:
+            self._out.append(data)
+        else:
+            collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+            self._out.append(collapsed)
+
+    def get_markdown(self) -> str:
+        raw = "".join(self._out)
+        # Normalize excessive blank lines outside fenced blocks cleanly
+        raw = re.sub(r"\n{3,}", "\n\n", raw)
+        return raw.strip()
+
+
+def html_to_markdown_fallback(raw_html: str, *, base_url: str = "", include_links: bool = True) -> str:
+    """Convert HTML to clean Markdown in O(n) linear time."""
+    if not raw_html:
+        return ""
+    parser = _LinearMarkdownHTMLParser(base_url=base_url, include_links=include_links)
+    try:
+        parser.feed(raw_html[:1_500_000])
+        parser.close()
+    except Exception:  # noqa: BLE001
+        return ""
+    return parser.get_markdown()
+
+
+def markdown_to_plain_text(md_text: str) -> str:
+    """Strip light Markdown punctuation while keeping code, tables, and readable prose."""
+    if not md_text:
+        return ""
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", md_text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"(?m)^#{1,6}\s+", "", text)
+    text = re.sub(r"```[a-zA-Z0-9_+-]*\n?", "", text)
+    text = text.replace("```", "")
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+class _AssetAndLinkParser(HTMLParser):
+    """Single-pass HTML parser extracting safe links, images, and favicon."""
+
+    def __init__(self, base_url: str = "") -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.links: list[str] = []
+        self.images: list[str] = []
+        self.favicon: str = ""
+        self._seen_links: set[str] = set()
+        self._seen_images: set[str] = set()
+
+    def _resolve_http(self, raw_url: str) -> str:
+        val = (raw_url or "").strip()
+        if not val or val.startswith(("#", "data:", "javascript:", "mailto:", "tel:")):
+            return ""
+        joined = urllib.parse.urljoin(self.base_url, val) if self.base_url else val
+        parsed = urllib.parse.urlsplit(joined)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return ""
+        return joined
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag_l == "a":
+            resolved = self._resolve_http(attr_map.get("href", ""))
+            if resolved and resolved not in self._seen_links and len(self.links) < 500:
+                self._seen_links.add(resolved)
+                self.links.append(resolved)
+        elif tag_l == "img":
+            src = attr_map.get("src") or attr_map.get("data-src") or ""
+            resolved = self._resolve_http(src)
+            if resolved and resolved not in self._seen_images and len(self.images) < 50:
+                self._seen_images.add(resolved)
+                self.images.append(resolved)
+        elif tag_l == "link":
+            rel = attr_map.get("rel", "").lower()
+            if "icon" in rel and not self.favicon:
+                resolved = self._resolve_http(attr_map.get("href", ""))
+                if resolved:
+                    self.favicon = resolved
+        elif tag_l == "meta":
+            prop = attr_map.get("property", "").lower()
+            if prop == "og:image":
+                resolved = self._resolve_http(attr_map.get("content", ""))
+                if resolved and resolved not in self._seen_images and len(self.images) < 50:
+                    self._seen_images.add(resolved)
+                    self.images.append(resolved)
+
+
+def extract_links_and_assets(raw_html: str, base_url: str = "") -> dict[str, Any]:
+    """Extract safe HTTP(S) links, image URLs, and favicon from raw HTML."""
+    if not raw_html:
+        return {"links": [], "images": [], "favicon": ""}
+    parser = _AssetAndLinkParser(base_url=base_url)
+    with contextlib.suppress(Exception):
+        parser.feed(raw_html[:1_000_000])
+        parser.close()
+    favicon = parser.favicon
+    if not favicon and base_url:
+        parsed = urllib.parse.urlsplit(base_url)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            favicon = f"{parsed.scheme}://{parsed.netloc}/favicon.ico"
+    return {
+        "links": parser.links,
+        "images": parser.images,
+        "favicon": favicon,
+    }
+
+
+def extract_html_content(
+    raw_html: str,
+    *,
+    url: str = "",
+    output_format: str = "markdown",
+    include_links: bool = True,
+    include_images: bool = False,
+) -> dict[str, Any]:
+    """Extract high-fidelity Markdown/text, images, favicon, and links from HTML."""
+    if not raw_html or not raw_html.strip():
+        return {
+            "content": "",
+            "markdown": "",
+            "text": "",
+            "images": [],
+            "favicon": "",
+            "links": [],
+            "extraction_method": "empty",
+        }
+
+    md_text = ""
+    plain_text = ""
+    method = "html_fallback"
+
+    if _HAS_TRAFILATURA and trafilatura is not None:
+        with contextlib.suppress(Exception):
+            md_res = trafilatura.extract(
+                raw_html,
+                url=url or None,
+                output_format="markdown",
+                include_comments=False,
+                include_tables=True,
+                include_links=include_links,
+            )
+            if md_res and md_res.strip():
+                md_text = md_res.strip()
+                method = "trafilatura_markdown"
+
+        if output_format == "text" or not md_text:
+            with contextlib.suppress(Exception):
+                txt_res = trafilatura.extract(
+                    raw_html,
+                    url=url or None,
+                    output_format="txt",
+                    include_comments=False,
+                    include_tables=True,
+                )
+                if txt_res and txt_res.strip():
+                    plain_text = txt_res.strip()
+                    if not md_text:
+                        md_text = plain_text
+                        method = "trafilatura_txt"
+
+    # Linear Markdown fallback when trafilatura yields little or drops fenced code/headings
+    fallback_md = html_to_markdown_fallback(raw_html, base_url=url, include_links=include_links)
+    if fallback_md and (not md_text or (len(fallback_md) > len(md_text) * 1.5 and len(md_text) < 250)):
+        md_text = fallback_md
+        method = "linear_markdown"
+
+    if not plain_text and md_text:
+        plain_text = markdown_to_plain_text(md_text)
+
+    assets = extract_links_and_assets(raw_html, base_url=url)
+    primary_content = plain_text if output_format == "text" else md_text
+
+    return {
+        "content": primary_content,
+        "markdown": md_text,
+        "text": plain_text,
+        "images": assets["images"] if include_images else [],
+        "favicon": assets["favicon"],
+        "links": assets["links"],
+        "extraction_method": method,
+    }
+
+
+# =========================================================================
+# 2. PDF Extraction (pypdf / pymupdf with stdlib zlib Flate fallback)
+# =========================================================================
+
+
+def is_pdf_payload(data: bytes | str, content_type: str = "", url: str = "") -> bool:
+    """Detect whether a fetched payload is a PDF document."""
+    ct = (content_type or "").lower()
+    if "application/pdf" in ct or "application/x-pdf" in ct:
+        return True
+    if isinstance(data, (bytes, bytearray)) and bytes(data[:8]).lstrip().startswith(b"%PDF-"):
+        return True
+    if isinstance(data, str) and data[:8].lstrip().startswith("%PDF-"):
+        return True
+    path_low = url.split("?", 1)[0].split("#", 1)[0].lower()
+    return path_low.endswith(".pdf") and not (isinstance(data, str) and "<html" in data[:500].lower())
+
+
+def _decode_pdf_literal_string(raw: bytes) -> str:
+    """Decode PDF literal string bytes inside parentheses, handling basic escapes."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 0x5C and i + 1 < n:  # backslash
+            nxt = raw[i + 1]
+            esc_map = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+            if nxt in esc_map:
+                out.append(esc_map[nxt])
+                i += 2
+            elif nxt in (0x28, 0x29, 0x5C):
+                out.append(nxt)
+                i += 2
+            elif 0x30 <= nxt <= 0x37:
+                oct_digits = bytes([nxt])
+                j = i + 2
+                while j < min(n, i + 4) and 0x30 <= raw[j] <= 0x37:
+                    oct_digits += bytes([raw[j]])
+                    j += 1
+                out.append(int(oct_digits, 8) & 0xFF)
+                i = j
+            else:
+                i += 2
+        else:
+            out.append(b)
+            i += 1
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return out.decode("latin-1", errors="replace")
+
+
+def _extract_pdf_text_stdlib(data: bytes, max_chars: int) -> str:
+    """Zero-dependency fallback PDF text extractor handling uncompressed and FlateDecode streams."""
+    chunks: list[str] = []
+    # Find stream ... endstream blocks
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\n?endstream", data, re.DOTALL):
+        stream_bytes = m.group(1)
+        decoded = stream_bytes
+        if b"BT" not in stream_bytes:
+            with contextlib.suppress(zlib.error):
+                decoded = zlib.decompress(stream_bytes)
+        if b"BT" not in decoded and b"Tj" not in decoded and b"TJ" not in decoded:
+            continue
+        # Extract literal strings before Tj / TJ operators
+        for str_m in re.finditer(rb"\(((?:\\.|[^\\()])*)\)\s*(?:Tj|'|\"|\])", decoded):
+            txt = _decode_pdf_literal_string(str_m.group(1)).strip()
+            if txt:
+                chunks.append(txt)
+        for arr_m in re.finditer(rb"\[(.*?)\]\s*TJ", decoded, re.DOTALL):
+            parts = [
+                _decode_pdf_literal_string(sub.group(1))
+                for sub in re.finditer(rb"\(((?:\\.|[^\\()])*)\)", arr_m.group(1))
+            ]
+            joined = "".join(parts).strip()
+            if joined:
+                chunks.append(joined)
+        if sum(len(c) for c in chunks) >= max_chars:
+            break
+
+    text = re.sub(r"[ \t]+", " ", " ".join(chunks)).strip()
+    return text[:max_chars]
+
+
+def extract_pdf_text(data: bytes, *, max_chars: int = 100_000) -> str:
+    """Extract readable Markdown-formatted text from raw PDF bytes."""
+    if not data:
+        return ""
+
+    # 1. Try pypdf if installed
+    with contextlib.suppress(ImportError, Exception):
+        pypdf_mod = importlib.import_module("pypdf")
+        reader = pypdf_mod.PdfReader(io.BytesIO(data))
+        pages_out: list[str] = []
+        total_len = 0
+        for idx, page in enumerate(reader.pages, start=1):
+            p_txt = (page.extract_text() or "").strip()
+            if p_txt:
+                section = f"## Page {idx}\n\n{p_txt}"
+                pages_out.append(section)
+                total_len += len(section)
+                if total_len >= max_chars:
+                    break
+        joined = "\n\n".join(pages_out).strip()
+        if joined:
+            return joined[:max_chars]
+
+    # 2. Try pymupdf (fitz) if installed
+    with contextlib.suppress(ImportError, Exception):
+        fitz_mod = importlib.import_module("fitz")
+        doc = fitz_mod.open(stream=data, filetype="pdf")
+        pages_out = []
+        total_len = 0
+        for idx, page in enumerate(doc, start=1):
+            p_txt = (page.get_text("text") or "").strip()
+            if p_txt:
+                section = f"## Page {idx}\n\n{p_txt}"
+                pages_out.append(section)
+                total_len += len(section)
+                if total_len >= max_chars:
+                    break
+        joined = "\n\n".join(pages_out).strip()
+        if joined:
+            return joined[:max_chars]
+
+    # 3. Zero-dependency stdlib fallback
+    return _extract_pdf_text_stdlib(data, max_chars=max_chars)
+
+
+# =========================================================================
+# 3. Optional JS / SPA Fallback Renderer (Playwright, Opt-In, SSRF-Guarded)
+# =========================================================================
+
+
+def looks_like_spa_shell(raw_html: str, extracted_text: str) -> bool:
+    """Detect whether an HTML document appears to be an unrendered JS SPA shell."""
+    if len(extracted_text.strip()) >= 160:
+        return False
+    low = (raw_html or "")[:20000].lower()
+    spa_markers = ('id="root"', "id='root'", 'id="app"', 'id="__next"', "__next_data__", "enable javascript")
+    return any(marker in low for marker in spa_markers) and "<script" in low
+
+
+def render_js_page_if_needed(url: str, *, timeout_sec: float = 8.0) -> str:
+    """Render a JS-heavy SPA page with Playwright if explicitly enabled and installed.
+
+    Every subresource request is intercepted and validated with ``is_safe_retrieval_url``
+    so SSRF protection applies across all browser-initiated requests too.
+    """
+    if not _env_truthy("SEARXNG_ENABLE_JS_RENDER", False):
+        return ""
+    if not is_safe_retrieval_url(url, resolve_dns=True):
+        return ""
+    try:
+        pw_sync = importlib.import_module("playwright.sync_api")
+    except ImportError:
+        return ""
+
+    try:
+        with pw_sync.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                context = browser.new_context(ignore_https_errors=False)
+                page = context.new_page()
+
+                def _route_guard(route: Any) -> None:
+                    req_url = str(getattr(route.request, "url", "") or "")
+                    if is_safe_retrieval_url(req_url, resolve_dns=True):
+                        route.continue_()
+                    else:
+                        route.abort()
+
+                page.route("**/*", _route_guard)
+                page.goto(url, wait_until="networkidle", timeout=int(max(1000, timeout_sec * 1000)))
+                html_out = page.content()
+                return str(html_out or "")
+            finally:
+                browser.close()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# =========================================================================
+# 4. Rich ISO 8601 Date Normalization & Extraction
+# =========================================================================
+
+
+def parse_iso_datetime(val: Any) -> datetime | None:
+    """Parse an arbitrary date string or datetime object into a timezone-aware UTC datetime."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, datetime):
+        return val.astimezone(UTC) if val.tzinfo else val.replace(tzinfo=UTC)
+
+    s = unicodedata.normalize("NFKC", str(val)).strip()
+    if not s:
+        return None
+
+    # Fast path for ISO 8601
+    iso_cand = s.replace("Z", "+00:00")
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(iso_cand)
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+    m = _ISO_DATE_RE.match(s)
+    if m:
+        try:
+            yr, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            hr = int(m.group(4) or 0)
+            mn = int(m.group(5) or 0)
+            sc = int(m.group(6) or 0)
+            return datetime(yr, mo, dy, hr, mn, sc, tzinfo=UTC)
+        except ValueError:
+            pass
+
+    # CJK numeric dates like 2025年3月14日
+    cjk_m = re.search(r"(20\d{2}|19\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", s)
+    if cjk_m:
+        try:
+            return datetime(int(cjk_m.group(1)), int(cjk_m.group(2)), int(cjk_m.group(3)), tzinfo=UTC)
+        except ValueError:
+            pass
+
+    if _HAS_DATEPARSER and dateparser is not None:
+        with contextlib.suppress(Exception):
+            parsed = dateparser.parse(s, settings={"RETURN_AS_TIMEZONE_AWARE": True, "TIMEZONE": "UTC"})
+            if parsed is not None:
+                return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+    return None
+
+
+def normalize_date_to_iso(raw_date: Any) -> str | None:
+    """Normalize a date string/object to UTC ISO 8601 (``YYYY-MM-DDTHH:MM:SSZ``)."""
+    dt = parse_iso_datetime(raw_date)
+    if dt is None:
+        return None
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def extract_date_from_url(url: str) -> str | None:
+    """Extract an ISO date string if embedded cleanly in URL path (e.g. /2025/03/14/)."""
+    if not url:
+        return None
+    path = url.split("?", 1)[0].split("#", 1)[0]
+    m = _URL_DATE_RE.search(path)
+    if not m:
+        return None
+    yr, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3) or 1)
+    try:
+        dt = datetime(yr, mo, dy, tzinfo=UTC)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+
+
+def extract_jsonld_dates(raw_html: str) -> tuple[str | None, str | None]:
+    """Extract (published_at, updated_at) ISO strings from JSON-LD script blocks."""
+    if not raw_html or "ld+json" not in raw_html.lower():
+        return None, None
+    pub_raw: str | None = None
+    mod_raw: str | None = None
+
+    def _walk(node: Any) -> None:
+        nonlocal pub_raw, mod_raw
+        if isinstance(node, dict):
+            if not pub_raw:
+                for k in ("datePublished", "dateCreated", "uploadDate"):
+                    v = node.get(k)
+                    if isinstance(v, str) and v.strip():
+                        pub_raw = v.strip()
+                        break
+            if not mod_raw:
+                v = node.get("dateModified")
+                if isinstance(v, str) and v.strip():
+                    mod_raw = v.strip()
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    _walk(child)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    for m in re.finditer(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        raw_html[:500_000],
+        re.IGNORECASE | re.DOTALL,
+    ):
+        body = m.group(1).strip()
+        if not body:
+            continue
+        with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
+            parsed = json.loads(body)
+            _walk(parsed)
+        if pub_raw and mod_raw:
+            break
+
+    return normalize_date_to_iso(pub_raw), normalize_date_to_iso(mod_raw)
+
+
+def extract_htmldate_iso(raw_html: str, url: str = "") -> str | None:
+    """Use ``htmldate`` as a fallback date detector when meta/JSON-LD tags are absent."""
+    if not _HAS_HTMLDATE or htmldate is None or not raw_html:
+        return None
+    with contextlib.suppress(Exception):
+        found = htmldate.find_date(raw_html[:400_000], url=url or None, outputformat="%Y-%m-%d")
+        if found:
+            return normalize_date_to_iso(found)
+    return None
+
+
+# =========================================================================
+# 5. 64-bit Multilingual SimHash for Near-Duplicate Detection
+# =========================================================================
+
+
+def _simhash_tokens(text: str) -> list[str]:
+    norm = unicodedata.normalize("NFKC", text or "").lower()
+    tokens: list[str] = []
+    non_cjk = _CJK_BLOCK_RE.sub(" ", norm)
+    tokens.extend(_WORD_RE.findall(non_cjk))
+    for blk in _CJK_BLOCK_RE.findall(norm):
+        if len(blk) < 3:
+            tokens.append(blk)
+        else:
+            for i in range(len(blk) - 2):
+                tokens.append(blk[i : i + 3])
+    return tokens
+
+
+def compute_simhash(text: str) -> int:
+    """Compute a 64-bit multilingual SimHash fingerprint for near-duplicate clustering."""
+    tokens = _simhash_tokens(text[:30000])
+    if not tokens:
+        return 0
+    tf: dict[str, int] = {}
+    for t in tokens:
+        tf[t] = tf.get(t, 0) + 1
+
+    vec = [0] * 64
+    for tok, weight in tf.items():
+        digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+        h = int.from_bytes(digest, "big")
+        for bit in range(64):
+            if (h >> bit) & 1:
+                vec[bit] += weight
+            else:
+                vec[bit] -= weight
+
+    fp = 0
+    for bit in range(64):
+        if vec[bit] > 0:
+            fp |= 1 << bit
+    return fp
+
+
+def hamming_distance(a: int, b: int) -> int:
+    """Compute Hamming distance between two 64-bit SimHash integers."""
+    return (a ^ b).bit_count()
+
+
+def simhash_similarity(a: int, b: int) -> float:
+    """Normalized SimHash similarity in [0.0, 1.0]."""
+    if a == 0 or b == 0:
+        return 0.0
+    return 1.0 - (hamming_distance(a, b) / 64.0)

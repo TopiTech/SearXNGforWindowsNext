@@ -370,12 +370,21 @@ class QueryProcessor:
         )
 
     @classmethod
+    def _strip_noisy_trace_tokens(cls, query: str) -> str:
+        """Strip local file paths, line numbers, and hex addresses from error queries."""
+        cleaned = re.sub(r"(?:[A-Za-z]:)?(?:[/\\][\w.\-]+){2,}", " ", query)
+        cleaned = re.sub(r"\bline\s+\d+\b", " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\b0x[0-9a-f]+\b", " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return cleaned
+
+    @classmethod
     def expand_query(
         cls,
         processed: ProcessedQuery,
         mode: str = "balanced",
     ) -> list[str]:
-        """Generate conservative, deterministic auxiliary search queries based on intent.
+        """Generate deterministic, intent- and language-aware auxiliary search queries.
 
         Args:
             processed: The ProcessedQuery object.
@@ -393,9 +402,10 @@ class QueryProcessor:
             return []
 
         expansions: list[str] = []
+        low = base.lower()
 
         if processed.intent == "comparison":
-            if any(w in base.lower() for w in cls.COMPARISON_KEYWORDS):
+            if any(w in low for w in cls.COMPARISON_KEYWORDS):
                 for pat in cls.COMPARISON_PATTERNS:
                     m = pat.search(base)
                     if m:
@@ -413,35 +423,81 @@ class QueryProcessor:
                             break
 
         elif processed.intent == "code":
-            if "documentation" not in base.lower() and "docs" not in base.lower():
-                expansions.append(f"{base} documentation")
-            if norm_mode == "deep" and "github" not in base.lower():
+            # For stack traces / file-path errors, distill the core error message first
+            core = cls._strip_noisy_trace_tokens(base)
+            if core and core.lower() != low and len(core) >= 6:
+                expansions.append(core)
+            if "documentation" not in low and "docs" not in low:
+                if processed.language == "ja":
+                    expansions.append(f"{base} 公式ドキュメント")
+                else:
+                    expansions.append(f"{base} documentation")
+            if norm_mode == "deep" and "github" not in low:
                 expansions.append(f"{base} github")
 
         elif processed.intent == "fresh":
-            if "cve" in base.lower() or "vulnerability" in base.lower():
+            if "cve" in low or "vulnerability" in low:
                 expansions.append(f"{base} advisory")
             elif processed.freshness and processed.freshness.isdigit() and processed.freshness not in base:
                 expansions.append(f"{base} {processed.freshness}")
+            else:
+                suffix = "最新 リリース" if processed.language == "ja" else "release notes"
+                if suffix.split()[0] not in low:
+                    expansions.append(f"{base} {suffix}")
 
         elif processed.intent == "howto":
-            if "tutorial" not in base.lower() and "guide" not in base.lower():
+            if "tutorial" not in low and "guide" not in low:
                 if processed.language == "ja":
                     expansions.append(f"{base} 使い方")
                 elif processed.language == "zh":
                     expansions.append(f"{base} 教程")
                 else:
                     expansions.append(f"{base} tutorial")
+            if norm_mode == "deep":
+                ex_suffix = "実装例" if processed.language == "ja" else "example"
+                if ex_suffix not in low:
+                    expansions.append(f"{base} {ex_suffix}")
 
         elif processed.intent == "research":
-            if "cve" in base.lower() or "vulnerability" in base.lower():
+            if "cve" in low or "vulnerability" in low:
                 expansions.append(f"{base} advisory")
-            if norm_mode == "deep" and "architecture" not in base.lower():
-                expansions.append(f"{base} architecture")
+            elif any(w in low for w in ("paper", "arxiv", "論文", "survey")) and "arxiv" not in low:
+                expansions.append(f"{base} arxiv")
+            if norm_mode == "deep":
+                if "architecture" not in low:
+                    expansions.append(f"{base} 仕組み 解説" if processed.language == "ja" else f"{base} architecture")
+                elif "internals" not in low and "overview" not in low:
+                    expansions.append(f"{base} 詳細" if processed.language == "ja" else f"{base} internals")
 
-        # Cap according to mode
+        elif processed.intent == "factual" and norm_mode == "deep":
+            expansions.append(f"{base} 概要" if processed.language == "ja" else f"{base} overview")
+
+        # Deduplicate preserving order and avoiding exact match with base
+        deduped: list[str] = []
+        for q in expansions:
+            q_clean = re.sub(r"\s+", " ", q).strip()
+            if q_clean and q_clean.lower() != low and q_clean not in deduped:
+                deduped.append(q_clean)
+
         max_exp = 1 if norm_mode == "balanced" else 2
-        return expansions[:max_exp]
+        return deduped[:max_exp]
+
+    @classmethod
+    def infer_auto_parameters(cls, processed: ProcessedQuery) -> dict[str, Any]:
+        """Infer Tavily-style auto_parameters (topic, search_depth, time_range) from query."""
+        topic = "general"
+        low = (processed.clean_no_quotes or processed.original or "").lower()
+        if processed.intent == "fresh" or any(w in low for w in ("news", "速報", "ニュース", "breaking")):
+            topic = "news"
+        elif any(w in low for w in ("stock", "earnings", "10-k", "10-q", "決算", "株価", "finance")):
+            topic = "finance"
+
+        search_depth = "advanced" if processed.intent in ("research", "comparison") else "basic"
+        time_range = processed.freshness if processed.freshness in ("day", "week", "month", "year") else None
+        out: dict[str, Any] = {"topic": topic, "search_depth": search_depth}
+        if time_range:
+            out["time_range"] = time_range
+        return out
 
 
 def process_query(raw_query: str) -> ProcessedQuery:

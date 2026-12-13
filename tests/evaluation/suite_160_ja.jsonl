@@ -1,0 +1,80 @@
+{"id": "ja_s001", "query": "Python asyncio TaskGroup 例外処理 ExceptionGroup", "intent": "code", "category": "code"}
+{"id": "ja_s002", "query": "FastAPI lifespan イベント 非同期 初期化 終了処理", "intent": "code", "category": "code"}
+{"id": "ja_s003", "query": "React useActionState フォーム送信 ペンディング", "intent": "code", "category": "code"}
+{"id": "ja_s004", "query": "TypeScript satisfies 演算子 型推論 活用", "intent": "code", "category": "code"}
+{"id": "ja_s005", "query": "SQLite WALモード Python 並行処理 ロック回避", "intent": "code", "category": "code"}
+{"id": "ja_s006", "query": "Rust tokio select マクロ キャンセル安全性", "intent": "code", "category": "code"}
+{"id": "ja_s007", "query": "Pydantic v2 model_validator バリデーション 実装", "intent": "code", "category": "code"}
+{"id": "ja_s008", "query": "httpx タイムアウト 設定 ストリーミング 読み取り", "intent": "code", "category": "code"}
+{"id": "ja_s009", "query": "Nginx リバースプロキシ WebSocket 設定 手順", "intent": "howto", "category": "howto"}
+{"id": "ja_s010", "query": "PostgreSQL pgvector HNSW インデックス 構築 やり方", "intent": "howto", "category": "howto"}
+{"id": "ja_s011", "query": "MCP サーバー Python 自作 Claude Code 連携 手順", "intent": "howto", "category": "howto"}
+{"id": "ja_s012", "query": "Windows Python サービス 起動 Granian WSGI", "intent": "howto", "category": "howto"}
+{"id": "ja_s013", "query": "GitHub Actions キャッシュ マトリックス 設定 方法", "intent": "howto", "category": "howto"}
+{"id": "ja_s014", "query": "Flask Server-Sent Events ストリーミング 実装", "intent": "howto", "category": "howto"}
+{"id": "ja_s015", "query": "SSRF 対策 DNS ピニング プライベートIP 検証 実装", "intent": "howto", "category": "howto"}
+{"id": "ja_s016", "query": "日本語 全文検索 BM25 N-gram トークナイザ 作り方", "intent": "howto", "category": "howto"}
+{"id": "ja_s017", "query": "ONNX Runtime vs PyTorch CPU 推論 速度 比較", "intent": "comparison", "category": "comparison"}
+{"id": "ja_s018", "query": "BM25 vs ベクトル検索 ハイブリッド RRF 比較", "intent": "comparison", "category": "comparison"}
+{"id": "ja_s019", "query": "FastAPI vs Litestar パフォーマンス 違い 比較", "intent": "comparison", "category": "comparison"}
+{"id": "ja_s020", "query": "SQLite vs DuckDB 分析クエリ 違い どっち", "intent": "comparison", "category": "comparison"}
+{"id": "ja_s021", "query": "Ruff vs Flake8 Pylint 速度 ルール 比較", "intent": "comparison", "category": "comparison"}
+{"id": "ja_s022", "query": "Vite vs Rspack ビルド速度 HMR 比較", "intent": "comparison", "category": "comparison"}
+{"id": "ja_s023", "query": "Trafilatura vs Readability 本文抽出 精度 比較", "intent": "comparison", "category": "comparison"}
+{"id": "ja_s024", "query": "Tavily vs Exa GenAI 検索 API 違い 比較", "intent": "comparison", "category": "comparison"}
+{"id": "ja_s025", "query": "SearXNG メタ検索エンジン アーキテクチャ 仕組み", "intent": "research", "category": "research"}
+{"id": "ja_s026", "query": "Model Context Protocol Streamable HTTP 仕様 解説", "intent": "research", "category": "research"}
+{"id": "ja_s027", "query": "MMR Maximal Marginal Relevance 多様性 リランキング 仕組み", "intent": "research", "category": "research"}
+{"id": "ja_s028", "query": "SimHash 重複ページ 検出 ハミング距離 設計", "intent": "research", "category": "research"}
+{"id": "ja_s029", "query": "プロンプトインジェクション 間接攻撃 検知 防御 仕組み", "intent": "research", "category": "research"}
+{"id": "ja_s030", "query": "Cross-Encoder vs Bi-Encoder 再ランキング 内部構造", "intent": "research", "category": "research"}
+{"id": "ja_s031", "query": "HTTP ETag 304 Not Modified 条件付きキャッシュ 設計", "intent": "research", "category": "research"}
+{"id": "ja_s032", "query": "RAG 評価指標 Faithfulness Context Precision 論文 解説", "intent": "research", "category": "research"}
+{"id": "ja_s033", "query": "CVE-2024-21626 runc コンテナ脱出 脆弱性 セキュリティアドバイザリ", "intent": "cve", "category": "cve"}
+{"id": "ja_s034", "query": "CVE-2024-3094 xz Utils バックドア 技術解説 アドバイザリ", "intent": "cve", "category": "cve"}
+{"id": "ja_s035", "query": "CVE-2024-6387 OpenSSH regreSSHion 脆弱性 詳細", "intent": "cve", "category": "cve"}
+{"id": "ja_s036", "query": "CVE-2025-29927 Next.js ミドルウェア 認証回避 セキュリティ", "intent": "cve", "category": "cve"}
+{"id": "ja_s037", "query": "CVE-2024-38856 Apache OFBiz 認証回避 脆弱性 アドバイザリ", "intent": "cve", "category": "cve"}
+{"id": "ja_s038", "query": "CVE-2024-23897 Jenkins CLI 任意ファイル読み取り 脆弱性", "intent": "cve", "category": "cve"}
+{"id": "ja_s039", "query": "CVE-2024-45337 Go crypto ssh 公開鍵認証 バイパス", "intent": "cve", "category": "cve"}
+{"id": "ja_s040", "query": "CVE-2024-47561 Apache Avro デシリアライズ 脆弱性", "intent": "cve", "category": "cve"}
+{"id": "ja_s041", "query": "bge-m3 多言語 埋め込み ハイブリッド 検索 論文", "intent": "academic", "category": "academic"}
+{"id": "ja_s042", "query": "ColBERT Late Interaction パッセージ検索 論文", "intent": "academic", "category": "academic"}
+{"id": "ja_s043", "query": "HyDE 仮想文書埋め込み ゼロショット検索 論文", "intent": "academic", "category": "academic"}
+{"id": "ja_s044", "query": "Self-RAG 適応的検索 内省トークン 論文", "intent": "academic", "category": "academic"}
+{"id": "ja_s045", "query": "日本語 固有表現抽出 BM25 医療文書 論文 J-STAGE", "intent": "academic", "category": "academic"}
+{"id": "ja_s046", "query": "Reciprocal Rank Fusion RRF 原論文 Cormack", "intent": "academic", "category": "academic"}
+{"id": "ja_s047", "query": "Lost in the Middle 長文コンテキスト 位置バイアス 論文", "intent": "academic", "category": "academic"}
+{"id": "ja_s048", "query": "日本語 大規模言語モデル 検索拡張生成 RAG 評価 論文", "intent": "academic", "category": "academic"}
+{"id": "ja_s049", "query": "Python 3.14 最新 新機能 フリーthreaded GIL 2026", "intent": "fresh", "category": "fresh"}
+{"id": "ja_s050", "query": "TypeScript 5.8 最新 リリース 新機能 まとめ", "intent": "fresh", "category": "fresh"}
+{"id": "ja_s051", "query": "Rust 2024 Edition リリース 変更点 最新", "intent": "fresh", "category": "fresh"}
+{"id": "ja_s052", "query": "Kubernetes 1.32 最新 変更点 リリースノート", "intent": "fresh", "category": "fresh"}
+{"id": "ja_s053", "query": "React 19.1 最新 ニュース リリースノート", "intent": "fresh", "category": "fresh"}
+{"id": "ja_s054", "query": "PostgreSQL 17 最新 リリース パフォーマンス 改善", "intent": "fresh", "category": "fresh"}
+{"id": "ja_s055", "query": "Node.js 24 LTS 最新 スケジュール 変更点", "intent": "fresh", "category": "fresh"}
+{"id": "ja_s056", "query": "SQLite 3.49 最新 リリースノート 更新内容", "intent": "fresh", "category": "fresh"}
+{"id": "ja_s057", "query": "日本銀行 金融政策決定会合 政策金利 発表", "intent": "finance", "category": "finance"}
+{"id": "ja_s058", "query": "トヨタ自動車 有価証券報告書 EDINET 決算 営業利益", "intent": "finance", "category": "finance"}
+{"id": "ja_s059", "query": "ソニーグループ 決算短信 四半期 売上高", "intent": "finance", "category": "finance"}
+{"id": "ja_s060", "query": "東京証券取引所 プライム市場 売買代金 統計", "intent": "finance", "category": "finance"}
+{"id": "ja_s061", "query": "任天堂 決算 説明資料 売上高 営業利益", "intent": "finance", "category": "finance"}
+{"id": "ja_s062", "query": "ソフトバンクグループ 決算 投資損益 NAV", "intent": "finance", "category": "finance"}
+{"id": "ja_s063", "query": "総務省 消費者物価指数 CPI 最新 統計", "intent": "finance", "category": "finance"}
+{"id": "ja_s064", "query": "財務省 貿易統計 輸出入 速報", "intent": "finance", "category": "finance"}
+{"id": "ja_s065", "query": "SearXNG 公式 ドキュメント 英語", "intent": "navigation", "category": "navigation"}
+{"id": "ja_s066", "query": "Python 公式 ドキュメント 日本語", "intent": "navigation", "category": "navigation"}
+{"id": "ja_s067", "query": "MDN Web Docs Fetch API 日本語 公式", "intent": "navigation", "category": "navigation"}
+{"id": "ja_s068", "query": "GitHub REST API 公式ドキュメント", "intent": "navigation", "category": "navigation"}
+{"id": "ja_s069", "query": "Docker Compose 公式 リファレンス", "intent": "navigation", "category": "navigation"}
+{"id": "ja_s070", "query": "IPA 情報処理推進機構 公式 脆弱性対策", "intent": "navigation", "category": "navigation"}
+{"id": "ja_s071", "query": "デジタル庁 公式サイト デザインシステム", "intent": "navigation", "category": "navigation"}
+{"id": "ja_s072", "query": "総務省 統計局 公式サイト e-Stat", "intent": "navigation", "category": "navigation"}
+{"id": "ja_s073", "query": "東京都 オープンデータ カタログ API 仕様", "intent": "local_ja", "category": "local_ja"}
+{"id": "ja_s074", "query": "J-PlatPat 特許情報プラットフォーム 検索 使い方", "intent": "local_ja", "category": "local_ja"}
+{"id": "ja_s075", "query": "e-Gov 法令検索 API XML 取得 方法", "intent": "local_ja", "category": "local_ja"}
+{"id": "ja_s076", "query": "気象庁 防災情報 JSON XML 取得 仕様", "intent": "local_ja", "category": "local_ja"}
+{"id": "ja_s077", "query": "国税庁 インボイス制度 適格請求書 API 公表", "intent": "local_ja", "category": "local_ja"}
+{"id": "ja_s078", "query": "郵便番号 住所検索 日本郵便 CSV ダウンロード", "intent": "local_ja", "category": "local_ja"}
+{"id": "ja_s079", "query": "マイナンバーカード 公的個人認証 JPKI 仕様", "intent": "local_ja", "category": "local_ja"}
+{"id": "ja_s080", "query": "確定申告 e-Tax マイナポータル 連携 手順", "intent": "local_ja", "category": "local_ja"}

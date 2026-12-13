@@ -331,6 +331,49 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output JSON status",
     )
 
+    # Subcommand: extract (multi-URL Markdown/text extractor)
+    extract_parser = subparsers.add_parser("extract", help="Extract Markdown/text from one or more URLs")
+    extract_parser.add_argument("urls", nargs="+", help="One or more URLs to extract")
+    extract_parser.add_argument("-q", "--query", dest="query", default="", help="Optional focus query")
+    extract_parser.add_argument("--format", choices=["markdown", "text"], default="markdown", help="Output format")
+    extract_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
+
+    # Subcommand: crawl / map
+    crawl_parser = subparsers.add_parser("crawl", help="Crawl pages under a seed URL")
+    crawl_parser.add_argument("url", help="Seed URL to crawl")
+    crawl_parser.add_argument("--instructions", default="", help="Focus instructions")
+    crawl_parser.add_argument("--max-depth", type=int, default=1, help="Max crawl depth (1..3)")
+    crawl_parser.add_argument("--limit", type=int, default=10, help="Max pages to crawl")
+    crawl_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
+
+    map_parser = subparsers.add_parser("map", help="Discover and rank URLs under a site")
+    map_parser.add_argument("url", help="Seed URL to map")
+    map_parser.add_argument("--instructions", default="", help="Focus instructions")
+    map_parser.add_argument("--max-depth", type=int, default=1, help="Max map depth (1..3)")
+    map_parser.add_argument("--limit", type=int, default=50, help="Max URLs to discover")
+    map_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
+
+    # Subcommand: similar
+    similar_parser = subparsers.add_parser("similar", help="Find web pages similar to a reference URL")
+    similar_parser.add_argument("url", help="Reference URL")
+    similar_parser.add_argument("-n", "--count", type=int, default=10, help="Number of similar results")
+    similar_parser.add_argument("--category", default="", help="Optional category filter")
+    similar_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
+
+    # Subcommand: answer
+    answer_parser = subparsers.add_parser("answer", help="Get a citation-grounded answer for a question")
+    answer_parser.add_argument("query", help="Question to answer")
+    answer_parser.add_argument("--mode", choices=["fast", "balanced", "deep"], default="balanced")
+    answer_parser.add_argument("-n", "--count", type=int, default=6)
+    answer_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
+
+    # Subcommand: research
+    research_parser = subparsers.add_parser("research", help="Run multi-round iterative research with citations")
+    research_parser.add_argument("query", help="Research topic or instructions")
+    research_parser.add_argument("--rounds", type=int, default=2, help="Max search rounds (1..3)")
+    research_parser.add_argument("-n", "--count", type=int, default=8)
+    research_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
+
     return parser
 
 
@@ -557,6 +600,109 @@ def cmd_health(args: argparse.Namespace) -> int:
     return 0 if is_healthy else 1
 
 
+def cmd_extract(args: argparse.Namespace) -> int:
+    res = searxng_client.extract_urls(
+        args.urls,
+        output_format=args.format,
+        query=args.query,
+        base_url=args.base_url,
+        timeout=args.timeout,
+    )
+    if args.as_json:
+        _print_json(res)
+    else:
+        blocks = [f"## {r.get('url')}\n\n{r.get('raw_content', '')}" for r in res.get("results") or []]
+        _print_output("\n\n---\n\n".join(blocks) if blocks else f"Error: {res.get('error', 'No content')}")
+    return 1 if res.get("error") else 0
+
+
+def cmd_crawl(args: argparse.Namespace) -> int:
+    res = searxng_client.crawl_url(
+        args.url,
+        instructions=args.instructions,
+        max_depth=args.max_depth,
+        limit=args.limit,
+        base_url=args.base_url,
+        timeout=args.timeout,
+    )
+    if args.as_json:
+        _print_json(res)
+    else:
+        rows = res.get("results") or []
+        blocks = [f"### {r.get('url')}\n\n{str(r.get('raw_content') or '')[:1500]}" for r in rows]
+        _print_output(f"## Crawl: {args.url} ({len(rows)} pages)\n\n" + "\n\n---\n\n".join(blocks))
+    return 1 if res.get("error") else 0
+
+
+def cmd_map(args: argparse.Namespace) -> int:
+    res = searxng_client.map_url(
+        args.url,
+        instructions=args.instructions,
+        max_depth=args.max_depth,
+        limit=args.limit,
+        base_url=args.base_url,
+        timeout=args.timeout,
+    )
+    if args.as_json:
+        _print_json(res)
+    else:
+        urls_found = res.get("results") or []
+        _print_output(f"## Site Map: {args.url} ({len(urls_found)} URLs)\n" + "\n".join(f"- {u}" for u in urls_found))
+    return 1 if res.get("error") else 0
+
+
+def cmd_similar(args: argparse.Namespace) -> int:
+    res = searxng_client.find_similar_urls(
+        args.url,
+        num_results=args.count,
+        category=args.category,
+        base_url=args.base_url,
+        timeout=args.timeout,
+    )
+    if args.as_json:
+        _print_json(res)
+    else:
+        rows = res.get("results") or []
+        _print_output("\n".join(f"- [{r.get('title') or r.get('url')}]({r.get('url')})" for r in rows) or "No results.")
+    return 1 if res.get("error") else 0
+
+
+def cmd_answer(args: argparse.Namespace) -> int:
+    res = searxng_client.answer_query(
+        args.query,
+        mode=args.mode,
+        num_results=args.count,
+        base_url=args.base_url,
+        timeout=args.timeout,
+    )
+    if args.as_json:
+        _print_json(res)
+    else:
+        _print_output(
+            f"{res.get('answer', '')}\n\nSources:\n"
+            + "\n".join(f"- [{c.get('id')}] {c.get('url')}" for c in res.get("citations") or [])
+        )
+    return 1 if res.get("error") else 0
+
+
+def cmd_research(args: argparse.Namespace) -> int:
+    res = searxng_client.research_query(
+        args.query,
+        max_rounds=args.rounds,
+        max_results=args.count,
+        base_url=args.base_url,
+        timeout=args.timeout,
+    )
+    if args.as_json:
+        _print_json(res)
+    else:
+        _print_output(
+            f"## Research: {args.query}\n\n{res.get('report', '')}\n\nSources:\n"
+            + "\n".join(f"- [{s.get('id')}] {s.get('url')}" for s in res.get("sources") or [])
+        )
+    return 1 if res.get("error") else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     # Ensure Windows stdout/stderr handles UTF-8 correctly
@@ -581,6 +727,18 @@ def main(argv: list[str] | None = None) -> int:
         exit_code = cmd_scrape(args)
     elif args.command == "health":
         exit_code = cmd_health(args)
+    elif args.command == "extract":
+        exit_code = cmd_extract(args)
+    elif args.command == "crawl":
+        exit_code = cmd_crawl(args)
+    elif args.command == "map":
+        exit_code = cmd_map(args)
+    elif args.command == "similar":
+        exit_code = cmd_similar(args)
+    elif args.command == "answer":
+        exit_code = cmd_answer(args)
+    elif args.command == "research":
+        exit_code = cmd_research(args)
     else:
         parser.print_help()
         exit_code = 1

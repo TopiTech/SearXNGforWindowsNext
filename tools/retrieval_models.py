@@ -25,12 +25,9 @@ class ModeBudget:
 
     Enforced by :class:`retrieval_service.RetrievalService`: query expansion is
     truncated to ``max_queries``, every search/scrape call is clamped to the
-    remaining ``request_deadline_ms``, and the result/page/passage/char/
-    concurrency/timeout limits are applied directly.
-
-    ``max_response_bytes`` and ``max_search_rounds`` are declared advisory
-    targets: the pipeline does not cap the serialized response size and deep
-    mode performs a single search round. See ``ADVISORY_BUDGET_FIELDS``.
+    remaining ``request_deadline_ms``, the result/page/passage/char/
+    concurrency/timeout/search-round limits are applied directly, and serialized
+    payload size is capped to ``max_response_bytes``.
     """
 
     mode: str
@@ -61,13 +58,15 @@ ENFORCED_BUDGET_FIELDS: frozenset[str] = frozenset(
         "max_passages_per_page",
         "max_total_passages",
         "max_total_chars",
+        "max_response_bytes",
         "request_deadline_ms",
         "per_engine_timeout_ms",
         "scrape_timeout_ms",
         "max_concurrency",
+        "max_search_rounds",
     }
 )
-ADVISORY_BUDGET_FIELDS: frozenset[str] = frozenset({"max_response_bytes", "max_search_rounds"})
+ADVISORY_BUDGET_FIELDS: frozenset[str] = frozenset()
 
 
 BUDGETS: dict[str, ModeBudget] = {
@@ -378,10 +377,19 @@ class RetrievalResultItem:
     # part of the schema_version 1.0 payload, but evaluation needs it to count
     # attempted scrapes rather than only successes.
     scrape_error: str = ""
+    author: str = ""
+    favicon: str = ""
+    images: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(
+        self,
+        *,
+        include_raw_content: bool = False,
+        include_images: bool = False,
+        include_favicon: bool = False,
+    ) -> dict[str, Any]:
         """Convert item to the required GenAI JSON structure."""
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "title": self.title,
             "url": self.url,
@@ -400,6 +408,15 @@ class RetrievalResultItem:
             "evidence": [ev.to_dict() for ev in self.evidence],
             "security_flags": self.security_flags,
         }
+        if include_raw_content and self.raw_content:
+            out["raw_content"] = self.raw_content
+        if include_images and self.images:
+            out["images"] = list(self.images)
+        if include_favicon and self.favicon:
+            out["favicon"] = self.favicon
+        if self.author:
+            out["author"] = self.author
+        return out
 
 
 @dataclass
@@ -418,6 +435,11 @@ class RetrievalResponse:
     answers: list[str] = field(default_factory=list)
     infoboxes: list[Any] = field(default_factory=list)
     search: SearchExecutionInfo = field(default_factory=SearchExecutionInfo)
+    images: list[str] = field(default_factory=list)
+    cache_hit: bool = False
+    include_raw_content: bool = False
+    include_images: bool = False
+    include_favicon: bool = False
 
     def __post_init__(self) -> None:
         """Reconcile the flat schema fields with the nested ``search`` view.
@@ -461,13 +483,23 @@ class RetrievalResponse:
             partial=self.partial,
             elapsed_ms=self.elapsed_ms,
         )
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "query": query_dict,
             "search": search_info.to_dict(),
-            "results": [r.to_dict() for r in self.results],
+            "results": [
+                r.to_dict(
+                    include_raw_content=self.include_raw_content,
+                    include_images=self.include_images,
+                    include_favicon=self.include_favicon,
+                )
+                for r in self.results
+            ],
             "warnings": self.warnings,
         }
+        if self.include_images and self.images:
+            out["images"] = list(self.images)
+        return out
 
     def to_markdown(self) -> str:
         """Format the retrieval response into rich, citation-dense Markdown."""

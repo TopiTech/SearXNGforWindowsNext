@@ -1,0 +1,80 @@
+{"id": "en_s001", "query": "python asyncio TaskGroup exception handling", "intent": "code", "category": "code"}
+{"id": "en_s002", "query": "fastapi lifespan context manager startup shutdown", "intent": "code", "category": "code"}
+{"id": "en_s003", "query": "react useActionState form pending state", "intent": "code", "category": "code"}
+{"id": "en_s004", "query": "rust tokio select macro cancellation safety", "intent": "code", "category": "code"}
+{"id": "en_s005", "query": "typescript satisfies operator type inference", "intent": "code", "category": "code"}
+{"id": "en_s006", "query": "go context WithTimeoutCancel cause propagation", "intent": "code", "category": "code"}
+{"id": "en_s007", "query": "nextjs app router server actions revalidatePath", "intent": "code", "category": "code"}
+{"id": "en_s008", "query": "pydantic v2 model_validator before after mode", "intent": "code", "category": "code"}
+{"id": "en_s009", "query": "how to configure nginx reverse proxy websocket", "intent": "howto", "category": "howto"}
+{"id": "en_s010", "query": "how to set up postgresql pgvector hnsw index", "intent": "howto", "category": "howto"}
+{"id": "en_s011", "query": "how to configure sqlite wal mode python concurrency", "intent": "howto", "category": "howto"}
+{"id": "en_s012", "query": "how to deploy windows service python granian", "intent": "howto", "category": "howto"}
+{"id": "en_s013", "query": "how to verify webhook signature hmac sha256 python", "intent": "howto", "category": "howto"}
+{"id": "en_s014", "query": "how to configure github actions matrix strategy cache", "intent": "howto", "category": "howto"}
+{"id": "en_s015", "query": "how to stream server sent events flask response", "intent": "howto", "category": "howto"}
+{"id": "en_s016", "query": "how to pin dns resolution httpx python ssrf", "intent": "howto", "category": "howto"}
+{"id": "en_s017", "query": "onnxruntime vs pytorch cpu inference latency", "intent": "comparison", "category": "comparison"}
+{"id": "en_s018", "query": "bm25 vs dense embedding hybrid retrieval rrf", "intent": "comparison", "category": "comparison"}
+{"id": "en_s019", "query": "fastapi vs litestar performance async benchmark", "intent": "comparison", "category": "comparison"}
+{"id": "en_s020", "query": "duckduckgo vs brave search privacy architecture", "intent": "comparison", "category": "comparison"}
+{"id": "en_s021", "query": "sqlite vs duckdb analytical query performance", "intent": "comparison", "category": "comparison"}
+{"id": "en_s022", "query": "ruff vs flake8 pylint speed ruleset", "intent": "comparison", "category": "comparison"}
+{"id": "en_s023", "query": "vite vs rspack bundler build speed", "intent": "comparison", "category": "comparison"}
+{"id": "en_s024", "query": "trafilatura vs readability article extraction benchmark", "intent": "comparison", "category": "comparison"}
+{"id": "en_s025", "query": "searxng metasearch engine architecture plugins", "intent": "research", "category": "research"}
+{"id": "en_s026", "query": "model context protocol streamable http transport spec", "intent": "research", "category": "research"}
+{"id": "en_s027", "query": "maximal marginal relevance mmr rag diversity", "intent": "research", "category": "research"}
+{"id": "en_s028", "query": "dns rebinding ssrf mitigation pinning architecture", "intent": "research", "category": "research"}
+{"id": "en_s029", "query": "simhash near duplicate web crawling detection", "intent": "research", "category": "research"}
+{"id": "en_s030", "query": "prompt injection indirect retrieval defenses", "intent": "research", "category": "research"}
+{"id": "en_s031", "query": "cross encoder vs bi encoder reranking trade off", "intent": "research", "category": "research"}
+{"id": "en_s032", "query": "http 304 conditional etag caching semantics", "intent": "research", "category": "research"}
+{"id": "en_s033", "query": "CVE-2024-21626 runc container escape advisory", "intent": "cve", "category": "cve"}
+{"id": "en_s034", "query": "CVE-2024-3094 xz utils backdoor technical analysis", "intent": "cve", "category": "cve"}
+{"id": "en_s035", "query": "CVE-2024-6387 openssh regreSSHion signal handler", "intent": "cve", "category": "cve"}
+{"id": "en_s036", "query": "CVE-2024-45337 golang crypto ssh verification bypass", "intent": "cve", "category": "cve"}
+{"id": "en_s037", "query": "CVE-2025-29927 nextjs middleware authorization bypass", "intent": "cve", "category": "cve"}
+{"id": "en_s038", "query": "CVE-2024-38856 apache ofbiz authentication bypass", "intent": "cve", "category": "cve"}
+{"id": "en_s039", "query": "CVE-2024-23897 jenkins cli arbitrary file read", "intent": "cve", "category": "cve"}
+{"id": "en_s040", "query": "CVE-2024-47561 apache avro java schema deserialization", "intent": "cve", "category": "cve"}
+{"id": "en_s041", "query": "bge m3 multilingual embedding dense sparse multi-vector arxiv", "intent": "academic", "category": "academic"}
+{"id": "en_s042", "query": "colbert late interaction passage retrieval paper", "intent": "academic", "category": "academic"}
+{"id": "en_s043", "query": "hyde hypothetical document embeddings zero shot retrieval", "intent": "academic", "category": "academic"}
+{"id": "en_s044", "query": "self rag adaptive retrieval reflection tokens paper", "intent": "academic", "category": "academic"}
+{"id": "en_s045", "query": "reciprocal rank fusion outperforms condorcet cormack", "intent": "academic", "category": "academic"}
+{"id": "en_s046", "query": "ragas automated evaluation retrieval augmented generation", "intent": "academic", "category": "academic"}
+{"id": "en_s047", "query": "Lost in the Middle long context language models", "intent": "academic", "category": "academic"}
+{"id": "en_s048", "query": "flashattention 3 fast exact attention hopper", "intent": "academic", "category": "academic"}
+{"id": "en_s049", "query": "python 3.14 free threaded gil release notes 2026", "intent": "fresh", "category": "fresh"}
+{"id": "en_s050", "query": "latest typescript 5.8 release features update", "intent": "fresh", "category": "fresh"}
+{"id": "en_s051", "query": "rust 2024 edition release notes features", "intent": "fresh", "category": "fresh"}
+{"id": "en_s052", "query": "kubernetes 1.32 changelog release news", "intent": "fresh", "category": "fresh"}
+{"id": "en_s053", "query": "sqlite 3.49 release notes latest changes", "intent": "fresh", "category": "fresh"}
+{"id": "en_s054", "query": "react 19.1 latest release announcement changelog", "intent": "fresh", "category": "fresh"}
+{"id": "en_s055", "query": "postgresql 17 latest release performance improvements", "intent": "fresh", "category": "fresh"}
+{"id": "en_s056", "query": "node.js 24 lts release schedule news", "intent": "fresh", "category": "fresh"}
+{"id": "en_s057", "query": "nvidia sec form 10-k revenue data center", "intent": "finance", "category": "finance"}
+{"id": "en_s058", "query": "microsoft annual report 10-k cloud revenue", "intent": "finance", "category": "finance"}
+{"id": "en_s059", "query": "apple sec filing 10-q services margin", "intent": "finance", "category": "finance"}
+{"id": "en_s060", "query": "federal reserve fomc interest rate decision statement", "intent": "finance", "category": "finance"}
+{"id": "en_s061", "query": "ecb monetary policy press conference rate", "intent": "finance", "category": "finance"}
+{"id": "en_s062", "query": "amd quarterly earnings data center segment", "intent": "finance", "category": "finance"}
+{"id": "en_s063", "query": "alphabet 10-k google cloud operating income", "intent": "finance", "category": "finance"}
+{"id": "en_s064", "query": "tsmc monthly revenue earnings report wafer", "intent": "finance", "category": "finance"}
+{"id": "en_s065", "query": "searxng official documentation", "intent": "navigation", "category": "navigation"}
+{"id": "en_s066", "query": "python official library documentation", "intent": "navigation", "category": "navigation"}
+{"id": "en_s067", "query": "mdn web docs fetch api reference", "intent": "navigation", "category": "navigation"}
+{"id": "en_s068", "query": "github rest api documentation portal", "intent": "navigation", "category": "navigation"}
+{"id": "en_s069", "query": "docker compose official docs reference", "intent": "navigation", "category": "navigation"}
+{"id": "en_s070", "query": "ietf rfc editor official index", "intent": "navigation", "category": "navigation"}
+{"id": "en_s071", "query": "pypi official python package index", "intent": "navigation", "category": "navigation"}
+{"id": "en_s072", "query": "crates.io official rust package registry", "intent": "navigation", "category": "navigation"}
+{"id": "en_s073", "query": "sqlalchemy 2.0 async_sessionmaker expire_on_commit", "intent": "code", "category": "code"}
+{"id": "en_s074", "query": "httpx client ssl verification custom timeout", "intent": "code", "category": "code"}
+{"id": "en_s075", "query": "how to build custom mcp server stdio python", "intent": "howto", "category": "howto"}
+{"id": "en_s076", "query": "how to extract structured pdf text python pypdf", "intent": "howto", "category": "howto"}
+{"id": "en_s077", "query": "hybrid lexical semantic search bm25 cosine weights", "intent": "research", "category": "research"}
+{"id": "en_s078", "query": "opentelemetry semantic conventions http latency metrics", "intent": "research", "category": "research"}
+{"id": "en_s079", "query": "bm25f field weighted ranking robertson zaragoza", "intent": "academic", "category": "academic"}
+{"id": "en_s080", "query": "anthropic model context protocol 2025 specification update", "intent": "fresh", "category": "fresh"}

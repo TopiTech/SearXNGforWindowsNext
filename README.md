@@ -260,11 +260,17 @@ SearXNG for Windows Next は **OpenCode**, **Claude Code**, **Cursor**, **Windsu
 詳細なエージェント別設定手順やトラブルシューティングは [docs/CODING_AGENTS.md](docs/CODING_AGENTS.md) を参照してください。
 
 #### 1. MCP (Model Context Protocol) サーバーとして呼び出す
-エージェント設定ファイルに登録するだけで、以下のツールが利用可能になります：
-- `searxng_deep_search`: **【推奨】** Exa/Tavily スタイルのワンパス深層検索（並列本文抽出＋BM25ハイライト＋ドメイン重み付け）
-- `searxng_search`: 統合Web検索（既定は高速 `json_lite`、`mode="deep"` や `search_depth` 指定で深層検索、URL入力で自動本文抽出に対応）
-- `searxng_scrape`: 特定URLの本文抽出（`query` 指定でBM25ハイライト抽出にも対応）
-- `searxng_health`: SearXNG サーバーの稼働確認
+エージェント設定ファイルに登録するだけで、以下のツールが利用可能になります（`--consolidated` または Streamable HTTP `http://127.0.0.1:8888/mcp` では `outputSchema` / `structuredContent` 対応の統合4ツール `web_search`, `web_extract`, `web_crawl`, `find_similar` を公開し、旧 `searxng_*` もエイリアスとして動作します）：
+- `web_search` / `searxng_retrieval`: 意図別ルーティング＋2層キャッシュ＋ハイブリッド再ランキング検索（`fast` / `balanced` / `deep` / `research`）
+- `web_extract` / `searxng_scrape`: 複数URL（HTML・PDF対応）のMarkdown/テキスト本文抽出＋フォーカスハイライト
+- `web_crawl`: サイトマップ生成（`map`）と範囲制限付きクロール（`crawl`）
+- `find_similar`: 参照URLと意味的・トピック的に類似したページを探索
+
+#### Tavily / Exa 互換 HTTP API
+LangChain, LlamaIndex, Dify, CrewAI, n8n 等の既存クライアントから base URL を差し替えるだけで利用可能です：
+- **Tavily 互換**: `POST /tavily/search`, `/tavily/extract`, `/tavily/crawl`, `/tavily/map`
+- **Exa 互換**: `POST /exa/search`, `/exa/contents`, `/exa/findSimilar`, `/exa/answer`, `/exa/research`
+- **観測・キャッシュ**: `GET /metrics` (Prometheus), `GET /api/metrics`, `GET /api/cache`
 
 - **OpenCode (`opencode.json`):**
   ```json

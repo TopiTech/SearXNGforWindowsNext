@@ -54,8 +54,8 @@ Every request operates under an explicit computational and concurrency budget. N
 
 **Enforcement policy**
 
-- **Enforced:** query variants (`max_queries`, including the original), results/candidate/page/passage/character limits, concurrency, per-engine and scrape timeouts, and the request deadline. The deadline is checked between query variants and before scraping; the remaining time is passed as the call timeout, and a truncated response sets `partial: true` with a warning.
-- **Advisory (declared, not enforced):** `max_response_bytes` (the serialized response is not size-capped) and `max_search_rounds` (deep mode performs a single search round; its extra query variants provide the multi-angle coverage).
+- **Enforced:** query variants (`max_queries`, including the original), results/candidate/page/passage/character/byte limits (`max_response_bytes`), multi-round gap search (`max_search_rounds`), concurrency, per-engine and scrape timeouts, and the request deadline. The deadline is checked between query variants, before Round-2 gap search, and before scraping; the remaining time is passed as the call timeout, and a truncated or byte-capped response sets `partial: true` with a warning.
+- **Advisory:** None (`ADVISORY_BUDGET_FIELDS` is empty; every budget field in `ModeBudget` is enforced).
 
 ---
 
@@ -238,19 +238,28 @@ Provides structured, citation-dense evidence passages:
 
 ---
 
-## 7. Optional Cross-Encoder Neural Reranking
+## 7. Optional Neural Semantic Reranking & BYO-LLM Layer
 
-For environments requiring neural semantic reranking, `sentence-transformers` can be installed:
+### 7.1 CPU ONNX Embeddings & Multilingual Reranking (`fastembed` / `sentence-transformers`)
+For environments requiring neural semantic embeddings or multilingual cross-encoder reranking without PyTorch overhead:
 
 ```powershell
-.\python\python.exe -m pip install sentence-transformers
+.\python\python.exe -m pip install -r config\requirements-ai.txt
 ```
 
-Configuration in code:
-```python
-from cross_encoder_rerank import CrossEncoderConfig, CrossEncoderReranker
+Environment variables (all optional; zero-dependency multilingual BM25 + subword cosine + span proximity + MMR remain active as fallback):
+- `SEARXNG_ENABLE_EMBEDDINGS=true` (`SEARXNG_EMBED_MODEL=intfloat/multilingual-e5-small`)
+- `SEARXNG_ENABLE_CROSS_ENCODER=true` (`SEARXNG_RERANK_MODEL=BAAI/bge-reranker-v2-m3`)
+- `SEARXNG_EMBED_BASE_URL` / `SEARXNG_RERANK_BASE_URL` (BYO OpenAI-compatible, Ollama, Jina, or Cohere HTTP API)
 
-reranker = CrossEncoderReranker(CrossEncoderConfig(enabled=True, model_name="cross-encoder/ms-marco-MiniLM-L-6-v2"))
-```
+### 7.2 Optional BYO-LLM Layer (Default OFF)
+Set `SEARXNG_LLM_BASE_URL` (e.g., Ollama `http://127.0.0.1:11434/v1` or OpenAI-compatible) and `SEARXNG_LLM_MODEL` to enable LLM-powered query rewriting, citation-verified answer synthesis (`include_answer`, `/api/answer`, `/exa/answer`), and multi-round research (`/api/research`, `/exa/research`). When unset, grounded extractive synthesis operates deterministically with zero external LLM calls.
 
-- If `sentence-transformers` is absent or the model download fails, the system automatically falls back to multilingual BM25 lexical reranking with zero disruption or error.
+---
+
+## 8. Tavily & Exa Compatible Endpoints, Consolidated MCP & Observability
+
+- **Tavily Compatible:** `POST /tavily/search`, `POST /tavily/extract`, `POST /tavily/crawl`, `POST /tavily/map`
+- **Exa Compatible:** `POST /exa/search`, `POST /exa/contents`, `POST /exa/findSimilar`, `POST /exa/answer`, `POST /exa/research`
+- **Consolidated MCP (`--consolidated` / `POST /mcp` Streamable HTTP):** Exposes 4 focused tools with `outputSchema` and `structuredContent`: `web_search`, `web_extract`, `web_crawl`, `find_similar` (legacy `searxng_*` names remain callable as aliases).
+- **2-Layer SQLite Cache & Metrics:** `GET /api/cache`, `GET /metrics` (Prometheus), `GET /api/metrics`. Optional bearer/header API key auth via `SEARXNG_API_KEY`.

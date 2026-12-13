@@ -794,3 +794,195 @@ def format_markdown(data: dict[str, Any]) -> str:
         return format_deep_search_markdown(data)
 
     return format_search_markdown(data)
+
+
+def _post_local_json(
+    endpoint_path: str,
+    payload: dict[str, Any],
+    *,
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """POST JSON to a local SearXNG Next GenAI endpoint with SSRF-safe base URL check."""
+    try:
+        target_base = _validate_base_url(base_url)
+    except ValueError as exc:
+        return {"error": f"SearXNG URL エラー: {exc}"}
+
+    t = _resolve_timeout(timeout)
+    url = f"{target_base}{endpoint_path}"
+    headers = dict(DEFAULT_HEADERS)
+    headers["Content-Type"] = "application/json"
+    api_key = (os.environ.get("SEARXNG_API_KEY") or "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=t) as resp:
+            raw_bytes = _read_limited(resp, _MAX_RESPONSE_BYTES)
+            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {"results": data}
+    except urllib.error.HTTPError as e:
+        with contextlib.closing(e):
+            return {"error": f"HTTP エラー {e.code}: {e.reason}"}
+    except urllib.error.URLError as e:
+        return {"error": _make_offline_error_message(target_base, str(e.reason))}
+    except TimeoutError:
+        return {"error": f"リクエストがタイムアウトしました ({t}秒)"}
+    except (OSError, json.JSONDecodeError, ValueError) as e:
+        return {"error": f"通信/解析エラー: {e}"}
+
+
+def extract_urls(
+    urls: list[str] | str,
+    *,
+    output_format: str = "markdown",
+    query: str = "",
+    chunks_per_source: int = 3,
+    include_images: bool = False,
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Extract clean Markdown/text from one or more URLs via ``/tavily/extract``."""
+    url_list = [urls] if isinstance(urls, str) else list(urls)
+    clean_urls = [str(u).strip() for u in url_list if u and str(u).strip()]
+    if not clean_urls:
+        return {"results": [], "failed_results": [], "error": "No URLs provided"}
+    payload: dict[str, Any] = {
+        "urls": clean_urls,
+        "format": output_format,
+        "chunks_per_source": chunks_per_source,
+        "include_images": include_images,
+    }
+    if query.strip():
+        payload["query"] = query.strip()
+    return _post_local_json("/tavily/extract", payload, base_url=base_url, timeout=timeout)
+
+
+def crawl_url(
+    url: str,
+    *,
+    instructions: str = "",
+    max_depth: int = 1,
+    max_breadth: int = 15,
+    limit: int = 10,
+    select_paths: list[str] | None = None,
+    exclude_paths: list[str] | None = None,
+    allow_external: bool = False,
+    output_format: str = "markdown",
+    chunks_per_source: int = 3,
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Crawl a site bounded by depth and limit via ``/tavily/crawl``."""
+    payload: dict[str, Any] = {
+        "url": url,
+        "instructions": instructions,
+        "max_depth": max_depth,
+        "max_breadth": max_breadth,
+        "limit": limit,
+        "allow_external": allow_external,
+        "format": output_format,
+        "chunks_per_source": chunks_per_source,
+    }
+    if select_paths:
+        payload["select_paths"] = select_paths
+    if exclude_paths:
+        payload["exclude_paths"] = exclude_paths
+    return _post_local_json("/tavily/crawl", payload, base_url=base_url, timeout=timeout)
+
+
+def map_url(
+    url: str,
+    *,
+    instructions: str = "",
+    max_depth: int = 1,
+    max_breadth: int = 20,
+    limit: int = 50,
+    select_paths: list[str] | None = None,
+    exclude_paths: list[str] | None = None,
+    allow_external: bool = False,
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Map discovered URLs on a site via ``/tavily/map``."""
+    payload: dict[str, Any] = {
+        "url": url,
+        "instructions": instructions,
+        "max_depth": max_depth,
+        "max_breadth": max_breadth,
+        "limit": limit,
+        "allow_external": allow_external,
+    }
+    if select_paths:
+        payload["select_paths"] = select_paths
+    if exclude_paths:
+        payload["exclude_paths"] = exclude_paths
+    return _post_local_json("/tavily/map", payload, base_url=base_url, timeout=timeout)
+
+
+def find_similar_urls(
+    url: str,
+    *,
+    num_results: int = 10,
+    exclude_source_domain: bool = True,
+    include_domains: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
+    category: str = "",
+    contents: dict[str, Any] | bool | None = None,
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Find web pages semantically similar to ``url`` via ``/exa/findSimilar``."""
+    payload: dict[str, Any] = {
+        "url": url,
+        "numResults": num_results,
+        "excludeSourceDomain": exclude_source_domain,
+    }
+    if include_domains:
+        payload["includeDomains"] = include_domains
+    if exclude_domains:
+        payload["excludeDomains"] = exclude_domains
+    if category:
+        payload["category"] = category
+    if contents is not None:
+        payload["contents"] = contents
+    return _post_local_json("/exa/findSimilar", payload, base_url=base_url, timeout=timeout)
+
+
+def answer_query(
+    query: str,
+    *,
+    mode: str = "balanced",
+    num_results: int = 6,
+    include_text: bool = False,
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Synthesize a citation-grounded answer via ``/api/answer``."""
+    return _post_local_json(
+        "/api/answer",
+        {"query": query, "mode": mode, "numResults": num_results, "text": include_text},
+        base_url=base_url,
+        timeout=timeout,
+    )
+
+
+def research_query(
+    query: str,
+    *,
+    max_rounds: int = 2,
+    max_results: int = 8,
+    mode: str = "deep",
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Run multi-round iterative research via ``/api/research``."""
+    return _post_local_json(
+        "/api/research",
+        {"query": query, "max_rounds": max_rounds, "max_results": max_results, "mode": mode},
+        base_url=base_url,
+        timeout=timeout,
+    )

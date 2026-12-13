@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""Tavily & Exa Compatible HTTP API Handlers, Answer/Research Routes, and Optional Auth.
+
+Exposes drop-in compatibility endpoints on the SearXNG server so GenAI
+frameworks (LangChain, LlamaIndex, Dify, CrewAI, n8n, Open WebUI) can point
+their Tavily or Exa base URL directly at this local instance.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import contextlib
+import hmac
+import os
+import time
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from callable_compat import call_with_supported_kwargs
+from content_extractor import extract_html_content, markdown_to_plain_text
+from crawler import crawl_site, find_similar, map_site
+from llm_layer import OptionalLLMLayer
+from passage_chunker import HeadingPassageChunker
+from query_pipeline import QueryProcessor
+from retrieval_cache import RetrievalCache
+from retrieval_models import RetrievalResponse
+from retrieval_service import RetrievalService
+from semantic_rerank import SemanticReranker
+from telemetry import get_telemetry
+from url_normalizer import is_safe_retrieval_url, normalize_domain_list
+
+_TAVILY_TIME_MAP: dict[str, str] = {
+    "d": "day",
+    "day": "day",
+    "w": "week",
+    "week": "week",
+    "m": "month",
+    "month": "month",
+    "y": "year",
+    "year": "year",
+}
+
+
+def get_configured_api_keys() -> list[str]:
+    """Return configured API keys from SEARXNG_API_KEY / SEARXNG_API_KEYS (empty = unauthenticated)."""
+    keys: list[str] = []
+    for env_name in ("SEARXNG_API_KEY", "SEARXNG_API_KEYS"):
+        raw = (os.environ.get(env_name) or "").strip()
+        if raw:
+            for part in raw.split(","):
+                k = part.strip()
+                if k and k not in keys:
+                    keys.append(k)
+    return keys
+
+
+def verify_api_key(headers: Any, body: dict[str, Any] | None = None, args: Any = None) -> tuple[bool, str]:
+    """Constant-time API key verification when ``SEARXNG_API_KEY`` is configured.
+
+    When no API key env var is set, returns ``(True, "")`` to preserve
+    the unauthenticated localhost-only workflow.
+    """
+    configured = get_configured_api_keys()
+    if not configured:
+        return True, ""
+
+    candidate = ""
+    auth_hdr = str(headers.get("Authorization") or "").strip() if headers else ""
+    if auth_hdr.lower().startswith("bearer "):
+        candidate = auth_hdr[7:].strip()
+    if not candidate and headers:
+        candidate = str(headers.get("X-API-Key") or headers.get("x-api-key") or "").strip()
+    if not candidate and isinstance(body, dict):
+        raw_bk = body.get("api_key")
+        if isinstance(raw_bk, str):
+            candidate = raw_bk.strip()
+    if not candidate and args is not None:
+        candidate = str(args.get("api_key") or "").strip()
+
+    if not candidate:
+        return False, "Missing API key (set Authorization: Bearer <key> or X-API-Key)."
+
+    for expected in configured:
+        if hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8")):
+            return True, ""
+    return False, "Invalid API key."
+
+
+def _coerce_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _coerce_int(val: Any, default: int, minimum: int, maximum: int) -> int:
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    try:
+        n = int(val)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    return max(minimum, min(n, maximum))
+
+
+def _coerce_float(val: Any, default: float | None, minimum: float, maximum: float) -> float | None:
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    try:
+        n = float(val)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    return max(minimum, min(n, maximum))
+
+
+def _build_cached_scraper(
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None,
+) -> Callable[..., dict[str, Any]]:
+    """Wrap raw scrape_func with Layer-2 SQLite TTL cache for extract/crawl/findSimilar."""
+    svc = RetrievalService(scrape_func=scrape_func, cache=cache)
+
+    def _wrapped(
+        url: str,
+        *,
+        livecrawl: str = "preferred",
+        max_age_sec: float | None = None,
+        output_format: str = "markdown",
+        include_images: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return svc._scrape_page_cached(
+            url,
+            livecrawl=livecrawl,
+            max_age_sec=max_age_sec,
+            output_format=output_format,
+            include_images=include_images,
+            **kwargs,
+        )
+
+    return _wrapped
+
+
+def handle_tavily_search(
+    payload: dict[str, Any],
+    *,
+    search_func: Callable[..., dict[str, Any]],
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Handle Tavily ``POST /tavily/search`` requests."""
+    t0 = time.perf_counter()
+    req_id = uuid.uuid4().hex
+    query = str(payload.get("query") or payload.get("q") or "").strip()
+    if not query:
+        return {"error": "Missing required field 'query'", "results": [], "request_id": req_id}, 400
+
+    auto_params = _coerce_bool(payload.get("auto_parameters"), False)
+    processed = QueryProcessor.parse_and_normalize(query)
+    inferred = QueryProcessor.infer_auto_parameters(processed) if auto_params else {}
+
+    raw_depth = str(payload.get("search_depth") or inferred.get("search_depth") or "basic").strip().lower()
+    depth_to_mode = {
+        "ultra-fast": "fast",
+        "fast": "fast",
+        "basic": "balanced",
+        "balanced": "balanced",
+        "advanced": "deep",
+        "deep": "deep",
+    }
+    mode = depth_to_mode.get(raw_depth, "balanced")
+
+    topic = str(payload.get("topic") or inferred.get("topic") or "general").strip().lower()
+    max_results = _coerce_int(payload.get("max_results"), 5, 1, 50)
+    chunks_per_source = _coerce_int(payload.get("chunks_per_source"), 3, 1, 8)
+    max_tokens = _coerce_int(payload.get("max_tokens"), 0, 0, 32000) or None
+
+    raw_inc_ans = payload.get("include_answer")
+    want_answer = bool(raw_inc_ans) and str(raw_inc_ans).strip().lower() not in ("false", "0", "no")
+    ans_depth = "advanced" if str(raw_inc_ans).strip().lower() == "advanced" else "basic"
+
+    raw_inc_raw = payload.get("include_raw_content")
+    raw_fmt = "text" if str(raw_inc_raw).strip().lower() == "text" else "markdown"
+    want_raw = bool(raw_inc_raw) and str(raw_inc_raw).strip().lower() not in ("false", "0", "no")
+    want_images = _coerce_bool(payload.get("include_images"), False)
+    want_favicon = _coerce_bool(payload.get("include_favicon"), False)
+
+    raw_tr = str(payload.get("time_range") or inferred.get("time_range") or "").strip().lower()
+    time_range = _TAVILY_TIME_MAP.get(raw_tr, "")
+    start_date = payload.get("start_date")
+    end_date = payload.get("end_date")
+    if not start_date and payload.get("days") is not None and not isinstance(payload.get("days"), bool):
+        with contextlib.suppress(ValueError, TypeError):
+            days_val = max(1, min(int(payload["days"]), 3650))
+            start_date = (datetime.now(UTC) - timedelta(days=days_val)).strftime("%Y-%m-%d")
+
+    inc_doms = normalize_domain_list(payload.get("include_domains"))
+    exc_doms = normalize_domain_list(payload.get("exclude_domains"))
+    country = str(payload.get("country") or "").strip()
+
+    svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
+    resp: RetrievalResponse = svc.search(
+        query=query,
+        mode=mode,
+        count=max_results,
+        time_range=time_range,
+        include_domains=inc_doms or None,
+        exclude_domains=exc_doms or None,
+        topic=topic,
+        country=country,
+        start_date=str(start_date) if start_date else None,
+        end_date=str(end_date) if end_date else None,
+        chunks_per_source=chunks_per_source,
+        max_tokens=max_tokens,
+        include_raw_content=want_raw,
+        include_images=want_images,
+        include_favicon=want_favicon,
+    )
+
+    answer_text: str | None = None
+    if want_answer:
+        llm = OptionalLLMLayer()
+        synth = llm.synthesize_answer(query, resp.results, depth=ans_depth)
+        answer_text = synth.get("answer") or None
+
+    tavily_results: list[dict[str, Any]] = []
+    for r in resp.results:
+        content_str = "\n...\n".join(ev.text for ev in r.evidence) if r.evidence else r.snippet
+        row: dict[str, Any] = {
+            "title": r.title,
+            "url": r.url,
+            "content": content_str,
+            "score": round(r.score, 4),
+        }
+        if r.published_at:
+            row["published_date"] = r.published_at
+        if want_raw:
+            raw_body = r.raw_content or r.snippet
+            row["raw_content"] = markdown_to_plain_text(raw_body) if raw_fmt == "text" else raw_body
+        if want_favicon and r.favicon:
+            row["favicon"] = r.favicon
+        tavily_results.append(row)
+
+    elapsed_sec = round(time.perf_counter() - t0, 3)
+    get_telemetry().record_request("/tavily/search", mode, elapsed_sec * 1000.0, error=resp.partial)
+
+    out: dict[str, Any] = {
+        "query": query,
+        "answer": answer_text,
+        "images": list(resp.images) if want_images else [],
+        "results": tavily_results,
+        "response_time": elapsed_sec,
+        "request_id": req_id,
+    }
+    if auto_params:
+        out["auto_parameters"] = inferred
+    return out, 200
+
+
+def handle_tavily_extract(
+    payload: dict[str, Any],
+    *,
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Handle Tavily ``POST /tavily/extract`` requests for up to 20 URLs."""
+    t0 = time.perf_counter()
+    req_id = uuid.uuid4().hex
+    raw_urls = payload.get("urls") or payload.get("url")
+    if isinstance(raw_urls, str):
+        url_list = [u.strip() for u in raw_urls.split(",") if u.strip()] if "," in raw_urls else [raw_urls.strip()]
+    elif isinstance(raw_urls, list):
+        url_list = [str(u).strip() for u in raw_urls if u and str(u).strip()]
+    else:
+        url_list = []
+
+    if not url_list:
+        return {
+            "error": "Missing required field 'urls'",
+            "results": [],
+            "failed_results": [],
+            "request_id": req_id,
+        }, 400
+
+    url_list = url_list[:20]
+    fmt = "text" if str(payload.get("format") or "markdown").strip().lower() == "text" else "markdown"
+    want_images = _coerce_bool(payload.get("include_images"), False)
+    want_favicon = _coerce_bool(payload.get("include_favicon"), False)
+    focus_q = str(payload.get("query") or "").strip()
+    chunks_per_source = _coerce_int(payload.get("chunks_per_source"), 3, 1, 8)
+    cached_scraper = _build_cached_scraper(scrape_func, cache)
+    chunker = HeadingPassageChunker()
+    reranker = SemanticReranker()
+
+    def _extract_one(target_u: str) -> tuple[str, dict[str, Any]]:
+        if not is_safe_retrieval_url(target_u, resolve_dns=True):
+            return target_u, {"error": "Blocked unsafe or non-HTTP URL (SSRF protection)"}
+        res = cached_scraper(
+            target_u,
+            output_format=fmt,
+            include_images=want_images,
+            max_length=25000,
+            timeout=10.0,
+        )
+        return target_u, res if isinstance(res, dict) else {"error": "invalid scrape response"}
+
+    fetched: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(url_list))) as pool:
+        futs = [pool.submit(_extract_one, u) for u in url_list]
+        for f in concurrent.futures.as_completed(futs):
+            u_res, data_res = f.result()
+            fetched[u_res] = data_res
+
+    ok_results: list[dict[str, Any]] = []
+    failed_results: list[dict[str, Any]] = []
+    for u in url_list:
+        res = fetched.get(u, {"error": "Extract failed"})
+        err = res.get("error")
+        content = str(res.get("content") or "").strip()
+        if err or not content:
+            failed_results.append({"url": u, "error": str(err or "No extractable content")})
+            continue
+
+        if fmt == "text":
+            content = markdown_to_plain_text(content)
+        if focus_q:
+            passages = chunker.extract_evidence(content, query=focus_q, source_id="ext", max_passages=chunks_per_source)
+            if passages:
+                scores = reranker.score_texts(focus_q, [p.text for p in passages])
+                ranked = [p for p, _ in sorted(zip(passages, scores, strict=True), key=lambda x: x[1], reverse=True)]
+                content = "\n\n---\n\n".join(p.text for p in ranked)
+
+        row: dict[str, Any] = {"url": u, "raw_content": content}
+        if want_images:
+            row["images"] = list(res.get("images") or [])
+        if want_favicon and res.get("favicon"):
+            row["favicon"] = str(res["favicon"])
+        ok_results.append(row)
+
+    elapsed_sec = round(time.perf_counter() - t0, 3)
+    get_telemetry().record_request(
+        "/tavily/extract", fmt, elapsed_sec * 1000.0, error=bool(failed_results and not ok_results)
+    )
+    return {
+        "results": ok_results,
+        "failed_results": failed_results,
+        "response_time": elapsed_sec,
+        "request_id": req_id,
+    }, 200
+
+
+def handle_tavily_crawl(
+    payload: dict[str, Any],
+    *,
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Handle Tavily ``POST /tavily/crawl`` requests."""
+    req_id = uuid.uuid4().hex
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        return {"error": "Missing required field 'url'", "results": [], "request_id": req_id}, 400
+
+    cached_scraper = _build_cached_scraper(scrape_func, cache)
+    fmt = "text" if str(payload.get("format") or "markdown").strip().lower() == "text" else "markdown"
+    res = crawl_site(
+        url,
+        scrape_func=cached_scraper,
+        instructions=str(payload.get("instructions") or ""),
+        max_depth=_coerce_int(payload.get("max_depth"), 1, 1, 3),
+        max_breadth=_coerce_int(payload.get("max_breadth"), 15, 1, 50),
+        limit=_coerce_int(payload.get("limit"), 10, 1, 30),
+        select_paths=payload.get("select_paths"),
+        exclude_paths=payload.get("exclude_paths"),
+        select_domains=payload.get("select_domains"),
+        exclude_domains=payload.get("exclude_domains"),
+        allow_external=_coerce_bool(payload.get("allow_external"), False),
+        output_format=fmt,
+        chunks_per_source=_coerce_int(payload.get("chunks_per_source"), 3, 1, 8),
+    )
+    res["request_id"] = req_id
+    status = 400 if res.get("error") and "SSRF" in str(res.get("error")) else 200
+    get_telemetry().record_request(
+        "/tavily/crawl", fmt, float(res.get("response_time") or 0.0) * 1000.0, error=status != 200
+    )
+    return res, status
+
+
+def handle_tavily_map(
+    payload: dict[str, Any],
+    *,
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Handle Tavily ``POST /tavily/map`` requests."""
+    req_id = uuid.uuid4().hex
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        return {"error": "Missing required field 'url'", "results": [], "request_id": req_id}, 400
+
+    cached_scraper = _build_cached_scraper(scrape_func, cache)
+    res = map_site(
+        url,
+        scrape_func=cached_scraper,
+        instructions=str(payload.get("instructions") or ""),
+        max_depth=_coerce_int(payload.get("max_depth"), 1, 1, 3),
+        max_breadth=_coerce_int(payload.get("max_breadth"), 20, 1, 50),
+        limit=_coerce_int(payload.get("limit"), 50, 1, 100),
+        select_paths=payload.get("select_paths"),
+        exclude_paths=payload.get("exclude_paths"),
+        select_domains=payload.get("select_domains"),
+        exclude_domains=payload.get("exclude_domains"),
+        allow_external=_coerce_bool(payload.get("allow_external"), False),
+    )
+    res.pop("_prefetched_pages", None)
+    res["request_id"] = req_id
+    status = 400 if res.get("error") and "SSRF" in str(res.get("error")) else 200
+    get_telemetry().record_request(
+        "/tavily/map", "map", float(res.get("response_time") or 0.0) * 1000.0, error=status != 200
+    )
+    return res, status
+
+
+def _format_exa_results(
+    resp: RetrievalResponse,
+    *,
+    contents_cfg: dict[str, Any] | bool | None,
+    query: str,
+) -> list[dict[str, Any]]:
+    want_text = False
+    want_highlights = False
+    want_summary = False
+    text_max_chars = 12000
+    highlights_per_url = 3
+
+    if contents_cfg is True:
+        want_text = True
+    elif isinstance(contents_cfg, dict):
+        t_cfg = contents_cfg.get("text")
+        if t_cfg is True or isinstance(t_cfg, dict):
+            want_text = True
+            if isinstance(t_cfg, dict) and t_cfg.get("maxCharacters"):
+                text_max_chars = _coerce_int(t_cfg.get("maxCharacters"), 12000, 200, 50000)
+        h_cfg = contents_cfg.get("highlights")
+        if h_cfg is True or isinstance(h_cfg, dict):
+            want_highlights = True
+            if isinstance(h_cfg, dict) and h_cfg.get("numSentences"):
+                highlights_per_url = _coerce_int(h_cfg.get("numSentences"), 3, 1, 8)
+        s_cfg = contents_cfg.get("summary")
+        if s_cfg is True or isinstance(s_cfg, dict):
+            want_summary = True
+
+    llm = OptionalLLMLayer() if want_summary else None
+    out: list[dict[str, Any]] = []
+    for r in resp.results:
+        item: dict[str, Any] = {
+            "id": r.url,
+            "url": r.url,
+            "title": r.title,
+            "score": round(r.score, 4),
+            "publishedDate": r.published_at,
+            "author": r.author or None,
+        }
+        if want_text:
+            item["text"] = (r.raw_content or r.snippet)[:text_max_chars]
+        if want_highlights:
+            if r.evidence:
+                item["highlights"] = [ev.text for ev in r.evidence[:highlights_per_url]]
+                item["highlightScores"] = [round(ev.score, 4) for ev in r.evidence[:highlights_per_url]]
+            elif r.snippet:
+                item["highlights"] = [r.snippet]
+                item["highlightScores"] = [round(r.score, 4)]
+        if want_summary and llm is not None:
+            sum_q = ""
+            if isinstance(contents_cfg, dict) and isinstance(contents_cfg.get("summary"), dict):
+                sum_q = str(contents_cfg["summary"].get("query") or query)
+            item["summary"] = llm.summarize_text(r.raw_content or r.snippet, query=sum_q or query)
+        if r.favicon:
+            item["favicon"] = r.favicon
+        if r.images:
+            item["image"] = r.images[0]
+        out.append(item)
+    return out
+
+
+def handle_exa_search(
+    payload: dict[str, Any],
+    *,
+    search_func: Callable[..., dict[str, Any]],
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Handle Exa ``POST /exa/search`` requests."""
+    t0 = time.perf_counter()
+    req_id = uuid.uuid4().hex
+    query = str(payload.get("query") or payload.get("q") or "").strip()
+    if not query:
+        return {"error": "Missing required field 'query'", "results": [], "requestId": req_id}, 400
+
+    search_type = str(payload.get("type") or "auto").strip().lower()
+    contents_cfg = payload.get("contents")
+    wants_scrape = bool(contents_cfg)
+    if search_type == "fast":
+        mode = "fast"
+    elif search_type == "deep":
+        mode = "deep"
+    elif search_type == "keyword":
+        mode = "balanced" if wants_scrape else "fast"
+    else:
+        mode = "deep" if (isinstance(contents_cfg, dict) and contents_cfg.get("subpages")) else "balanced"
+
+    num_results = _coerce_int(payload.get("numResults") or payload.get("num_results"), 10, 1, 50)
+    inc_doms = normalize_domain_list(payload.get("includeDomains") or payload.get("include_domains"))
+    exc_doms = normalize_domain_list(payload.get("excludeDomains") or payload.get("exclude_domains"))
+    start_pub = payload.get("startPublishedDate") or payload.get("startCrawlDate")
+    end_pub = payload.get("endPublishedDate") or payload.get("endCrawlDate")
+    category = str(payload.get("category") or "").strip()
+
+    livecrawl = "preferred"
+    max_age_hours: float | None = None
+    if isinstance(contents_cfg, dict):
+        if contents_cfg.get("livecrawl"):
+            livecrawl = str(contents_cfg["livecrawl"]).strip().lower()
+        max_age_hours = _coerce_float(contents_cfg.get("maxAgeHours"), None, 0.0, 8760.0)
+
+    svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
+    resp = svc.search(
+        query=query,
+        mode=mode,
+        count=num_results,
+        include_domains=inc_doms or None,
+        exclude_domains=exc_doms or None,
+        category=category,
+        start_date=str(start_pub) if start_pub else None,
+        end_date=str(end_pub) if end_pub else None,
+        include_text=payload.get("includeText"),
+        exclude_text=payload.get("excludeText"),
+        include_images=True,
+        include_favicon=True,
+        livecrawl=livecrawl,
+        max_age_hours=max_age_hours,
+    )
+    exa_results = _format_exa_results(resp, contents_cfg=contents_cfg, query=query)
+    get_telemetry().record_request("/exa/search", mode, (time.perf_counter() - t0) * 1000.0, error=resp.partial)
+    return {
+        "requestId": req_id,
+        "resolvedSearchType": "hybrid" if mode != "fast" else "keyword",
+        "results": exa_results,
+    }, 200
+
+
+def handle_exa_contents(
+    payload: dict[str, Any],
+    *,
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Handle Exa ``POST /exa/contents`` requests."""
+    t0 = time.perf_counter()
+    req_id = uuid.uuid4().hex
+    raw_urls = payload.get("urls") or payload.get("ids")
+    if isinstance(raw_urls, str):
+        url_list = [raw_urls.strip()] if raw_urls.strip() else []
+    elif isinstance(raw_urls, list):
+        url_list = [str(u).strip() for u in raw_urls if u and str(u).strip()]
+    else:
+        url_list = []
+
+    if not url_list:
+        return {"error": "Missing required field 'urls' or 'ids'", "results": [], "requestId": req_id}, 400
+
+    url_list = url_list[:20]
+    livecrawl = str(payload.get("livecrawl") or "preferred").strip().lower()
+    max_age_h = _coerce_float(payload.get("maxAgeHours"), None, 0.0, 8760.0)
+    max_age_sec = max_age_h * 3600.0 if max_age_h is not None else None
+
+    want_text = payload.get("text", True) is not False
+    text_max_chars = 15000
+    if isinstance(payload.get("text"), dict) and payload["text"].get("maxCharacters"):
+        text_max_chars = _coerce_int(payload["text"]["maxCharacters"], 15000, 200, 50000)
+
+    hl_cfg = payload.get("highlights")
+    want_highlights = hl_cfg is True or isinstance(hl_cfg, dict)
+    hl_query = str(hl_cfg.get("query") or "") if isinstance(hl_cfg, dict) else ""
+    hl_num = _coerce_int(hl_cfg.get("numSentences") if isinstance(hl_cfg, dict) else None, 3, 1, 8)
+
+    sum_cfg = payload.get("summary")
+    want_summary = sum_cfg is True or isinstance(sum_cfg, dict)
+    sum_query = str(sum_cfg.get("query") or "") if isinstance(sum_cfg, dict) else ""
+
+    cached_scraper = _build_cached_scraper(scrape_func, cache)
+    chunker = HeadingPassageChunker()
+    llm = OptionalLLMLayer() if want_summary else None
+
+    def _fetch_one(target_u: str) -> tuple[str, dict[str, Any]]:
+        if not is_safe_retrieval_url(target_u, resolve_dns=True):
+            return target_u, {"error": "Blocked unsafe URL"}
+        res = cached_scraper(
+            target_u,
+            livecrawl=livecrawl,
+            max_age_sec=max_age_sec,
+            output_format="markdown",
+            include_images=True,
+            max_length=text_max_chars,
+            timeout=10.0,
+        )
+        return target_u, res if isinstance(res, dict) else {"error": "invalid scrape response"}
+
+    fetched: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(url_list))) as pool:
+        futs = [pool.submit(_fetch_one, u) for u in url_list]
+        for f in concurrent.futures.as_completed(futs):
+            u_res, d_res = f.result()
+            fetched[u_res] = d_res
+
+    results: list[dict[str, Any]] = []
+    statuses: list[dict[str, Any]] = []
+    for u in url_list:
+        res = fetched.get(u, {"error": "Failed"})
+        if res.get("error") or not res.get("content"):
+            statuses.append(
+                {
+                    "id": u,
+                    "status": "error",
+                    "error": {"tag": "CRAWL_ERROR", "message": str(res.get("error") or "empty")},
+                }
+            )
+            continue
+        statuses.append({"id": u, "status": "success"})
+        body = str(res["content"])
+        raw_html = str(res.get("raw_html") or "")
+        title = str(res.get("title") or "")
+        if not title and raw_html:
+            parsed_html = extract_html_content(raw_html, url=u, output_format="markdown")
+            _ = parsed_html
+        item: dict[str, Any] = {"id": u, "url": u, "title": title or u}
+        if want_text:
+            item["text"] = body[:text_max_chars]
+        if want_highlights:
+            passages = chunker.extract_evidence(
+                body, query=hl_query or title or u, source_id="cnt", max_passages=hl_num
+            )
+            item["highlights"] = [p.text for p in passages]
+            item["highlightScores"] = [round(p.score, 4) for p in passages]
+        if want_summary and llm is not None:
+            item["summary"] = llm.summarize_text(body, query=sum_query or hl_query)
+        if res.get("favicon"):
+            item["favicon"] = res["favicon"]
+        results.append(item)
+
+    get_telemetry().record_request("/exa/contents", livecrawl, (time.perf_counter() - t0) * 1000.0, error=not results)
+    return {"requestId": req_id, "results": results, "statuses": statuses}, 200
+
+
+def handle_exa_find_similar(
+    payload: dict[str, Any],
+    *,
+    search_func: Callable[..., dict[str, Any]],
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Handle Exa ``POST /exa/findSimilar`` requests."""
+    t0 = time.perf_counter()
+    req_id = uuid.uuid4().hex
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        return {"error": "Missing required field 'url'", "results": [], "requestId": req_id}, 400
+    if not is_safe_retrieval_url(url, resolve_dns=True):
+        return {"error": "Blocked unsafe URL (SSRF check failed)", "results": [], "requestId": req_id}, 400
+
+    num_results = _coerce_int(payload.get("numResults") or payload.get("num_results"), 10, 1, 50)
+    exc_src = _coerce_bool(payload.get("excludeSourceDomain"), True)
+    inc_doms = normalize_domain_list(payload.get("includeDomains") or payload.get("include_domains"))
+    exc_doms = normalize_domain_list(payload.get("excludeDomains") or payload.get("exclude_domains"))
+    start_pub = payload.get("startPublishedDate")
+    end_pub = payload.get("endPublishedDate")
+    category = str(payload.get("category") or "").strip()
+
+    resp = find_similar(
+        url,
+        search_func=search_func,
+        scrape_func=scrape_func,
+        num_results=num_results,
+        exclude_source_domain=exc_src,
+        include_domains=inc_doms or None,
+        exclude_domains=exc_doms or None,
+        start_published_date=str(start_pub) if start_pub else None,
+        end_published_date=str(end_pub) if end_pub else None,
+        category=category,
+        cache=cache,
+    )
+    exa_results = _format_exa_results(resp, contents_cfg=payload.get("contents"), query=url)
+    get_telemetry().record_request(
+        "/exa/findSimilar", "similar", (time.perf_counter() - t0) * 1000.0, error=resp.partial
+    )
+    return {"requestId": req_id, "results": exa_results}, 200
+
+
+def handle_answer(
+    payload: dict[str, Any],
+    *,
+    search_func: Callable[..., dict[str, Any]],
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Handle ``/exa/answer`` and ``/api/answer`` requests."""
+    t0 = time.perf_counter()
+    req_id = uuid.uuid4().hex
+    query = str(payload.get("query") or payload.get("q") or "").strip()
+    if not query:
+        return {"error": "Missing required field 'query'", "answer": "", "citations": [], "requestId": req_id}, 400
+
+    num_results = _coerce_int(payload.get("numResults") or payload.get("count") or payload.get("max_results"), 6, 1, 20)
+    include_text = _coerce_bool(payload.get("text"), False)
+    mode = str(payload.get("mode") or "balanced").strip().lower()
+    if mode not in ("fast", "balanced", "deep"):
+        mode = "balanced"
+
+    svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
+    resp = svc.search(query=query, mode=mode, count=num_results)
+    llm = OptionalLLMLayer()
+    synth = llm.synthesize_answer(query, resp.results, depth="advanced")
+
+    citations: list[dict[str, Any]] = []
+    for r in resp.results:
+        c: dict[str, Any] = {
+            "id": r.id,
+            "url": r.url,
+            "title": r.title,
+            "publishedDate": r.published_at,
+            "author": r.author or None,
+        }
+        if include_text:
+            c["text"] = r.raw_content or r.snippet
+        citations.append(c)
+
+    get_telemetry().record_request("/api/answer", mode, (time.perf_counter() - t0) * 1000.0, error=resp.partial)
+    return {
+        "requestId": req_id,
+        "query": query,
+        "answer": synth["answer"],
+        "answer_mode": synth["answer_mode"],
+        "citations": citations,
+        "cited_ids": synth["citations"],
+    }, 200
+
+
+def handle_research(
+    payload: dict[str, Any],
+    *,
+    search_func: Callable[..., dict[str, Any]],
+    scrape_func: Callable[..., dict[str, Any]],
+    cache: RetrievalCache | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Handle ``/api/research`` and ``/exa/research`` requests."""
+    req_id = uuid.uuid4().hex
+    query = str(payload.get("query") or payload.get("q") or payload.get("instructions") or "").strip()
+    if not query:
+        return {"error": "Missing required field 'query' or 'instructions'", "requestId": req_id}, 400
+
+    max_rounds = _coerce_int(payload.get("max_rounds"), 2, 1, 3)
+    max_results = _coerce_int(payload.get("max_results") or payload.get("count"), 8, 1, 20)
+    mode = str(payload.get("mode") or "deep").strip().lower()
+    if mode not in ("fast", "balanced", "deep"):
+        mode = "deep"
+
+    svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
+    llm = OptionalLLMLayer()
+    res = llm.run_research(
+        query,
+        retrieval_service=svc,
+        max_rounds=max_rounds,
+        max_results=max_results,
+        mode=mode,
+    )
+    res["requestId"] = req_id
+    get_telemetry().record_request("/api/research", mode, float(res.get("elapsed_ms") or 0.0), error=False)
+    return res, 200
+
+
+def call_compat_callable(fn: Callable[..., Any], **kwargs: Any) -> Any:
+    return call_with_supported_kwargs(fn, **kwargs)

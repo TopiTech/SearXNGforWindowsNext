@@ -14,6 +14,12 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+from content_extractor import (
+    extract_date_from_url,
+    extract_htmldate_iso,
+    extract_jsonld_dates,
+    normalize_date_to_iso,
+)
 from lexical_rerank import BM25Reranker, MultilingualTokenizer
 
 try:
@@ -247,6 +253,43 @@ class HTMLMetadataExtractor:
                         out["title"] = str(t_el[0]).strip()
             except (AttributeError, KeyError, TypeError, ValueError, IndexError, lxml.etree.LxmlError):
                 pass
+
+        # 3. JSON-LD datePublished / dateModified extraction
+        if not out["published_at"] or not out["updated_at"]:
+            ld_pub, ld_mod = extract_jsonld_dates(raw_html)
+            if ld_pub and not out["published_at"]:
+                out["published_at"] = ld_pub
+                out["date_source"] = "json_ld"
+                out["date_confidence"] = "high"
+            if ld_mod and not out["updated_at"]:
+                out["updated_at"] = ld_mod
+
+        # 4. URL embedded date or htmldate fallback
+        if not out["published_at"] and fallback_url:
+            url_date = extract_date_from_url(fallback_url)
+            if url_date:
+                out["published_at"] = url_date
+                out["date_source"] = "url_path"
+                out["date_confidence"] = "medium"
+
+        if not out["published_at"]:
+            hd = extract_htmldate_iso(raw_html, url=fallback_url)
+            if hd:
+                out["published_at"] = hd
+                out["date_source"] = "htmldate"
+                out["date_confidence"] = "medium"
+
+        # Normalize non-ISO date strings while keeping clean YYYY-MM-DD exact
+        for date_field in ("published_at", "updated_at"):
+            val = out.get(date_field)
+            if isinstance(val, str) and val.strip():
+                v = val.strip()
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+                    out[date_field] = v
+                else:
+                    iso_v = normalize_date_to_iso(v)
+                    if iso_v:
+                        out[date_field] = iso_v
 
         if out["canonical_url"] and fallback_url:
             out["canonical_url"] = urllib.parse.urljoin(fallback_url, out["canonical_url"])

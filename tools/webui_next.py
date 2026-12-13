@@ -44,8 +44,14 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 import agentic_search
+import compat_api
+import content_extractor
+import llm_layer
+import mcp_server
+import retrieval_cache
 import retrieval_service
 import searxng_client
+import telemetry
 import url_normalizer
 
 logger = logging.getLogger(__name__)
@@ -207,6 +213,10 @@ def _scrape_url_direct(
     url: str,
     max_length: int = 12000,
     timeout: float = 6.0,
+    etag: str = "",
+    last_modified: str = "",
+    output_format: str = "markdown",
+    include_images: bool = False,
 ) -> dict[str, Any]:
     """Thread-safe in-process URL scraper reusing webapp.py's SSRF-hardened DNS pinning.
 
@@ -430,6 +440,29 @@ def _scrape_url_direct(
         redirect_deadline = time.monotonic() + eff_stream_timeout
         current_url = clean_url
         downloaded = ""
+        raw_bytes_payload: bytes | None = None
+        resp_content_type = ""
+        resp_etag = ""
+        resp_last_modified = ""
+
+        def _read_stream_bytes_bounded(resp_obj: Any, read_dur: float) -> bytes:
+            cl_hdr = resp_obj.headers.get("content-length") if hasattr(resp_obj, "headers") else None
+            if cl_hdr:
+                cl_str = str(cl_hdr).strip()
+                if cl_str.isascii() and cl_str.isdigit() and (len(cl_str) > 15 or int(cl_str) > 5 * 1024 * 1024):
+                    raise too_large_exc_cls()
+            st = time.monotonic()
+            chunks_b: list[bytes] = []
+            tot_b = 0
+            for ch in resp_obj.iter_bytes():
+                if time.monotonic() - st > read_dur:
+                    raise TimeoutError("PDF response read timed out")
+                tot_b += len(ch)
+                if tot_b > 5 * 1024 * 1024:
+                    raise too_large_exc_cls()
+                chunks_b.append(ch)
+            return b"".join(chunks_b)
+
         for _ in range(5):
             remaining_s = redirect_deadline - time.monotonic()
             if remaining_s <= 0:
@@ -445,14 +478,35 @@ def _scrape_url_direct(
                 raise blocked_exc_cls(f"Blocked invalid scheme during redirect: {cur_parsed.scheme}")
             safe_ips, original_host, port, safe_url = _resolve_safe_ip(current_url)
             headers = {"User-Agent": ua}
+            if etag:
+                headers["If-None-Match"] = etag
+            if last_modified:
+                headers["If-Modified-Since"] = last_modified
             with (
                 webapp_mod.pinned_dns(original_host, safe_ips, port),
                 active_client.stream("GET", safe_url, headers=headers, timeout=hop_timeout) as response,
             ):
+                if response.status_code == 304:
+                    return {"url": clean_url, "content": "", "not_modified": True}
                 if response.status_code not in (301, 302, 303, 307, 308):
                     response.raise_for_status()
                     read_budget = max(0.1, redirect_deadline - time.monotonic())
-                    downloaded = webapp_mod._read_scrape_response(response, max_duration=min(read_budget, 15.0))
+                    resp_headers = getattr(response, "headers", {}) or {}
+                    resp_content_type = str(resp_headers.get("content-type") or "").lower()
+                    resp_etag = str(resp_headers.get("etag") or "")
+                    resp_last_modified = str(resp_headers.get("last-modified") or "")
+                    is_pdf_hint = (
+                        "application/pdf" in resp_content_type
+                        or "application/x-pdf" in resp_content_type
+                        or current_url.split("?", 1)[0].split("#", 1)[0].lower().endswith(".pdf")
+                    )
+                    if is_pdf_hint and hasattr(response, "iter_bytes"):
+                        raw_bytes_payload = _read_stream_bytes_bounded(response, min(read_budget, 15.0))
+                        if not content_extractor.is_pdf_payload(raw_bytes_payload, resp_content_type, current_url):
+                            downloaded = raw_bytes_payload.decode("utf-8", errors="replace")
+                            raw_bytes_payload = None
+                    else:
+                        downloaded = webapp_mod._read_scrape_response(response, max_duration=min(read_budget, 15.0))
                     break
                 location = response.headers.get("location")
                 if not location or not location.strip():
@@ -461,17 +515,88 @@ def _scrape_url_direct(
         else:
             raise RuntimeError("Too many redirects")
 
+        # Handle PDF payloads cleanly
+        if raw_bytes_payload is not None:
+            pdf_text = content_extractor.extract_pdf_text(raw_bytes_payload, max_chars=max(50000, max_length or 50000))
+            if not pdf_text:
+                return {"url": clean_url, "content": "", "error": "PDFからテキストを抽出できませんでした。"}
+            orig_len = len(pdf_text)
+            is_truncated = bool(max_length and max_length > 0 and orig_len > max_length)
+            final_pdf = pdf_text[:max_length] if is_truncated else pdf_text
+            return {
+                "url": clean_url,
+                "content": final_pdf,
+                "markdown": final_pdf,
+                "raw_html": "",
+                "content_type": "pdf",
+                "etag": resp_etag,
+                "last_modified": resp_last_modified,
+                "is_truncated": is_truncated,
+                "original_length": orig_len,
+            }
+
         content_text = None
+        md_text = None
         if downloaded and hasattr(webapp_mod, "trafilatura"):
             try:
-                content_text = webapp_mod.trafilatura.extract(downloaded, include_comments=False, include_tables=True)
+                if output_format == "markdown":
+                    try:
+                        md_text = webapp_mod.trafilatura.extract(
+                            downloaded,
+                            output_format="markdown",
+                            include_comments=False,
+                            include_tables=True,
+                            include_links=True,
+                        )
+                    except TypeError:
+                        md_text = webapp_mod.trafilatura.extract(
+                            downloaded,
+                            include_comments=False,
+                            include_tables=True,
+                        )
+                    content_text = md_text
+                else:
+                    content_text = webapp_mod.trafilatura.extract(
+                        downloaded,
+                        include_comments=False,
+                        include_tables=True,
+                    )
             except (ValueError, RuntimeError, TypeError, AttributeError):
                 content_text = None
 
+        if downloaded and content_extractor.looks_like_spa_shell(downloaded, content_text or ""):
+            rendered = content_extractor.render_js_page_if_needed(
+                clean_url, timeout_sec=max(2.0, min(8.0, redirect_deadline - time.monotonic()))
+            )
+            if rendered:
+                downloaded = rendered
+                parsed_rendered = content_extractor.extract_html_content(
+                    rendered,
+                    url=clean_url,
+                    output_format=output_format,
+                    include_links=True,
+                    include_images=include_images,
+                )
+                content_text = parsed_rendered.get("content") or content_text
+                md_text = parsed_rendered.get("markdown") or md_text
+
+        assets = (
+            content_extractor.extract_links_and_assets(downloaded, base_url=clean_url)
+            if downloaded
+            else {"links": [], "images": [], "favicon": ""}
+        )
+
+        if (not content_text or (len(content_text) < 200 and output_format == "markdown")) and downloaded:
+            md_fallback = content_extractor.html_to_markdown_fallback(
+                downloaded, base_url=clean_url, include_links=True
+            )
+            if md_fallback and (not content_text or len(md_fallback) > len(content_text) * 1.5):
+                md_text = md_fallback
+                content_text = (
+                    content_extractor.markdown_to_plain_text(md_fallback) if output_format == "text" else md_fallback
+                )
+
         if not content_text and downloaded:
-            # Fallback to linear-time HTML text extraction (ReDoS-safe; the
-            # former chained case-insensitive tag-stripping regex calls had
-            # super-linear worst-case cost on adversarial HTML).
             sample_html = downloaded[:1_000_000]
             raw_text = _strip_html_to_text(sample_html)
             if raw_text:
@@ -489,7 +614,14 @@ def _scrape_url_direct(
         return {
             "url": clean_url,
             "content": content_text,
+            "markdown": (md_text or content_text)[:max_length] if is_truncated else (md_text or content_text),
             "raw_html": downloaded,
+            "images": assets.get("images", []) if include_images else [],
+            "favicon": assets.get("favicon", ""),
+            "links": assets.get("links", []),
+            "etag": resp_etag,
+            "last_modified": resp_last_modified,
+            "content_type": "html",
             "is_truncated": is_truncated,
             "original_length": orig_len,
         }
@@ -744,6 +876,20 @@ def execute_server_retrieval_search(
     pageno: int = 1,
     base_url: str | None = None,
     timeout: float | None = None,
+    topic: str = "",
+    category: str = "",
+    country: str = "",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    chunks_per_source: int | None = None,
+    max_tokens: int | None = None,
+    include_raw_content: bool = False,
+    include_images: bool = False,
+    include_favicon: bool = False,
+    include_answer: bool = False,
+    livecrawl: str = "preferred",
+    max_age_hours: float | None = None,
+    use_cache: bool | None = None,
 ) -> dict[str, Any]:
     """Execute high-quality retrieval pipeline in-process, returning GenAI Structured Schema dict."""
     count_int = _parse_int(count, default=5, minimum=1, maximum=50)
@@ -779,6 +925,10 @@ def execute_server_retrieval_search(
         max_length: int = 12000,
         base_url: str | None = None,
         timeout: float = 6.0,
+        etag: str = "",
+        last_modified: str = "",
+        output_format: str = "markdown",
+        include_images: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         _ = base_url
@@ -787,9 +937,16 @@ def execute_server_retrieval_search(
             url=url,
             max_length=max_length,
             timeout=timeout,
+            etag=etag,
+            last_modified=last_modified,
+            output_format=output_format,
+            include_images=include_images,
         )
 
-    svc = retrieval_service.get_retrieval_service(search_func=_s_func, scrape_func=_sc_func)
+    cache_enabled = use_cache if use_cache is not None else (webapp_mod is not None and hasattr(webapp_mod, "app"))
+    active_cache = retrieval_cache.get_server_cache() if cache_enabled else None
+
+    svc = retrieval_service.get_retrieval_service(search_func=_s_func, scrape_func=_sc_func, cache=active_cache)
     resp = svc.search(
         query=query,
         mode=mode,
@@ -802,10 +959,29 @@ def execute_server_retrieval_search(
         pageno=page_num,
         base_url=safe_base_url,
         timeout=timeout,
+        topic=topic,
+        category=category,
+        country=country,
+        start_date=start_date,
+        end_date=end_date,
+        chunks_per_source=chunks_per_source,
+        max_tokens=max_tokens,
+        include_raw_content=include_raw_content,
+        include_images=include_images,
+        include_favicon=include_favicon,
+        livecrawl=livecrawl,
+        max_age_hours=max_age_hours,
     )
     data = resp.to_dict()
     data["markdown"] = resp.to_markdown()
     data["page"] = page_num
+    data["cache_hit"] = resp.cache_hit
+    if include_answer and resp.results:
+        synth = llm_layer.OptionalLLMLayer().synthesize_answer(query, resp.results, depth="basic")
+        if synth.get("answer"):
+            data["answer"] = synth["answer"]
+            data["answer_mode"] = synth.get("answer_mode", "extractive")
+            data["citations"] = synth.get("citations", [])
     return data
 
 
@@ -896,20 +1072,38 @@ def get_ai_info(webapp_mod: Any = None, host_url: str = "http://127.0.0.1:8888")
             "ai_workspace": "/ai",
             "deep_search": "/deep_search",
             "retrieval": "/api/retrieval",
+            "answer": "/api/answer",
+            "research": "/api/research",
+            "crawl": "/api/crawl",
+            "map": "/api/map",
+            "tavily_search": "/tavily/search",
+            "tavily_extract": "/tavily/extract",
+            "tavily_crawl": "/tavily/crawl",
+            "tavily_map": "/tavily/map",
+            "exa_search": "/exa/search",
+            "exa_contents": "/exa/contents",
+            "exa_find_similar": "/exa/findSimilar",
+            "exa_answer": "/exa/answer",
+            "exa_research": "/exa/research",
+            "mcp_http": "/mcp",
+            "metrics": "/metrics",
             "json_lite": "/search?format=json_lite",
             "scrape": "/scrape",
             "scrape_analyze": "/api/scrape_analyze",
             "health": "/healthz",
         },
         "snippets": {
-            "claude_code": f'claude mcp add searxng -- "{python_exe}" "{mcp_py}"',
+            "claude_code": f'claude mcp add searxng -- "{python_exe}" "{mcp_py}" --consolidated',
             "cursor_mcp": cursor_mcp,
             "opencode_json": opencode_mcp,
+            "mcp_http": f"{base}/mcp",
             "cli_deep": f'"{python_exe}" "{cli_py}" deep "FastAPI lifespan context manager" -n 5',
             "curl_deep_md": f'curl -sG "{base}/deep_search" --data-urlencode "q=FastAPI lifespan" --data-urlencode "format=markdown"',
             "curl_retrieval": f'curl -sG "{base}/api/retrieval" --data-urlencode "q=FastAPI lifespan" --data-urlencode "mode=balanced"',
             "pwsh_deep": f'Invoke-RestMethod "{base}/deep_search?q=FastAPI+lifespan&depth=advanced&max_results=5"',
             "pwsh_retrieval": f'Invoke-RestMethod "{base}/api/retrieval?q=FastAPI+lifespan&mode=balanced&count=5"',
+            "tavily_curl": f'curl -sX POST "{base}/tavily/search" -H "Content-Type: application/json" -d \'{{"query":"FastAPI lifespan","search_depth":"advanced","include_answer":true}}\'',
+            "exa_curl": f'curl -sX POST "{base}/exa/search" -H "Content-Type: application/json" -d \'{{"query":"FastAPI lifespan","type":"auto","contents":{{"highlights":true}}}}\'',
         },
     }
 
@@ -6796,8 +6990,18 @@ footer.ws-footer {
                 code: (snippets.curl_deep_md || '') + '\n\n# PowerShell:\n' + (snippets.pwsh_deep || '')
               },
               {
-                title: 'Claude Code (MCP 登録コマンド)',
-                desc: 'ターミナルで1行実行するだけで、Claude Code に searxng_deep_search / searxng_search / searxng_scrape を追加します。',
+                title: 'Tavily 互換 API (/tavily/search, /extract, /crawl, /map)',
+                desc: 'LangChain, LlamaIndex, Dify, CrewAI 等から接続先URLを差し替えるだけでそのまま利用できます。',
+                code: snippets.tavily_curl || ''
+              },
+              {
+                title: 'Exa 互換 API (/exa/search, /contents, /findSimilar, /answer)',
+                desc: 'Exaクライアント互換の検索・類似ページ探索・引用付き回答APIを提供します。',
+                code: snippets.exa_curl || ''
+              },
+              {
+                title: 'Claude Code (統合 MCP 登録コマンド)',
+                desc: 'ターミナルで1行実行するだけで、web_search / web_extract / web_crawl / find_similar を追加します。Streamable HTTP: ' + (snippets.mcp_http || '/mcp'),
                 code: snippets.claude_code || ''
               },
               {
@@ -7063,6 +7267,30 @@ _RATE_LIMITED_PATHS = frozenset(
         "/api/search",
         "/api/retrieval",
         "/api/scrape_analyze",
+        "/api/answer",
+        "/api/research",
+        "/api/crawl",
+        "/api/map",
+        "/tavily/search",
+        "/tavily/extract",
+        "/tavily/crawl",
+        "/tavily/map",
+        "/api/tavily/search",
+        "/api/tavily/extract",
+        "/api/tavily/crawl",
+        "/api/tavily/map",
+        "/exa/search",
+        "/exa/contents",
+        "/exa/findSimilar",
+        "/exa/find-similar",
+        "/exa/answer",
+        "/exa/research",
+        "/api/exa/search",
+        "/api/exa/contents",
+        "/api/exa/findSimilar",
+        "/api/exa/answer",
+        "/api/exa/research",
+        "/mcp",
     }
 )
 
@@ -7281,6 +7509,19 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.before_request
     def sxng_rate_limit_guard() -> Any:
         norm_path = request.path.rstrip("/") or "/"
+        # Optional API key guard (active only when SEARXNG_API_KEY / SEARXNG_API_KEYS is set)
+        if compat_api.get_configured_api_keys() and (
+            norm_path.startswith(("/api/", "/tavily/", "/exa/")) or norm_path in ("/deep_search", "/scrape", "/mcp")
+        ):
+            payload = request.get_json(silent=True) if request.is_json else None
+            ok_auth, auth_msg = compat_api.verify_api_key(
+                request.headers,
+                payload if isinstance(payload, dict) else None,
+                request.args,
+            )
+            if not ok_auth:
+                return jsonify({"error": auth_msg}), 401
+
         if norm_path in _RATE_LIMITED_PATHS:
             client_id = _rate_limit_client_id()
             if not _rate_limit_check(client_id):
@@ -7299,7 +7540,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     # toggle every engine. JSON content-type already blocks classic form CSRF,
     # but a rebinding attacker can send JSON directly — so the Host header
     # must match a locally trusted name.
-    _STATE_CHANGING_PATHS = frozenset({"/api/settings/engines", "/preferences", "/clear_cookies"})
+    _STATE_CHANGING_PATHS = frozenset({"/api/settings/engines", "/api/cache", "/preferences", "/clear_cookies"})
     _LOOPBACK_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
     _BLOCKED_FETCH_DESTS = frozenset({"image", "script", "style", "font", "audio", "video", "embed", "object"})
 
@@ -7776,23 +8017,245 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             or payload.get("exclude_site")
         )
         out_fmt = str(request.values.get("format") or payload.get("format") or "json").strip().lower()
-
-        res = execute_server_retrieval_search(
-            query=query.strip(),
-            webapp_mod=webapp_mod,
-            mode=str(mode),
-            count=count,
-            categories=categories,
-            engines=engines,
-            time_range=time_range,
-            include_domains=inc_domains or None,
-            exclude_domains=exc_domains or None,
-            pageno=pageno,
-            base_url=base_url,
-            timeout=timeout,
+        topic = str(_first_present(request.values.get("topic"), payload.get("topic")) or "").strip()
+        category = str(_first_present(request.values.get("category"), payload.get("category")) or "").strip()
+        country = str(_first_present(request.values.get("country"), payload.get("country")) or "").strip()
+        start_date = _first_present(request.values.get("start_date"), payload.get("start_date"))
+        end_date = _first_present(request.values.get("end_date"), payload.get("end_date"))
+        raw_max_tokens = _first_present(request.values.get("max_tokens"), payload.get("max_tokens"))
+        max_tokens = _parse_int(raw_max_tokens, 0, 100, 32000) if raw_max_tokens is not None else None
+        raw_chunks = _first_present(request.values.get("chunks_per_source"), payload.get("chunks_per_source"))
+        chunks_per_source = _parse_int(raw_chunks, 0, 1, 8) if raw_chunks is not None else None
+        inc_raw = _parse_bool(
+            _first_present(request.values.get("include_raw_content"), payload.get("include_raw_content")), False
         )
+        inc_imgs = _parse_bool(
+            _first_present(request.values.get("include_images"), payload.get("include_images")), False
+        )
+        inc_fav = _parse_bool(
+            _first_present(request.values.get("include_favicon"), payload.get("include_favicon")), False
+        )
+        inc_ans = _parse_bool(
+            _first_present(request.values.get("include_answer"), payload.get("include_answer")), False
+        )
+
+        ret_kwargs: dict[str, Any] = {
+            "query": query.strip(),
+            "webapp_mod": webapp_mod,
+            "mode": str(mode),
+            "count": count,
+            "categories": categories,
+            "engines": engines,
+            "time_range": time_range,
+            "include_domains": inc_domains or None,
+            "exclude_domains": exc_domains or None,
+            "pageno": pageno,
+            "base_url": base_url,
+            "timeout": timeout,
+        }
+        if topic:
+            ret_kwargs["topic"] = topic
+        if category:
+            ret_kwargs["category"] = category
+        if country:
+            ret_kwargs["country"] = country
+        if start_date:
+            ret_kwargs["start_date"] = str(start_date)
+        if end_date:
+            ret_kwargs["end_date"] = str(end_date)
+        if max_tokens is not None:
+            ret_kwargs["max_tokens"] = max_tokens
+        if chunks_per_source is not None:
+            ret_kwargs["chunks_per_source"] = chunks_per_source
+        if inc_raw:
+            ret_kwargs["include_raw_content"] = True
+        if inc_imgs:
+            ret_kwargs["include_images"] = True
+        if inc_fav:
+            ret_kwargs["include_favicon"] = True
+        if inc_ans:
+            ret_kwargs["include_answer"] = True
+
+        res = execute_server_retrieval_search(**ret_kwargs)
 
         if out_fmt in ("markdown", "md"):
             return Response(res.get("markdown", ""), status=200, mimetype="text/markdown")
 
         return jsonify(res), 200
+
+    # --- Shared in-process adapters for Tavily/Exa/Answer/Research/Crawl/Map ---
+    def _compat_search_fn(**kw: Any) -> dict[str, Any]:
+        return _search_in_process(webapp_mod=webapp_mod, **kw)
+
+    def _compat_scrape_fn(url: str, **kw: Any) -> dict[str, Any]:
+        return _scrape_url_direct(webapp_mod=webapp_mod, url=url, **kw)
+
+    def _active_server_cache() -> retrieval_cache.RetrievalCache | None:
+        return retrieval_cache.get_server_cache() if (webapp_mod is not None and hasattr(webapp_mod, "app")) else None
+
+    def _json_payload_or_values() -> dict[str, Any]:
+        payload = request.get_json(silent=True) if request.is_json else None
+        if isinstance(payload, dict):
+            return payload
+        out_p: dict[str, Any] = {}
+        for k in request.values:
+            vals = request.values.getlist(k)
+            out_p[k] = vals if len(vals) > 1 else vals[0]
+        return out_p
+
+    @app.route("/tavily/search", methods=["POST"])
+    @app.route("/api/tavily/search", methods=["POST"])
+    def tavily_search_route() -> Any:
+        payload = _json_payload_or_values()
+        data, code = compat_api.handle_tavily_search(
+            payload,
+            search_func=_compat_search_fn,
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
+        return jsonify(data), code
+
+    @app.route("/tavily/extract", methods=["POST"])
+    @app.route("/api/tavily/extract", methods=["POST"])
+    def tavily_extract_route() -> Any:
+        payload = _json_payload_or_values()
+        data, code = compat_api.handle_tavily_extract(
+            payload,
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
+        return jsonify(data), code
+
+    @app.route("/tavily/crawl", methods=["POST"])
+    @app.route("/api/tavily/crawl", methods=["POST"])
+    @app.route("/api/crawl", methods=["GET", "POST"])
+    def tavily_crawl_route() -> Any:
+        payload = _json_payload_or_values()
+        data, code = compat_api.handle_tavily_crawl(
+            payload,
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
+        return jsonify(data), code
+
+    @app.route("/tavily/map", methods=["POST"])
+    @app.route("/api/tavily/map", methods=["POST"])
+    @app.route("/api/map", methods=["GET", "POST"])
+    def tavily_map_route() -> Any:
+        payload = _json_payload_or_values()
+        data, code = compat_api.handle_tavily_map(
+            payload,
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
+        return jsonify(data), code
+
+    @app.route("/exa/search", methods=["POST"])
+    @app.route("/api/exa/search", methods=["POST"])
+    def exa_search_route() -> Any:
+        payload = _json_payload_or_values()
+        data, code = compat_api.handle_exa_search(
+            payload,
+            search_func=_compat_search_fn,
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
+        return jsonify(data), code
+
+    @app.route("/exa/contents", methods=["POST"])
+    @app.route("/api/exa/contents", methods=["POST"])
+    def exa_contents_route() -> Any:
+        payload = _json_payload_or_values()
+        data, code = compat_api.handle_exa_contents(
+            payload,
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
+        return jsonify(data), code
+
+    @app.route("/exa/findSimilar", methods=["POST"])
+    @app.route("/exa/find-similar", methods=["POST"])
+    @app.route("/api/exa/findSimilar", methods=["POST"])
+    def exa_find_similar_route() -> Any:
+        payload = _json_payload_or_values()
+        data, code = compat_api.handle_exa_find_similar(
+            payload,
+            search_func=_compat_search_fn,
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
+        return jsonify(data), code
+
+    @app.route("/exa/answer", methods=["POST"])
+    @app.route("/api/exa/answer", methods=["POST"])
+    @app.route("/api/answer", methods=["GET", "POST"])
+    def answer_route() -> Any:
+        payload = _json_payload_or_values()
+        data, code = compat_api.handle_answer(
+            payload,
+            search_func=_compat_search_fn,
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
+        return jsonify(data), code
+
+    @app.route("/exa/research", methods=["POST"])
+    @app.route("/api/exa/research", methods=["POST"])
+    @app.route("/api/research", methods=["GET", "POST"])
+    def research_route() -> Any:
+        payload = _json_payload_or_values()
+        data, code = compat_api.handle_research(
+            payload,
+            search_func=_compat_search_fn,
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
+        return jsonify(data), code
+
+    @app.route("/metrics", methods=["GET"])
+    def prometheus_metrics_route() -> Any:
+        return Response(telemetry.get_telemetry().to_prometheus(), status=200, mimetype="text/plain; version=0.0.4")
+
+    @app.route("/api/metrics", methods=["GET"])
+    def json_metrics_route() -> Any:
+        snap = telemetry.get_telemetry().snapshot()
+        snap["cache"] = retrieval_cache.get_server_cache().stats()
+        return jsonify(snap), 200
+
+    @app.route("/api/cache", methods=["GET", "POST"])
+    def cache_route() -> Any:
+        srv_cache = retrieval_cache.get_server_cache()
+        if request.method == "POST":
+            payload = _json_payload_or_values()
+            if str(payload.get("action") or "").strip().lower() == "clear":
+                cleared = srv_cache.clear()
+                return jsonify({"success": True, **cleared, "stats": srv_cache.stats()}), 200
+        return jsonify({"success": True, "stats": srv_cache.stats()}), 200
+
+    @app.route("/mcp", methods=["POST", "GET"])
+    def mcp_streamable_http_route() -> Any:
+        """MCP Streamable HTTP transport endpoint (JSON-RPC 2.0 over HTTP)."""
+        if request.method == "GET":
+            return jsonify(
+                {
+                    "transport": "streamable-http",
+                    "protocolVersion": mcp_server.PROTOCOL_VERSION,
+                    "server": mcp_server.SERVER_NAME,
+                    "toolset": "consolidated" if request.args.get("toolset") != "legacy" else "full",
+                }
+            ), 200
+
+        raw_body = request.get_data(as_text=True) or ""
+        if not raw_body.strip():
+            return jsonify(mcp_server.make_jsonrpc_error(None, -32700, "Empty JSON-RPC body")), 400
+
+        toolset = str(request.args.get("toolset") or "consolidated").strip().lower()
+        use_consolidated = toolset != "legacy"
+        resp = mcp_server.process_message(raw_body, consolidated=use_consolidated)
+        if resp is None:
+            return Response("", status=202, mimetype="application/json")
+        return Response(
+            searxng_client.dump_json_safe(resp),
+            status=200,
+            mimetype="application/json",
+        )

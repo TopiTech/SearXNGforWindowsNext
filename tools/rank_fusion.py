@@ -23,6 +23,7 @@ class ScoreComponents:
 
     fusion: float = 0.0
     lexical_relevance: float = 0.0
+    semantic_relevance: float = 0.0
     freshness: float = 0.0
     source_quality: float = 0.0
     engine_consensus: float = 0.0
@@ -32,6 +33,7 @@ class ScoreComponents:
         return {
             "fusion": round(self.fusion, 4),
             "lexical_relevance": round(self.lexical_relevance, 4),
+            "semantic_relevance": round(self.semantic_relevance, 4),
             "freshness": round(self.freshness, 4),
             "source_quality": round(self.source_quality, 4),
             "engine_consensus": round(self.engine_consensus, 4),
@@ -119,6 +121,7 @@ class ReciprocalRankFusion:
     def fuse_query_runs(
         self,
         query_runs: list[dict[str, Any]],
+        engine_weights: dict[str, float] | None = None,
     ) -> list[dict[str, Any]]:
         """Fuse search results across multiple query executions and engines.
 
@@ -208,7 +211,13 @@ class ReciprocalRankFusion:
                         if mq_s:
                             item_matched_queries.add(mq_s)
 
-                rrf_term = 1.0 / (self.config.rrf_k + rank_idx)
+                weight_mult = 1.0
+                if engine_weights and item_engines:
+                    matched_weights = [float(engine_weights.get(e.lower(), 1.0)) for e in item_engines if e]
+                    if matched_weights:
+                        weight_mult = max(0.3, min(1.5, max(matched_weights)))
+
+                rrf_term = weight_mult / (self.config.rrf_k + rank_idx)
 
                 if d_key not in doc_states:
                     doc_states[d_key] = {

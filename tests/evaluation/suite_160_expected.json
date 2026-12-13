@@ -1,0 +1,2882 @@
+{
+  "en_s001": {
+    "official_domains": [
+      "docs.python.org"
+    ],
+    "relevant_domains": [
+      "docs.python.org",
+      "realpython.com"
+    ],
+    "expected_urls": [
+      "https://docs.python.org/3/library/asyncio-task.html"
+    ],
+    "expected_facts": [
+      "ExceptionGroup",
+      "TaskGroup",
+      "cancel"
+    ],
+    "category": "code"
+  },
+  "en_s002": {
+    "official_domains": [
+      "fastapi.tiangolo.com"
+    ],
+    "relevant_domains": [
+      "fastapi.tiangolo.com",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://fastapi.tiangolo.com/advanced/events"
+    ],
+    "expected_facts": [
+      "asynccontextmanager",
+      "yield",
+      "lifespan"
+    ],
+    "category": "code"
+  },
+  "en_s003": {
+    "official_domains": [
+      "react.dev"
+    ],
+    "relevant_domains": [
+      "react.dev",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://react.dev/reference/react/useActionState"
+    ],
+    "expected_facts": [
+      "useActionState",
+      "isPending",
+      "formAction"
+    ],
+    "category": "code"
+  },
+  "en_s004": {
+    "official_domains": [
+      "docs.rs"
+    ],
+    "relevant_domains": [
+      "docs.rs",
+      "rust-lang.org"
+    ],
+    "expected_urls": [
+      "https://docs.rs/tokio/latest/tokio/macro.select.html"
+    ],
+    "expected_facts": [
+      "tokio::select",
+      "cancel safety",
+      "Future"
+    ],
+    "category": "code"
+  },
+  "en_s005": {
+    "official_domains": [
+      "typescriptlang.org"
+    ],
+    "relevant_domains": [
+      "typescriptlang.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://typescriptlang.org/docs/handbook/release-notes/typescript-4-9.html"
+    ],
+    "expected_facts": [
+      "satisfies",
+      "inference",
+      "narrowing"
+    ],
+    "category": "code"
+  },
+  "en_s006": {
+    "official_domains": [
+      "go.dev"
+    ],
+    "relevant_domains": [
+      "go.dev",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://go.dev/pkg/context"
+    ],
+    "expected_facts": [
+      "context.WithTimeoutCause",
+      "Done",
+      "cancel"
+    ],
+    "category": "code"
+  },
+  "en_s007": {
+    "official_domains": [
+      "nextjs.org"
+    ],
+    "relevant_domains": [
+      "nextjs.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://nextjs.org/docs/app/building-your-application/data-fetching/server-actions-and-mutations"
+    ],
+    "expected_facts": [
+      "use server",
+      "revalidatePath",
+      "Server Actions"
+    ],
+    "category": "code"
+  },
+  "en_s008": {
+    "official_domains": [
+      "docs.pydantic.dev"
+    ],
+    "relevant_domains": [
+      "docs.pydantic.dev",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.pydantic.dev/latest/concepts/validators"
+    ],
+    "expected_facts": [
+      "model_validator",
+      "mode='after'",
+      "ValidationError"
+    ],
+    "category": "code"
+  },
+  "en_s009": {
+    "official_domains": [
+      "nginx.org"
+    ],
+    "relevant_domains": [
+      "nginx.org",
+      "digitalocean.com"
+    ],
+    "expected_urls": [
+      "https://nginx.org/en/docs/http/websocket.html"
+    ],
+    "expected_facts": [
+      "proxy_http_version 1.1",
+      "Upgrade",
+      "Connection"
+    ],
+    "category": "howto"
+  },
+  "en_s010": {
+    "official_domains": [
+      "github.com"
+    ],
+    "relevant_domains": [
+      "github.com",
+      "postgresql.org"
+    ],
+    "expected_urls": [
+      "https://github.com/pgvector/pgvector"
+    ],
+    "expected_facts": [
+      "CREATE INDEX",
+      "hnsw",
+      "vector_cosine_ops"
+    ],
+    "category": "howto"
+  },
+  "en_s011": {
+    "official_domains": [
+      "sqlite.org"
+    ],
+    "relevant_domains": [
+      "sqlite.org",
+      "docs.python.org"
+    ],
+    "expected_urls": [
+      "https://sqlite.org/wal.html"
+    ],
+    "expected_facts": [
+      "PRAGMA journal_mode=WAL",
+      "busy_timeout",
+      "concurrent"
+    ],
+    "category": "howto"
+  },
+  "en_s012": {
+    "official_domains": [
+      "github.com"
+    ],
+    "relevant_domains": [
+      "github.com",
+      "learn.microsoft.com"
+    ],
+    "expected_urls": [
+      "https://github.com/emmett-framework/granian"
+    ],
+    "expected_facts": [
+      "granian",
+      "wsgi",
+      "nssm"
+    ],
+    "category": "howto"
+  },
+  "en_s013": {
+    "official_domains": [
+      "docs.python.org"
+    ],
+    "relevant_domains": [
+      "docs.python.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.python.org/3/library/hmac.html"
+    ],
+    "expected_facts": [
+      "hmac.compare_digest",
+      "sha256",
+      "timing attack"
+    ],
+    "category": "howto"
+  },
+  "en_s014": {
+    "official_domains": [
+      "docs.github.com"
+    ],
+    "relevant_domains": [
+      "docs.github.com",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/running-variations-of-jobs-in-a-workflow"
+    ],
+    "expected_facts": [
+      "strategy.matrix",
+      "actions/cache",
+      "key"
+    ],
+    "category": "howto"
+  },
+  "en_s015": {
+    "official_domains": [
+      "flask.palletsprojects.com"
+    ],
+    "relevant_domains": [
+      "flask.palletsprojects.com",
+      "developer.mozilla.org"
+    ],
+    "expected_urls": [
+      "https://flask.palletsprojects.com/en/stable/patterns/streaming"
+    ],
+    "expected_facts": [
+      "text/event-stream",
+      "stream_with_context",
+      "yield"
+    ],
+    "category": "howto"
+  },
+  "en_s016": {
+    "official_domains": [
+      "github.com"
+    ],
+    "relevant_domains": [
+      "github.com",
+      "docs.python.org"
+    ],
+    "expected_urls": [
+      "https://github.com/encode/httpx"
+    ],
+    "expected_facts": [
+      "getaddrinfo",
+      "ipaddress",
+      "private range"
+    ],
+    "category": "howto"
+  },
+  "en_s017": {
+    "official_domains": [
+      "onnxruntime.ai"
+    ],
+    "relevant_domains": [
+      "onnxruntime.ai",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://onnxruntime.ai/docs/performance/tune-performance"
+    ],
+    "expected_facts": [
+      "ONNX Runtime",
+      "CPU",
+      "quantization"
+    ],
+    "category": "comparison"
+  },
+  "en_s018": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2210.11934"
+    ],
+    "expected_facts": [
+      "Reciprocal Rank Fusion",
+      "BM25",
+      "semantic"
+    ],
+    "category": "comparison"
+  },
+  "en_s019": {
+    "official_domains": [
+      "fastapi.tiangolo.com"
+    ],
+    "relevant_domains": [
+      "fastapi.tiangolo.com",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://fastapi.tiangolo.com/benchmarks"
+    ],
+    "expected_facts": [
+      "ASGI",
+      "msgspec",
+      "pydantic"
+    ],
+    "category": "comparison"
+  },
+  "en_s020": {
+    "official_domains": [
+      "brave.com"
+    ],
+    "relevant_domains": [
+      "brave.com",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://brave.com/search"
+    ],
+    "expected_facts": [
+      "independent index",
+      "privacy",
+      "tracker"
+    ],
+    "category": "comparison"
+  },
+  "en_s021": {
+    "official_domains": [
+      "duckdb.org"
+    ],
+    "relevant_domains": [
+      "duckdb.org",
+      "sqlite.org"
+    ],
+    "expected_urls": [
+      "https://duckdb.org/why_duckdb"
+    ],
+    "expected_facts": [
+      "columnar",
+      "OLAP",
+      "OLTP"
+    ],
+    "category": "comparison"
+  },
+  "en_s022": {
+    "official_domains": [
+      "docs.astral.sh"
+    ],
+    "relevant_domains": [
+      "docs.astral.sh",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.astral.sh/ruff"
+    ],
+    "expected_facts": [
+      "Rust",
+      "linting",
+      "formatting"
+    ],
+    "category": "comparison"
+  },
+  "en_s023": {
+    "official_domains": [
+      "vite.dev"
+    ],
+    "relevant_domains": [
+      "vite.dev",
+      "rspack.dev"
+    ],
+    "expected_urls": [
+      "https://vite.dev/guide/why"
+    ],
+    "expected_facts": [
+      "HMR",
+      "Rust",
+      "ESM"
+    ],
+    "category": "comparison"
+  },
+  "en_s024": {
+    "official_domains": [
+      "trafilatura.readthedocs.io"
+    ],
+    "relevant_domains": [
+      "trafilatura.readthedocs.io",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://trafilatura.readthedocs.io/en/latest/evaluation.html"
+    ],
+    "expected_facts": [
+      "F1",
+      "precision",
+      "boilerplate"
+    ],
+    "category": "comparison"
+  },
+  "en_s025": {
+    "official_domains": [
+      "docs.searxng.org"
+    ],
+    "relevant_domains": [
+      "docs.searxng.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.searxng.org/dev/architecture.html"
+    ],
+    "expected_facts": [
+      "SearchWithPlugins",
+      "processors",
+      "engines"
+    ],
+    "category": "research"
+  },
+  "en_s026": {
+    "official_domains": [
+      "modelcontextprotocol.io"
+    ],
+    "relevant_domains": [
+      "modelcontextprotocol.io",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://modelcontextprotocol.io/specification/2025-03-26/basic/transports"
+    ],
+    "expected_facts": [
+      "JSON-RPC",
+      "POST /mcp",
+      "outputSchema"
+    ],
+    "category": "research"
+  },
+  "en_s027": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "acm.org"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2307.01919"
+    ],
+    "expected_facts": [
+      "lambda",
+      "similarity",
+      "redundancy"
+    ],
+    "category": "research"
+  },
+  "en_s028": {
+    "official_domains": [
+      "ietf.org"
+    ],
+    "relevant_domains": [
+      "ietf.org",
+      "owasp.org"
+    ],
+    "expected_urls": [
+      "https://ietf.org/rfc/rfc9457"
+    ],
+    "expected_facts": [
+      "TOCTOU",
+      "socket pinning",
+      "private IP"
+    ],
+    "category": "research"
+  },
+  "en_s029": {
+    "official_domains": [
+      "acm.org"
+    ],
+    "relevant_domains": [
+      "acm.org",
+      "arxiv.org"
+    ],
+    "expected_urls": [
+      "https://acm.org/doi/10.1145/1242572.1242592"
+    ],
+    "expected_facts": [
+      "Hamming distance",
+      "64-bit",
+      "shingles"
+    ],
+    "category": "research"
+  },
+  "en_s030": {
+    "official_domains": [
+      "owasp.org"
+    ],
+    "relevant_domains": [
+      "owasp.org",
+      "arxiv.org"
+    ],
+    "expected_urls": [
+      "https://owasp.org/www-project-top-10-for-large-language-model-applications"
+    ],
+    "expected_facts": [
+      "untrusted data",
+      "delimiter",
+      "flagging"
+    ],
+    "category": "research"
+  },
+  "en_s031": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "huggingface.co"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2104.08663"
+    ],
+    "expected_facts": [
+      "bi-encoder",
+      "cross-encoder",
+      "latency"
+    ],
+    "category": "research"
+  },
+  "en_s032": {
+    "official_domains": [
+      "ietf.org"
+    ],
+    "relevant_domains": [
+      "ietf.org",
+      "developer.mozilla.org"
+    ],
+    "expected_urls": [
+      "https://ietf.org/rfc/rfc9110"
+    ],
+    "expected_facts": [
+      "If-None-Match",
+      "ETag",
+      "304 Not Modified"
+    ],
+    "category": "research"
+  },
+  "en_s033": {
+    "official_domains": [
+      "nvd.nist.gov"
+    ],
+    "relevant_domains": [
+      "nvd.nist.gov",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2024-21626"
+    ],
+    "expected_facts": [
+      "WORKDIR",
+      "file descriptor",
+      "1.1.12"
+    ],
+    "category": "cve"
+  },
+  "en_s034": {
+    "official_domains": [
+      "nvd.nist.gov"
+    ],
+    "relevant_domains": [
+      "nvd.nist.gov",
+      "cve.org"
+    ],
+    "expected_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2024-3094"
+    ],
+    "expected_facts": [
+      "liblzma",
+      "5.6.0",
+      "SSH"
+    ],
+    "category": "cve"
+  },
+  "en_s035": {
+    "official_domains": [
+      "nvd.nist.gov"
+    ],
+    "relevant_domains": [
+      "nvd.nist.gov",
+      "openwall.com"
+    ],
+    "expected_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2024-6387"
+    ],
+    "expected_facts": [
+      "SIGALRM",
+      "glibc",
+      "race condition"
+    ],
+    "category": "cve"
+  },
+  "en_s036": {
+    "official_domains": [
+      "nvd.nist.gov"
+    ],
+    "relevant_domains": [
+      "nvd.nist.gov",
+      "go.dev"
+    ],
+    "expected_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2024-45337"
+    ],
+    "expected_facts": [
+      "PublicKeyCallback",
+      "golang.org/x/crypto",
+      "0.31.0"
+    ],
+    "category": "cve"
+  },
+  "en_s037": {
+    "official_domains": [
+      "nvd.nist.gov"
+    ],
+    "relevant_domains": [
+      "nvd.nist.gov",
+      "nextjs.org"
+    ],
+    "expected_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2025-29927"
+    ],
+    "expected_facts": [
+      "x-middleware-subrequest",
+      "15.2.3",
+      "authorization"
+    ],
+    "category": "cve"
+  },
+  "en_s038": {
+    "official_domains": [
+      "nvd.nist.gov"
+    ],
+    "relevant_domains": [
+      "nvd.nist.gov",
+      "cve.org"
+    ],
+    "expected_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2024-38856"
+    ],
+    "expected_facts": [
+      "18.12.15",
+      "pre-auth",
+      "endpoint"
+    ],
+    "category": "cve"
+  },
+  "en_s039": {
+    "official_domains": [
+      "nvd.nist.gov"
+    ],
+    "relevant_domains": [
+      "nvd.nist.gov",
+      "jenkins.io"
+    ],
+    "expected_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2024-23897"
+    ],
+    "expected_facts": [
+      "args4j",
+      "@file",
+      "2.442"
+    ],
+    "category": "cve"
+  },
+  "en_s040": {
+    "official_domains": [
+      "nvd.nist.gov"
+    ],
+    "relevant_domains": [
+      "nvd.nist.gov",
+      "cve.org"
+    ],
+    "expected_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2024-47561"
+    ],
+    "expected_facts": [
+      "1.11.4",
+      "ReflectData",
+      "RCE"
+    ],
+    "category": "cve"
+  },
+  "en_s041": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "huggingface.co"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2402.03216"
+    ],
+    "expected_facts": [
+      "100 languages",
+      "8192",
+      "hybrid"
+    ],
+    "category": "academic"
+  },
+  "en_s042": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "acm.org"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2004.12832"
+    ],
+    "expected_facts": [
+      "MaxSim",
+      "token-level",
+      "efficiency"
+    ],
+    "category": "academic"
+  },
+  "en_s043": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "aclanthology.org"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2212.10496"
+    ],
+    "expected_facts": [
+      "hypothetical document",
+      "zero-shot",
+      "dense"
+    ],
+    "category": "academic"
+  },
+  "en_s044": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "openreview.net"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2310.11511"
+    ],
+    "expected_facts": [
+      "critique tokens",
+      "adaptive retrieval",
+      "factuality"
+    ],
+    "category": "academic"
+  },
+  "en_s045": {
+    "official_domains": [
+      "acm.org"
+    ],
+    "relevant_domains": [
+      "acm.org",
+      "arxiv.org"
+    ],
+    "expected_urls": [
+      "https://acm.org/doi/10.1145/1571941.1572114"
+    ],
+    "expected_facts": [
+      "k=60",
+      "rank aggregation",
+      "Cormack"
+    ],
+    "category": "academic"
+  },
+  "en_s046": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2309.15217"
+    ],
+    "expected_facts": [
+      "faithfulness",
+      "context precision",
+      "answer relevance"
+    ],
+    "category": "academic"
+  },
+  "en_s047": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "aclanthology.org"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2307.03172"
+    ],
+    "expected_facts": [
+      "U-shaped",
+      "primacy",
+      "recency"
+    ],
+    "category": "academic"
+  },
+  "en_s048": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2407.08608"
+    ],
+    "expected_facts": [
+      "asynchrony",
+      "FP8",
+      "tensor cores"
+    ],
+    "category": "academic"
+  },
+  "en_s049": {
+    "official_domains": [
+      "docs.python.org"
+    ],
+    "relevant_domains": [
+      "docs.python.org",
+      "peps.python.org"
+    ],
+    "expected_urls": [
+      "https://docs.python.org/3.14/whatsnew/3.14.html"
+    ],
+    "expected_facts": [
+      "PEP 779",
+      "free-threaded",
+      "performance"
+    ],
+    "category": "fresh"
+  },
+  "en_s050": {
+    "official_domains": [
+      "typescriptlang.org"
+    ],
+    "relevant_domains": [
+      "typescriptlang.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://typescriptlang.org/docs/handbook/release-notes/typescript-5-8.html"
+    ],
+    "expected_facts": [
+      "erasableSyntaxOnly",
+      "node",
+      "modules"
+    ],
+    "category": "fresh"
+  },
+  "en_s051": {
+    "official_domains": [
+      "doc.rust-lang.org"
+    ],
+    "relevant_domains": [
+      "doc.rust-lang.org",
+      "rust-lang.org"
+    ],
+    "expected_urls": [
+      "https://doc.rust-lang.org/edition-guide/rust-2024"
+    ],
+    "expected_facts": [
+      "RPIT",
+      "unsafe extern",
+      "async closures"
+    ],
+    "category": "fresh"
+  },
+  "en_s052": {
+    "official_domains": [
+      "kubernetes.io"
+    ],
+    "relevant_domains": [
+      "kubernetes.io",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://kubernetes.io/blog"
+    ],
+    "expected_facts": [
+      "DRA",
+      "sidecar",
+      "changelog"
+    ],
+    "category": "fresh"
+  },
+  "en_s053": {
+    "official_domains": [
+      "sqlite.org"
+    ],
+    "relevant_domains": [
+      "sqlite.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://sqlite.org/releaselog/3_49_0.html"
+    ],
+    "expected_facts": [
+      "3.49",
+      "query planner",
+      "SQLITE_DBCONFIG"
+    ],
+    "category": "fresh"
+  },
+  "en_s054": {
+    "official_domains": [
+      "react.dev"
+    ],
+    "relevant_domains": [
+      "react.dev",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://react.dev/blog"
+    ],
+    "expected_facts": [
+      "Owner Stack",
+      "hydration",
+      "Server Components"
+    ],
+    "category": "fresh"
+  },
+  "en_s055": {
+    "official_domains": [
+      "postgresql.org"
+    ],
+    "relevant_domains": [
+      "postgresql.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://postgresql.org/docs/17/release-17.html"
+    ],
+    "expected_facts": [
+      "vacuum",
+      "JSON_TABLE",
+      "streaming I/O"
+    ],
+    "category": "fresh"
+  },
+  "en_s056": {
+    "official_domains": [
+      "nodejs.org"
+    ],
+    "relevant_domains": [
+      "nodejs.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://nodejs.org/en/about/previous-releases"
+    ],
+    "expected_facts": [
+      "V8",
+      "Permission Model",
+      "LTS"
+    ],
+    "category": "fresh"
+  },
+  "en_s057": {
+    "official_domains": [
+      "sec.gov"
+    ],
+    "relevant_domains": [
+      "sec.gov",
+      "reuters.com"
+    ],
+    "expected_urls": [
+      "https://sec.gov/edgar/browse/?CIK=0001045810"
+    ],
+    "expected_facts": [
+      "10-K",
+      "Data Center",
+      "fiscal year"
+    ],
+    "category": "finance"
+  },
+  "en_s058": {
+    "official_domains": [
+      "sec.gov"
+    ],
+    "relevant_domains": [
+      "sec.gov",
+      "bloomberg.com"
+    ],
+    "expected_urls": [
+      "https://sec.gov/edgar/browse/?CIK=0000789019"
+    ],
+    "expected_facts": [
+      "Intelligent Cloud",
+      "Azure",
+      "10-K"
+    ],
+    "category": "finance"
+  },
+  "en_s059": {
+    "official_domains": [
+      "sec.gov"
+    ],
+    "relevant_domains": [
+      "sec.gov",
+      "ft.com"
+    ],
+    "expected_urls": [
+      "https://sec.gov/edgar/browse/?CIK=0000320193"
+    ],
+    "expected_facts": [
+      "Services",
+      "gross margin",
+      "10-Q"
+    ],
+    "category": "finance"
+  },
+  "en_s060": {
+    "official_domains": [
+      "federalreserve.gov"
+    ],
+    "relevant_domains": [
+      "federalreserve.gov",
+      "reuters.com"
+    ],
+    "expected_urls": [
+      "https://federalreserve.gov/newsevents/pressreleases.htm"
+    ],
+    "expected_facts": [
+      "federal funds rate",
+      "inflation",
+      "FOMC"
+    ],
+    "category": "finance"
+  },
+  "en_s061": {
+    "official_domains": [
+      "ecb.europa.eu"
+    ],
+    "relevant_domains": [
+      "ecb.europa.eu",
+      "ft.com"
+    ],
+    "expected_urls": [
+      "https://ecb.europa.eu/press/pressconf/html/index.en.html"
+    ],
+    "expected_facts": [
+      "deposit facility",
+      "Eurosystem",
+      "inflation"
+    ],
+    "category": "finance"
+  },
+  "en_s062": {
+    "official_domains": [
+      "sec.gov"
+    ],
+    "relevant_domains": [
+      "sec.gov",
+      "reuters.com"
+    ],
+    "expected_urls": [
+      "https://sec.gov/edgar/browse/?CIK=0000002488"
+    ],
+    "expected_facts": [
+      "EPYC",
+      "Instinct",
+      "Data Center"
+    ],
+    "category": "finance"
+  },
+  "en_s063": {
+    "official_domains": [
+      "sec.gov"
+    ],
+    "relevant_domains": [
+      "sec.gov",
+      "bloomberg.com"
+    ],
+    "expected_urls": [
+      "https://sec.gov/edgar/browse/?CIK=0001652044"
+    ],
+    "expected_facts": [
+      "Google Cloud",
+      "operating income",
+      "Search"
+    ],
+    "category": "finance"
+  },
+  "en_s064": {
+    "official_domains": [
+      "tsmc.com"
+    ],
+    "relevant_domains": [
+      "tsmc.com",
+      "reuters.com"
+    ],
+    "expected_urls": [
+      "https://tsmc.com/english/investorRelations"
+    ],
+    "expected_facts": [
+      "N3",
+      "CoWoS",
+      "monthly revenue"
+    ],
+    "category": "finance"
+  },
+  "en_s065": {
+    "official_domains": [
+      "docs.searxng.org"
+    ],
+    "relevant_domains": [
+      "docs.searxng.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.searxng.org/"
+    ],
+    "expected_facts": [
+      "SearXNG",
+      "metasearch",
+      "installation"
+    ],
+    "category": "navigation"
+  },
+  "en_s066": {
+    "official_domains": [
+      "docs.python.org"
+    ],
+    "relevant_domains": [
+      "docs.python.org",
+      "python.org"
+    ],
+    "expected_urls": [
+      "https://docs.python.org/3"
+    ],
+    "expected_facts": [
+      "Standard Library",
+      "Tutorial",
+      "Reference"
+    ],
+    "category": "navigation"
+  },
+  "en_s067": {
+    "official_domains": [
+      "developer.mozilla.org"
+    ],
+    "relevant_domains": [
+      "developer.mozilla.org",
+      "w3.org"
+    ],
+    "expected_urls": [
+      "https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API"
+    ],
+    "expected_facts": [
+      "Request",
+      "Response",
+      "AbortController"
+    ],
+    "category": "navigation"
+  },
+  "en_s068": {
+    "official_domains": [
+      "docs.github.com"
+    ],
+    "relevant_domains": [
+      "docs.github.com",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.github.com/en/rest"
+    ],
+    "expected_facts": [
+      "REST API",
+      "authentication",
+      "rate limits"
+    ],
+    "category": "navigation"
+  },
+  "en_s069": {
+    "official_domains": [
+      "docs.docker.com"
+    ],
+    "relevant_domains": [
+      "docs.docker.com",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.docker.com/compose"
+    ],
+    "expected_facts": [
+      "compose.yaml",
+      "services",
+      "volumes"
+    ],
+    "category": "navigation"
+  },
+  "en_s070": {
+    "official_domains": [
+      "rfc-editor.org"
+    ],
+    "relevant_domains": [
+      "rfc-editor.org",
+      "ietf.org"
+    ],
+    "expected_urls": [
+      "https://rfc-editor.org/"
+    ],
+    "expected_facts": [
+      "RFC",
+      "Standards Track",
+      "BCP"
+    ],
+    "category": "navigation"
+  },
+  "en_s071": {
+    "official_domains": [
+      "pypi.org"
+    ],
+    "relevant_domains": [
+      "pypi.org",
+      "python.org"
+    ],
+    "expected_urls": [
+      "https://pypi.org/"
+    ],
+    "expected_facts": [
+      "packages",
+      "pip",
+      "wheels"
+    ],
+    "category": "navigation"
+  },
+  "en_s072": {
+    "official_domains": [
+      "crates.io"
+    ],
+    "relevant_domains": [
+      "crates.io",
+      "rust-lang.org"
+    ],
+    "expected_urls": [
+      "https://crates.io/"
+    ],
+    "expected_facts": [
+      "cargo",
+      "crates",
+      "dependencies"
+    ],
+    "category": "navigation"
+  },
+  "en_s073": {
+    "official_domains": [
+      "docs.sqlalchemy.org"
+    ],
+    "relevant_domains": [
+      "docs.sqlalchemy.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html"
+    ],
+    "expected_facts": [
+      "async_sessionmaker",
+      "expire_on_commit=False",
+      "AsyncSession"
+    ],
+    "category": "code"
+  },
+  "en_s074": {
+    "official_domains": [
+      "python-httpx.org"
+    ],
+    "relevant_domains": [
+      "python-httpx.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://python-httpx.org/advanced/timeouts"
+    ],
+    "expected_facts": [
+      "httpx.Timeout",
+      "verify",
+      "Client"
+    ],
+    "category": "code"
+  },
+  "en_s075": {
+    "official_domains": [
+      "modelcontextprotocol.io"
+    ],
+    "relevant_domains": [
+      "modelcontextprotocol.io",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://modelcontextprotocol.io/quickstart/server"
+    ],
+    "expected_facts": [
+      "tools/list",
+      "tools/call",
+      "JSON-RPC 2.0"
+    ],
+    "category": "howto"
+  },
+  "en_s076": {
+    "official_domains": [
+      "pypdf.readthedocs.io"
+    ],
+    "relevant_domains": [
+      "pypdf.readthedocs.io",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://pypdf.readthedocs.io/en/stable/user/extract-text.html"
+    ],
+    "expected_facts": [
+      "PdfReader",
+      "extract_text",
+      "pages"
+    ],
+    "category": "howto"
+  },
+  "en_s077": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2306.04771"
+    ],
+    "expected_facts": [
+      "BM25",
+      "cosine",
+      "alpha"
+    ],
+    "category": "research"
+  },
+  "en_s078": {
+    "official_domains": [
+      "opentelemetry.io"
+    ],
+    "relevant_domains": [
+      "opentelemetry.io",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://opentelemetry.io/docs/specs/semconv/http"
+    ],
+    "expected_facts": [
+      "histogram",
+      "http.server.request.duration",
+      "Prometheus"
+    ],
+    "category": "research"
+  },
+  "en_s079": {
+    "official_domains": [
+      "acm.org"
+    ],
+    "relevant_domains": [
+      "acm.org",
+      "arxiv.org"
+    ],
+    "expected_urls": [
+      "https://acm.org/doi/10.1561/1500000019"
+    ],
+    "expected_facts": [
+      "BM25F",
+      "field weights",
+      "saturation"
+    ],
+    "category": "academic"
+  },
+  "en_s080": {
+    "official_domains": [
+      "modelcontextprotocol.io"
+    ],
+    "relevant_domains": [
+      "modelcontextprotocol.io",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://modelcontextprotocol.io/specification/2025-03-26"
+    ],
+    "expected_facts": [
+      "Streamable HTTP",
+      "structuredContent",
+      "OAuth"
+    ],
+    "category": "fresh"
+  },
+  "ja_s001": {
+    "official_domains": [
+      "docs.python.org"
+    ],
+    "relevant_domains": [
+      "docs.python.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://docs.python.org/ja/3/library/asyncio-task.html"
+    ],
+    "expected_facts": [
+      "ExceptionGroup",
+      "TaskGroup",
+      "except*"
+    ],
+    "category": "code"
+  },
+  "ja_s002": {
+    "official_domains": [
+      "fastapi.tiangolo.com"
+    ],
+    "relevant_domains": [
+      "fastapi.tiangolo.com",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://fastapi.tiangolo.com/ja/advanced/events"
+    ],
+    "expected_facts": [
+      "asynccontextmanager",
+      "lifespan",
+      "yield"
+    ],
+    "category": "code"
+  },
+  "ja_s003": {
+    "official_domains": [
+      "ja.react.dev"
+    ],
+    "relevant_domains": [
+      "ja.react.dev",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://ja.react.dev/reference/react/useActionState"
+    ],
+    "expected_facts": [
+      "useActionState",
+      "isPending",
+      "Server Actions"
+    ],
+    "category": "code"
+  },
+  "ja_s004": {
+    "official_domains": [
+      "typescriptlang.org"
+    ],
+    "relevant_domains": [
+      "typescriptlang.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://typescriptlang.org/docs/handbook/release-notes/typescript-4-9.html"
+    ],
+    "expected_facts": [
+      "satisfies",
+      "型推論",
+      "リテラル型"
+    ],
+    "category": "code"
+  },
+  "ja_s005": {
+    "official_domains": [
+      "sqlite.org"
+    ],
+    "relevant_domains": [
+      "sqlite.org",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://sqlite.org/wal.html"
+    ],
+    "expected_facts": [
+      "journal_mode=WAL",
+      "busy_timeout",
+      "並列読み取り"
+    ],
+    "category": "code"
+  },
+  "ja_s006": {
+    "official_domains": [
+      "docs.rs"
+    ],
+    "relevant_domains": [
+      "docs.rs",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://docs.rs/tokio/latest/tokio/macro.select.html"
+    ],
+    "expected_facts": [
+      "tokio::select!",
+      "キャンセル安全性",
+      "Future"
+    ],
+    "category": "code"
+  },
+  "ja_s007": {
+    "official_domains": [
+      "docs.pydantic.dev"
+    ],
+    "relevant_domains": [
+      "docs.pydantic.dev",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://docs.pydantic.dev/latest/concepts/validators"
+    ],
+    "expected_facts": [
+      "model_validator",
+      "BaseModel",
+      "ValidationError"
+    ],
+    "category": "code"
+  },
+  "ja_s008": {
+    "official_domains": [
+      "python-httpx.org"
+    ],
+    "relevant_domains": [
+      "python-httpx.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://python-httpx.org/advanced/timeouts"
+    ],
+    "expected_facts": [
+      "httpx.Timeout",
+      "iter_bytes",
+      "connect"
+    ],
+    "category": "code"
+  },
+  "ja_s009": {
+    "official_domains": [
+      "nginx.org"
+    ],
+    "relevant_domains": [
+      "nginx.org",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://nginx.org/en/docs/http/websocket.html"
+    ],
+    "expected_facts": [
+      "proxy_http_version 1.1",
+      "Upgrade",
+      "Connection"
+    ],
+    "category": "howto"
+  },
+  "ja_s010": {
+    "official_domains": [
+      "github.com"
+    ],
+    "relevant_domains": [
+      "github.com",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://github.com/pgvector/pgvector"
+    ],
+    "expected_facts": [
+      "CREATE INDEX",
+      "hnsw",
+      "vector_cosine_ops"
+    ],
+    "category": "howto"
+  },
+  "ja_s011": {
+    "official_domains": [
+      "modelcontextprotocol.io"
+    ],
+    "relevant_domains": [
+      "modelcontextprotocol.io",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://modelcontextprotocol.io/quickstart/server"
+    ],
+    "expected_facts": [
+      "stdio",
+      "tools/list",
+      "JSON-RPC"
+    ],
+    "category": "howto"
+  },
+  "ja_s012": {
+    "official_domains": [
+      "github.com"
+    ],
+    "relevant_domains": [
+      "github.com",
+      "learn.microsoft.com"
+    ],
+    "expected_urls": [
+      "https://github.com/emmett-framework/granian"
+    ],
+    "expected_facts": [
+      "Granian",
+      "WSGI",
+      "Windows"
+    ],
+    "category": "howto"
+  },
+  "ja_s013": {
+    "official_domains": [
+      "docs.github.com"
+    ],
+    "relevant_domains": [
+      "docs.github.com",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://docs.github.com/ja/actions"
+    ],
+    "expected_facts": [
+      "actions/cache",
+      "matrix",
+      "workflow"
+    ],
+    "category": "howto"
+  },
+  "ja_s014": {
+    "official_domains": [
+      "flask.palletsprojects.com"
+    ],
+    "relevant_domains": [
+      "flask.palletsprojects.com",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://flask.palletsprojects.com/en/stable/patterns/streaming"
+    ],
+    "expected_facts": [
+      "text/event-stream",
+      "stream_with_context",
+      "yield"
+    ],
+    "category": "howto"
+  },
+  "ja_s015": {
+    "official_domains": [
+      "ipa.go.jp"
+    ],
+    "relevant_domains": [
+      "ipa.go.jp",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://ipa.go.jp/security/vuln/websecurity"
+    ],
+    "expected_facts": [
+      "DNSリバインディング",
+      "プライベートIP",
+      "getaddrinfo"
+    ],
+    "category": "howto"
+  },
+  "ja_s016": {
+    "official_domains": [
+      "github.com"
+    ],
+    "relevant_domains": [
+      "github.com",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://github.com/lucene/analysis"
+    ],
+    "expected_facts": [
+      "バイグラム",
+      "NFKC",
+      "BM25"
+    ],
+    "category": "howto"
+  },
+  "ja_s017": {
+    "official_domains": [
+      "onnxruntime.ai"
+    ],
+    "relevant_domains": [
+      "onnxruntime.ai",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://onnxruntime.ai/docs/performance"
+    ],
+    "expected_facts": [
+      "ONNX Runtime",
+      "量子化",
+      "CPU推論"
+    ],
+    "category": "comparison"
+  },
+  "ja_s018": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2210.11934"
+    ],
+    "expected_facts": [
+      "Reciprocal Rank Fusion",
+      "BM25",
+      "密ベクトル"
+    ],
+    "category": "comparison"
+  },
+  "ja_s019": {
+    "official_domains": [
+      "fastapi.tiangolo.com"
+    ],
+    "relevant_domains": [
+      "fastapi.tiangolo.com",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://fastapi.tiangolo.com/benchmarks"
+    ],
+    "expected_facts": [
+      "ASGI",
+      "msgspec",
+      "スループット"
+    ],
+    "category": "comparison"
+  },
+  "ja_s020": {
+    "official_domains": [
+      "duckdb.org"
+    ],
+    "relevant_domains": [
+      "duckdb.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://duckdb.org/why_duckdb"
+    ],
+    "expected_facts": [
+      "列指向",
+      "OLAP",
+      "埋め込みDB"
+    ],
+    "category": "comparison"
+  },
+  "ja_s021": {
+    "official_domains": [
+      "docs.astral.sh"
+    ],
+    "relevant_domains": [
+      "docs.astral.sh",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://docs.astral.sh/ruff"
+    ],
+    "expected_facts": [
+      "Rust製",
+      "高速リンター",
+      "フォーマット"
+    ],
+    "category": "comparison"
+  },
+  "ja_s022": {
+    "official_domains": [
+      "ja.vite.dev"
+    ],
+    "relevant_domains": [
+      "ja.vite.dev",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://ja.vite.dev/guide/why"
+    ],
+    "expected_facts": [
+      "HMR",
+      "Rust",
+      "バンドラー"
+    ],
+    "category": "comparison"
+  },
+  "ja_s023": {
+    "official_domains": [
+      "trafilatura.readthedocs.io"
+    ],
+    "relevant_domains": [
+      "trafilatura.readthedocs.io",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://trafilatura.readthedocs.io/en/latest/evaluation.html"
+    ],
+    "expected_facts": [
+      "ノイズ除去",
+      "Markdown",
+      "F値"
+    ],
+    "category": "comparison"
+  },
+  "ja_s024": {
+    "official_domains": [
+      "docs.tavily.com"
+    ],
+    "relevant_domains": [
+      "docs.tavily.com",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://docs.tavily.com/welcome"
+    ],
+    "expected_facts": [
+      "chunks_per_source",
+      "highlights",
+      "findSimilar"
+    ],
+    "category": "comparison"
+  },
+  "ja_s025": {
+    "official_domains": [
+      "docs.searxng.org"
+    ],
+    "relevant_domains": [
+      "docs.searxng.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.searxng.org/dev/architecture.html"
+    ],
+    "expected_facts": [
+      "SearchWithPlugins",
+      "エンジン",
+      "集約"
+    ],
+    "category": "research"
+  },
+  "ja_s026": {
+    "official_domains": [
+      "modelcontextprotocol.io"
+    ],
+    "relevant_domains": [
+      "modelcontextprotocol.io",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://modelcontextprotocol.io/specification/2025-03-26"
+    ],
+    "expected_facts": [
+      "Streamable HTTP",
+      "outputSchema",
+      "JSON-RPC"
+    ],
+    "category": "research"
+  },
+  "ja_s027": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2307.01919"
+    ],
+    "expected_facts": [
+      "多様性",
+      "冗長性抑制",
+      "ラムダ"
+    ],
+    "category": "research"
+  },
+  "ja_s028": {
+    "official_domains": [
+      "acm.org"
+    ],
+    "relevant_domains": [
+      "acm.org",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://acm.org/doi/10.1145/1242572.1242592"
+    ],
+    "expected_facts": [
+      "64bit",
+      "ハミング距離",
+      "ニア重複"
+    ],
+    "category": "research"
+  },
+  "ja_s029": {
+    "official_domains": [
+      "ipa.go.jp"
+    ],
+    "relevant_domains": [
+      "ipa.go.jp",
+      "owasp.org"
+    ],
+    "expected_urls": [
+      "https://ipa.go.jp/security"
+    ],
+    "expected_facts": [
+      "間接プロンプトインジェクション",
+      "データ分離",
+      "検知"
+    ],
+    "category": "research"
+  },
+  "ja_s030": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2104.08663"
+    ],
+    "expected_facts": [
+      "Bi-Encoder",
+      "Cross-Encoder",
+      "レイテンシ"
+    ],
+    "category": "research"
+  },
+  "ja_s031": {
+    "official_domains": [
+      "developer.mozilla.org"
+    ],
+    "relevant_domains": [
+      "developer.mozilla.org",
+      "ietf.org"
+    ],
+    "expected_urls": [
+      "https://developer.mozilla.org/ja/docs/Web/HTTP/Headers/ETag"
+    ],
+    "expected_facts": [
+      "If-None-Match",
+      "ETag",
+      "304"
+    ],
+    "category": "research"
+  },
+  "ja_s032": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2309.15217"
+    ],
+    "expected_facts": [
+      "RAGAS",
+      "Faithfulness",
+      "根拠支持率"
+    ],
+    "category": "research"
+  },
+  "ja_s033": {
+    "official_domains": [
+      "jvn.jp"
+    ],
+    "relevant_domains": [
+      "jvn.jp",
+      "nvd.nist.gov"
+    ],
+    "expected_urls": [
+      "https://jvn.jp/jp/JVN38451412"
+    ],
+    "expected_facts": [
+      "WORKDIR",
+      "ファイル記述子",
+      "runc"
+    ],
+    "category": "cve"
+  },
+  "ja_s034": {
+    "official_domains": [
+      "jvn.jp"
+    ],
+    "relevant_domains": [
+      "jvn.jp",
+      "nvd.nist.gov"
+    ],
+    "expected_urls": [
+      "https://jvn.jp/jp/JVN84725410"
+    ],
+    "expected_facts": [
+      "liblzma",
+      "5.6.0",
+      "OpenSSH"
+    ],
+    "category": "cve"
+  },
+  "ja_s035": {
+    "official_domains": [
+      "jvn.jp"
+    ],
+    "relevant_domains": [
+      "jvn.jp",
+      "nvd.nist.gov"
+    ],
+    "expected_urls": [
+      "https://jvn.jp/jp/JVN38873241"
+    ],
+    "expected_facts": [
+      "SIGALRM",
+      "競合状態",
+      "glibc"
+    ],
+    "category": "cve"
+  },
+  "ja_s036": {
+    "official_domains": [
+      "jvn.jp"
+    ],
+    "relevant_domains": [
+      "jvn.jp",
+      "nextjs.org"
+    ],
+    "expected_urls": [
+      "https://jvn.jp/jp/JVN44382190"
+    ],
+    "expected_facts": [
+      "x-middleware-subrequest",
+      "認可バイパス",
+      "15.2.3"
+    ],
+    "category": "cve"
+  },
+  "ja_s037": {
+    "official_domains": [
+      "jvn.jp"
+    ],
+    "relevant_domains": [
+      "jvn.jp",
+      "nvd.nist.gov"
+    ],
+    "expected_urls": [
+      "https://jvn.jp/jp/JVN28371920"
+    ],
+    "expected_facts": [
+      "18.12.15",
+      "認証前RCE",
+      "OFBiz"
+    ],
+    "category": "cve"
+  },
+  "ja_s038": {
+    "official_domains": [
+      "jvn.jp"
+    ],
+    "relevant_domains": [
+      "jvn.jp",
+      "jenkins.io"
+    ],
+    "expected_urls": [
+      "https://jvn.jp/jp/JVN55129384"
+    ],
+    "expected_facts": [
+      "args4j",
+      "@構文",
+      "CLI"
+    ],
+    "category": "cve"
+  },
+  "ja_s039": {
+    "official_domains": [
+      "jvn.jp"
+    ],
+    "relevant_domains": [
+      "jvn.jp",
+      "go.dev"
+    ],
+    "expected_urls": [
+      "https://jvn.jp/jp/JVN99218473"
+    ],
+    "expected_facts": [
+      "PublicKeyCallback",
+      "0.31.0",
+      "SSH"
+    ],
+    "category": "cve"
+  },
+  "ja_s040": {
+    "official_domains": [
+      "nvd.nist.gov"
+    ],
+    "relevant_domains": [
+      "nvd.nist.gov",
+      "cve.org"
+    ],
+    "expected_urls": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2024-47561"
+    ],
+    "expected_facts": [
+      "1.11.4",
+      "ReflectData",
+      "デシリアライズ"
+    ],
+    "category": "cve"
+  },
+  "ja_s041": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "jstage.jst.go.jp"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2402.03216"
+    ],
+    "expected_facts": [
+      "多言語",
+      "8192トークン",
+      "Dense+Sparse"
+    ],
+    "category": "academic"
+  },
+  "ja_s042": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "acm.org"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2004.12832"
+    ],
+    "expected_facts": [
+      "MaxSim",
+      "トークン単位",
+      "遅延相互作用"
+    ],
+    "category": "academic"
+  },
+  "ja_s043": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "aclanthology.org"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2212.10496"
+    ],
+    "expected_facts": [
+      "仮想文書",
+      "ゼロショット",
+      "クエリ拡張"
+    ],
+    "category": "academic"
+  },
+  "ja_s044": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "openreview.net"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2310.11511"
+    ],
+    "expected_facts": [
+      "内省トークン",
+      "根拠検証",
+      "適応検索"
+    ],
+    "category": "academic"
+  },
+  "ja_s045": {
+    "official_domains": [
+      "jstage.jst.go.jp"
+    ],
+    "relevant_domains": [
+      "jstage.jst.go.jp",
+      "jst.go.jp"
+    ],
+    "expected_urls": [
+      "https://jstage.jst.go.jp/article/jnlp/30/2"
+    ],
+    "expected_facts": [
+      "J-STAGE",
+      "日本語NLP",
+      "BM25"
+    ],
+    "category": "academic"
+  },
+  "ja_s046": {
+    "official_domains": [
+      "acm.org"
+    ],
+    "relevant_domains": [
+      "acm.org",
+      "arxiv.org"
+    ],
+    "expected_urls": [
+      "https://acm.org/doi/10.1145/1571941.1572114"
+    ],
+    "expected_facts": [
+      "k=60",
+      "順位統合",
+      "Cormack"
+    ],
+    "category": "academic"
+  },
+  "ja_s047": {
+    "official_domains": [
+      "arxiv.org"
+    ],
+    "relevant_domains": [
+      "arxiv.org",
+      "aclanthology.org"
+    ],
+    "expected_urls": [
+      "https://arxiv.org/abs/2307.03172"
+    ],
+    "expected_facts": [
+      "中央欠落",
+      "先頭末尾バイアス",
+      "長文LLM"
+    ],
+    "category": "academic"
+  },
+  "ja_s048": {
+    "official_domains": [
+      "jstage.jst.go.jp"
+    ],
+    "relevant_domains": [
+      "jstage.jst.go.jp",
+      "arxiv.org"
+    ],
+    "expected_urls": [
+      "https://jstage.jst.go.jp/article/jnlp/31/1"
+    ],
+    "expected_facts": [
+      "RAG",
+      "日本語評価",
+      "ハルシネーション"
+    ],
+    "category": "academic"
+  },
+  "ja_s049": {
+    "official_domains": [
+      "docs.python.org"
+    ],
+    "relevant_domains": [
+      "docs.python.org",
+      "peps.python.org"
+    ],
+    "expected_urls": [
+      "https://docs.python.org/ja/3.14/whatsnew/3.14.html"
+    ],
+    "expected_facts": [
+      "PEP 779",
+      "フリースレッド",
+      "最新リリース"
+    ],
+    "category": "fresh"
+  },
+  "ja_s050": {
+    "official_domains": [
+      "typescriptlang.org"
+    ],
+    "relevant_domains": [
+      "typescriptlang.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://typescriptlang.org/docs/handbook/release-notes/typescript-5-8.html"
+    ],
+    "expected_facts": [
+      "erasableSyntaxOnly",
+      "最新",
+      "モジュール"
+    ],
+    "category": "fresh"
+  },
+  "ja_s051": {
+    "official_domains": [
+      "doc.rust-lang.org"
+    ],
+    "relevant_domains": [
+      "doc.rust-lang.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://doc.rust-lang.org/edition-guide/rust-2024"
+    ],
+    "expected_facts": [
+      "asyncクロージャ",
+      "RPIT",
+      "2024 Edition"
+    ],
+    "category": "fresh"
+  },
+  "ja_s052": {
+    "official_domains": [
+      "kubernetes.io"
+    ],
+    "relevant_domains": [
+      "kubernetes.io",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://kubernetes.io/ja/blog"
+    ],
+    "expected_facts": [
+      "DRA",
+      "サイドカー",
+      "1.32"
+    ],
+    "category": "fresh"
+  },
+  "ja_s053": {
+    "official_domains": [
+      "ja.react.dev"
+    ],
+    "relevant_domains": [
+      "ja.react.dev",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://ja.react.dev/blog"
+    ],
+    "expected_facts": [
+      "Owner Stack",
+      "ハイドレーション",
+      "19.1"
+    ],
+    "category": "fresh"
+  },
+  "ja_s054": {
+    "official_domains": [
+      "postgresql.org"
+    ],
+    "relevant_domains": [
+      "postgresql.org",
+      "qiita.com"
+    ],
+    "expected_urls": [
+      "https://postgresql.org/docs/17/release-17.html"
+    ],
+    "expected_facts": [
+      "JSON_TABLE",
+      "VACUUM",
+      "17"
+    ],
+    "category": "fresh"
+  },
+  "ja_s055": {
+    "official_domains": [
+      "nodejs.org"
+    ],
+    "relevant_domains": [
+      "nodejs.org",
+      "zenn.dev"
+    ],
+    "expected_urls": [
+      "https://nodejs.org/ja/about/previous-releases"
+    ],
+    "expected_facts": [
+      "V8",
+      "Permission Model",
+      "LTS"
+    ],
+    "category": "fresh"
+  },
+  "ja_s056": {
+    "official_domains": [
+      "sqlite.org"
+    ],
+    "relevant_domains": [
+      "sqlite.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://sqlite.org/releaselog/3_49_0.html"
+    ],
+    "expected_facts": [
+      "3.49",
+      "クエリプランナ",
+      "リリース"
+    ],
+    "category": "fresh"
+  },
+  "ja_s057": {
+    "official_domains": [
+      "boj.or.jp"
+    ],
+    "relevant_domains": [
+      "boj.or.jp",
+      "nikkei.com"
+    ],
+    "expected_urls": [
+      "https://boj.or.jp/mopo/mpmdeci/index.htm"
+    ],
+    "expected_facts": [
+      "無担保コール翌日物金利",
+      "物価見通し",
+      "日銀"
+    ],
+    "category": "finance"
+  },
+  "ja_s058": {
+    "official_domains": [
+      "disclosure2.edinet-fsa.go.jp"
+    ],
+    "relevant_domains": [
+      "disclosure2.edinet-fsa.go.jp",
+      "nikkei.com"
+    ],
+    "expected_urls": [
+      "https://disclosure2.edinet-fsa.go.jp/EKW0010.aspx"
+    ],
+    "expected_facts": [
+      "有価証券報告書",
+      "営業利益",
+      "EDINET"
+    ],
+    "category": "finance"
+  },
+  "ja_s059": {
+    "official_domains": [
+      "sony.com"
+    ],
+    "relevant_domains": [
+      "sony.com",
+      "nikkei.com"
+    ],
+    "expected_urls": [
+      "https://sony.com/ja/SonyInfo/IR"
+    ],
+    "expected_facts": [
+      "金融",
+      "ゲーム",
+      "営業利益"
+    ],
+    "category": "finance"
+  },
+  "ja_s060": {
+    "official_domains": [
+      "jpx.co.jp"
+    ],
+    "relevant_domains": [
+      "jpx.co.jp",
+      "nikkei.com"
+    ],
+    "expected_urls": [
+      "https://jpx.co.jp/markets/statistics-equities/misc/01.html"
+    ],
+    "expected_facts": [
+      "プライム",
+      "売買代金",
+      "東証"
+    ],
+    "category": "finance"
+  },
+  "ja_s061": {
+    "official_domains": [
+      "nintendo.co.jp"
+    ],
+    "relevant_domains": [
+      "nintendo.co.jp",
+      "nikkei.com"
+    ],
+    "expected_urls": [
+      "https://nintendo.co.jp/ir/library/events"
+    ],
+    "expected_facts": [
+      "決算説明資料",
+      "営業利益",
+      "ハードウェア"
+    ],
+    "category": "finance"
+  },
+  "ja_s062": {
+    "official_domains": [
+      "group.softbank"
+    ],
+    "relevant_domains": [
+      "group.softbank",
+      "reuters.com"
+    ],
+    "expected_urls": [
+      "https://group.softbank/ir/financials"
+    ],
+    "expected_facts": [
+      "NAV",
+      "投資損益",
+      "ビジョン・ファンド"
+    ],
+    "category": "finance"
+  },
+  "ja_s063": {
+    "official_domains": [
+      "stat.go.jp"
+    ],
+    "relevant_domains": [
+      "stat.go.jp",
+      "nhk.or.jp"
+    ],
+    "expected_urls": [
+      "https://stat.go.jp/data/cpi"
+    ],
+    "expected_facts": [
+      "生鮮食品を除く総合",
+      "前年同月比",
+      "CPI"
+    ],
+    "category": "finance"
+  },
+  "ja_s064": {
+    "official_domains": [
+      "customs.go.jp"
+    ],
+    "relevant_domains": [
+      "customs.go.jp",
+      "nikkei.com"
+    ],
+    "expected_urls": [
+      "https://customs.go.jp/toukei/shinbun/index.htm"
+    ],
+    "expected_facts": [
+      "貿易収支",
+      "輸出額",
+      "速報"
+    ],
+    "category": "finance"
+  },
+  "ja_s065": {
+    "official_domains": [
+      "docs.searxng.org"
+    ],
+    "relevant_domains": [
+      "docs.searxng.org",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.searxng.org/"
+    ],
+    "expected_facts": [
+      "SearXNG",
+      "設定",
+      "メタ検索"
+    ],
+    "category": "navigation"
+  },
+  "ja_s066": {
+    "official_domains": [
+      "docs.python.org"
+    ],
+    "relevant_domains": [
+      "docs.python.org",
+      "python.org"
+    ],
+    "expected_urls": [
+      "https://docs.python.org/ja/3"
+    ],
+    "expected_facts": [
+      "標準ライブラリ",
+      "チュートリアル",
+      "リファレンス"
+    ],
+    "category": "navigation"
+  },
+  "ja_s067": {
+    "official_domains": [
+      "developer.mozilla.org"
+    ],
+    "relevant_domains": [
+      "developer.mozilla.org",
+      "w3.org"
+    ],
+    "expected_urls": [
+      "https://developer.mozilla.org/ja/docs/Web/API/Fetch_API"
+    ],
+    "expected_facts": [
+      "Fetch API",
+      "AbortController",
+      "Response"
+    ],
+    "category": "navigation"
+  },
+  "ja_s068": {
+    "official_domains": [
+      "docs.github.com"
+    ],
+    "relevant_domains": [
+      "docs.github.com",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.github.com/ja/rest"
+    ],
+    "expected_facts": [
+      "REST API",
+      "認証",
+      "レート制限"
+    ],
+    "category": "navigation"
+  },
+  "ja_s069": {
+    "official_domains": [
+      "docs.docker.com"
+    ],
+    "relevant_domains": [
+      "docs.docker.com",
+      "github.com"
+    ],
+    "expected_urls": [
+      "https://docs.docker.com/compose"
+    ],
+    "expected_facts": [
+      "compose.yaml",
+      "コンテナ",
+      "サービス"
+    ],
+    "category": "navigation"
+  },
+  "ja_s070": {
+    "official_domains": [
+      "ipa.go.jp"
+    ],
+    "relevant_domains": [
+      "ipa.go.jp",
+      "jvn.jp"
+    ],
+    "expected_urls": [
+      "https://ipa.go.jp/security"
+    ],
+    "expected_facts": [
+      "IPA",
+      "安全なウェブサイトの作り方",
+      "脆弱性"
+    ],
+    "category": "navigation"
+  },
+  "ja_s071": {
+    "official_domains": [
+      "digital.go.jp"
+    ],
+    "relevant_domains": [
+      "digital.go.jp",
+      "go.jp"
+    ],
+    "expected_urls": [
+      "https://digital.go.jp/"
+    ],
+    "expected_facts": [
+      "デジタル庁",
+      "デザインシステム",
+      "標準ガイドライン"
+    ],
+    "category": "navigation"
+  },
+  "ja_s072": {
+    "official_domains": [
+      "stat.go.jp"
+    ],
+    "relevant_domains": [
+      "stat.go.jp",
+      "e-stat.go.jp"
+    ],
+    "expected_urls": [
+      "https://stat.go.jp/"
+    ],
+    "expected_facts": [
+      "統計局",
+      "人口推計",
+      "国勢調査"
+    ],
+    "category": "navigation"
+  },
+  "ja_s073": {
+    "official_domains": [
+      "portal.data.metro.tokyo.lg.jp"
+    ],
+    "relevant_domains": [
+      "portal.data.metro.tokyo.lg.jp",
+      "metro.tokyo.lg.jp"
+    ],
+    "expected_urls": [
+      "https://portal.data.metro.tokyo.lg.jp/opendata"
+    ],
+    "expected_facts": [
+      "CKAN API",
+      "オープンデータ",
+      "東京都"
+    ],
+    "category": "local_ja"
+  },
+  "ja_s074": {
+    "official_domains": [
+      "j-platpat.inpit.go.jp"
+    ],
+    "relevant_domains": [
+      "j-platpat.inpit.go.jp",
+      "inpit.go.jp"
+    ],
+    "expected_urls": [
+      "https://j-platpat.inpit.go.jp/"
+    ],
+    "expected_facts": [
+      "公報番号",
+      "特許分類",
+      "J-PlatPat"
+    ],
+    "category": "local_ja"
+  },
+  "ja_s075": {
+    "official_domains": [
+      "laws.e-gov.go.jp"
+    ],
+    "relevant_domains": [
+      "laws.e-gov.go.jp",
+      "digital.go.jp"
+    ],
+    "expected_urls": [
+      "https://laws.e-gov.go.jp/docs/api"
+    ],
+    "expected_facts": [
+      "e-Gov法令API",
+      "XML",
+      "法令番号"
+    ],
+    "category": "local_ja"
+  },
+  "ja_s076": {
+    "official_domains": [
+      "jma.go.jp"
+    ],
+    "relevant_domains": [
+      "jma.go.jp",
+      "tenki.jp"
+    ],
+    "expected_urls": [
+      "https://jma.go.jp/bosai"
+    ],
+    "expected_facts": [
+      "気象庁",
+      "XML電文",
+      "JSON"
+    ],
+    "category": "local_ja"
+  },
+  "ja_s077": {
+    "official_domains": [
+      "invoice-kohyo.nta.go.jp"
+    ],
+    "relevant_domains": [
+      "invoice-kohyo.nta.go.jp",
+      "nta.go.jp"
+    ],
+    "expected_urls": [
+      "https://invoice-kohyo.nta.go.jp/web-api"
+    ],
+    "expected_facts": [
+      "Web-API",
+      "登録番号",
+      "T番号"
+    ],
+    "category": "local_ja"
+  },
+  "ja_s078": {
+    "official_domains": [
+      "post.japanpost.jp"
+    ],
+    "relevant_domains": [
+      "post.japanpost.jp",
+      "digital.go.jp"
+    ],
+    "expected_urls": [
+      "https://post.japanpost.jp/zipcode/dl/utf-zip.html"
+    ],
+    "expected_facts": [
+      "KEN_ALL.CSV",
+      "UTF-8",
+      "郵便番号"
+    ],
+    "category": "local_ja"
+  },
+  "ja_s079": {
+    "official_domains": [
+      "digital.go.jp"
+    ],
+    "relevant_domains": [
+      "digital.go.jp",
+      "j-lis.go.jp"
+    ],
+    "expected_urls": [
+      "https://digital.go.jp/policies/mynumber"
+    ],
+    "expected_facts": [
+      "JPKI",
+      "電子証明書",
+      "署名用"
+    ],
+    "category": "local_ja"
+  },
+  "ja_s080": {
+    "official_domains": [
+      "e-tax.nta.go.jp"
+    ],
+    "relevant_domains": [
+      "e-tax.nta.go.jp",
+      "nta.go.jp"
+    ],
+    "expected_urls": [
+      "https://e-tax.nta.go.jp/"
+    ],
+    "expected_facts": [
+      "e-Tax",
+      "マイナポータル",
+      "電子申告"
+    ],
+    "category": "local_ja"
+  }
+}

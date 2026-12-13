@@ -473,3 +473,62 @@ def deduplicate_results(
     """Convenience helper to deduplicate search results."""
     deduplicator = ResultDeduplicator(config=config)
     return deduplicator.deduplicate(items, query=query)
+
+
+def deduplicate_scraped_mirrors(
+    items: list[dict[str, Any]],
+    *,
+    max_hamming: int = 4,
+    min_chars: int = 250,
+) -> list[dict[str, Any]]:
+    """Cluster near-identical scraped pages (mirrors/syndicated copies) using 64-bit SimHash.
+
+    Preserves the highest-ranked primary item of each near-duplicate cluster and
+    appends collapsed mirror URLs to ``duplicate_urls`` without dropping unique sources.
+    """
+    if len(items) <= 1:
+        return items
+
+    from content_extractor import compute_simhash, hamming_distance
+
+    kept: list[dict[str, Any]] = []
+    kept_hashes: list[tuple[int, dict[str, Any]]] = []
+
+    for item in items:
+        body = str(item.get("raw_content") or item.get("content") or "").strip()
+        if len(body) < min_chars:
+            kept.append(item)
+            continue
+
+        fp = compute_simhash(body)
+        if fp == 0:
+            kept.append(item)
+            continue
+
+        matched_primary: dict[str, Any] | None = None
+        for existing_fp, primary in kept_hashes:
+            if hamming_distance(fp, existing_fp) <= max_hamming:
+                matched_primary = primary
+                break
+
+        if matched_primary is None:
+            kept.append(item)
+            kept_hashes.append((fp, item))
+        else:
+            dup_url = str(item.get("url") or "").strip()
+            p_url = str(matched_primary.get("url") or "").strip()
+            dups = list(matched_primary.get("duplicate_urls") or [])
+            if dup_url and dup_url != p_url and dup_url not in dups:
+                dups.append(dup_url)
+            for extra_dup in item.get("duplicate_urls") or []:
+                if extra_dup and extra_dup != p_url and extra_dup not in dups:
+                    dups.append(extra_dup)
+            matched_primary["duplicate_urls"] = dups
+
+            merged_engines = sorted(
+                {str(e).strip() for e in (matched_primary.get("engines") or []) + (item.get("engines") or []) if e}
+            )
+            if merged_engines:
+                matched_primary["engines"] = merged_engines
+
+    return kept

@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Multilingual Semantic Reranking, Span Proximity, and MMR Diversity Module.
+
+Combines:
+1. Optional local CPU ONNX dense embeddings (``fastembed``, e.g. ``intfloat/multilingual-e5-small``)
+   or BYO HTTP Embedding / Rerank API (OpenAI-compatible / Ollama / Jina / Cohere)
+2. Zero-dependency multilingual subword + CJK character-ngram TF-IDF cosine similarity
+   and span-proximity scoring (always available, zero network/PyTorch dependency)
+3. Maximal Marginal Relevance (MMR) diversity selection for both result lists
+   and passage chunks (``chunks_per_source``)
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import json
+import logging
+import math
+import os
+import re
+import threading
+import unicodedata
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any
+
+from cross_encoder_rerank import CrossEncoderReranker
+from cross_encoder_rerank import config_from_env as cross_encoder_env_config
+from lexical_rerank import MultilingualTokenizer
+from rank_fusion import ScoreComponents
+
+logger = logging.getLogger(__name__)
+
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+_WORD_OR_SUB_RE = re.compile(r"[a-z0-9_+#.-]{2,}", re.IGNORECASE)
+
+
+def _env_truthy(name: str, default: bool = False) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on", "enable", "enabled")
+
+
+def _subword_features(text: str) -> dict[str, float]:
+    """Build weighted lexical + subword character-ngram feature vector for multilingual matching."""
+    norm = unicodedata.normalize("NFKC", text or "").lower()
+    if not norm.strip():
+        return {}
+
+    feats: dict[str, float] = {}
+    # Word tokens from MultilingualTokenizer get higher weight
+    for tok in MultilingualTokenizer.tokenize(norm):
+        feats[f"w:{tok}"] = feats.get(f"w:{tok}", 0.0) + 1.0
+
+    # Latin subword 4-grams capture morphological roots (e.g., async/asyncio, authenticate/authentication)
+    non_cjk = _CJK_CHAR_RE.sub(" ", norm)
+    words = _WORD_OR_SUB_RE.findall(non_cjk)
+    for w in words:
+        if len(w) >= 5:
+            padded = f"<{w}>"
+            for i in range(len(padded) - 3):
+                ng = f"s:{padded[i : i + 4]}"
+                feats[ng] = feats.get(ng, 0.0) + 0.35
+
+    # Word bigrams capture multi-word concepts ("reverse proxy", "event loop")
+    for i in range(len(words) - 1):
+        bg = f"b:{words[i]}_{words[i + 1]}"
+        feats[bg] = feats.get(bg, 0.0) + 0.85
+
+    return feats
+
+
+def _cosine_sparse(v1: dict[str, float], v2: dict[str, float]) -> float:
+    if not v1 or not v2:
+        return 0.0
+    if len(v1) > len(v2):
+        v1, v2 = v2, v1
+    dot = sum(val * v2[k] for k, val in v1.items() if k in v2)
+    if dot <= 0.0:
+        return 0.0
+    n1 = math.sqrt(sum(v * v for v in v1.values()))
+    n2 = math.sqrt(sum(v * v for v in v2.values()))
+    if n1 <= 0.0 or n2 <= 0.0:
+        return 0.0
+    return min(1.0, max(0.0, dot / (n1 * n2)))
+
+
+def compute_span_proximity(query: str, text: str) -> float:
+    """Measure how tightly query tokens cluster in ``text`` (0.0 .. 1.0).
+
+    When multiple query terms appear close together in a snippet or passage,
+    the span is much more likely to directly answer the query.
+    """
+    q_tokens = list(dict.fromkeys(MultilingualTokenizer.tokenize(query)))
+    if len(q_tokens) < 2 or not text:
+        return 0.0
+
+    doc_tokens = MultilingualTokenizer.tokenize(text[:2500])
+    if len(doc_tokens) < 2:
+        return 0.0
+
+    q_set = set(q_tokens)
+    positions: dict[str, list[int]] = {}
+    for pos, tok in enumerate(doc_tokens):
+        if tok in q_set:
+            positions.setdefault(tok, []).append(pos)
+
+    matched_terms = list(positions.keys())
+    if len(matched_terms) < 2:
+        return 0.0
+
+    # Compute minimum span covering at least one occurrence of matched query terms (greedy two-pointer)
+    events: list[tuple[int, str]] = []
+    for term, pos_list in positions.items():
+        for p in pos_list[:20]:
+            events.append((p, term))
+    events.sort(key=lambda x: x[0])
+
+    min_span = len(doc_tokens) + 1
+    seen_counts: dict[str, int] = {}
+    left = 0
+    needed = len(matched_terms)
+    formed = 0
+
+    for right, (pos_r, term_r) in enumerate(events):
+        seen_counts[term_r] = seen_counts.get(term_r, 0) + 1
+        if seen_counts[term_r] == 1:
+            formed += 1
+        while formed == needed and left <= right:
+            pos_l, term_l = events[left]
+            span = (pos_r - pos_l) + 1
+            min_span = min(min_span, span)
+            seen_counts[term_l] -= 1
+            if seen_counts[term_l] == 0:
+                formed -= 1
+            left += 1
+
+    coverage = len(matched_terms) / len(q_tokens)
+    tightness = len(matched_terms) / max(float(min_span), float(len(matched_terms)))
+    return round(min(1.0, coverage * tightness), 4)
+
+
+@dataclass(frozen=True)
+class SemanticConfig:
+    """Configuration for optional dense embedding & semantic reranking."""
+
+    enable_fastembed: bool = False
+    embed_model: str = "intfloat/multilingual-e5-small"
+    embed_base_url: str = ""
+    embed_api_key: str = ""
+    rerank_base_url: str = ""
+    rerank_api_key: str = ""
+    rerank_model: str = ""
+    mmr_lambda: float = 0.78
+    timeout_sec: float = 4.0
+
+
+def semantic_config_from_env() -> SemanticConfig:
+    """Build SemanticConfig from environment variables (optional neural, zero-dep always on)."""
+    return SemanticConfig(
+        enable_fastembed=_env_truthy("SEARXNG_ENABLE_EMBEDDINGS", False),
+        embed_model=(os.environ.get("SEARXNG_EMBED_MODEL") or "intfloat/multilingual-e5-small").strip(),
+        embed_base_url=(os.environ.get("SEARXNG_EMBED_BASE_URL") or "").strip().rstrip("/"),
+        embed_api_key=(os.environ.get("SEARXNG_EMBED_API_KEY") or "").strip(),
+        rerank_base_url=(os.environ.get("SEARXNG_RERANK_BASE_URL") or "").strip().rstrip("/"),
+        rerank_api_key=(os.environ.get("SEARXNG_RERANK_API_KEY") or "").strip(),
+        rerank_model=(os.environ.get("SEARXNG_RERANK_MODEL") or "").strip(),
+    )
+
+
+class SemanticReranker:
+    """Hybrid semantic reranker combining subword TF-IDF cosine, proximity, optional ONNX/HTTP embeddings, and MMR."""
+
+    def __init__(
+        self,
+        config: SemanticConfig | None = None,
+        cross_encoder: CrossEncoderReranker | None = None,
+    ) -> None:
+        self.config = config or semantic_config_from_env()
+        self.cross_encoder = cross_encoder or CrossEncoderReranker(cross_encoder_env_config())
+        self._embedder: Any = None
+        self._embed_attempted: bool = False
+        self._lock = threading.Lock()
+
+    def _ensure_fastembed(self) -> Any:
+        if not self.config.enable_fastembed:
+            return None
+        if self._embed_attempted:
+            return self._embedder
+        with self._lock:
+            if self._embed_attempted:
+                return self._embedder
+            try:
+                fe = importlib.import_module("fastembed")
+                self._embedder = fe.TextEmbedding(model_name=self.config.embed_model)
+                return self._embedder
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("fastembed TextEmbedding unavailable (%s); using built-in semantic scorer.", exc)
+                self._embedder = None
+                return None
+            finally:
+                self._embed_attempted = True
+
+    def _http_embeddings(self, texts: list[str]) -> list[list[float]] | None:
+        """Query optional BYO OpenAI-compatible or Ollama embeddings endpoint."""
+        base = self.config.embed_base_url
+        if not base or not texts:
+            return None
+        if not base.startswith(("http://", "https://")):
+            return None
+
+        url = base if base.endswith(("/embeddings", "/embed")) else f"{base}/embeddings"
+        body = json.dumps({"input": texts, "model": self.config.embed_model}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.config.embed_api_key:
+            headers["Authorization"] = f"Bearer {self.config.embed_api_key}"
+
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.timeout_sec) as resp:
+                data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
+        except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+            return None
+
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            # OpenAI /v1/embeddings format
+            vecs = [row.get("embedding") for row in sorted(data["data"], key=lambda x: x.get("index", 0))]
+            if len(vecs) == len(texts) and all(isinstance(v, list) and v for v in vecs):
+                return vecs
+        if isinstance(data, dict) and isinstance(data.get("embeddings"), list):
+            vecs = data["embeddings"]
+            if len(vecs) == len(texts) and all(isinstance(v, list) and v for v in vecs):
+                return vecs
+        return None
+
+    def _http_rerank(self, query: str, texts: list[str]) -> list[float] | None:
+        """Query optional BYO Jina/Cohere-compatible /rerank endpoint."""
+        base = self.config.rerank_base_url
+        if not base or not texts or not base.startswith(("http://", "https://")):
+            return None
+        url = base if base.endswith("/rerank") else f"{base}/rerank"
+        payload: dict[str, Any] = {"query": query, "documents": texts, "top_n": len(texts)}
+        if self.config.rerank_model:
+            payload["model"] = self.config.rerank_model
+        headers = {"Content-Type": "application/json"}
+        if self.config.rerank_api_key:
+            headers["Authorization"] = f"Bearer {self.config.rerank_api_key}"
+
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.timeout_sec) as resp:
+                data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
+        except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+            return None
+
+        results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results, list):
+            return None
+        scores = [0.0] * len(texts)
+        for row in results:
+            if not isinstance(row, dict):
+                continue
+            idx = row.get("index")
+            sc = row.get("relevance_score", row.get("score"))
+            if isinstance(idx, int) and 0 <= idx < len(texts) and isinstance(sc, (int, float)):
+                scores[idx] = float(sc)
+        return scores
+
+    @staticmethod
+    def _dense_cosine(a: list[float], b: list[float]) -> float:
+        if not a or not b or len(a) != len(b):
+            return 0.0
+        dot = sum(x * y for x, y in zip(a, b, strict=True))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
+        if na <= 0.0 or nb <= 0.0:
+            return 0.0
+        return max(0.0, min(1.0, dot / (na * nb)))
+
+    def score_texts(self, query: str, texts: list[str]) -> list[float]:
+        """Compute normalized [0.0, 1.0] hybrid semantic relevance scores for ``texts``."""
+        if not texts or not query.strip():
+            return [0.0] * len(texts)
+
+        # 1. Always-available built-in subword cosine + span proximity
+        q_vec = _subword_features(query)
+        builtin_scores: list[float] = []
+        for t in texts:
+            t_vec = _subword_features(t)
+            cos = _cosine_sparse(q_vec, t_vec)
+            prox = compute_span_proximity(query, t)
+            builtin_scores.append(min(1.0, 0.65 * cos + 0.35 * prox))
+
+        # 2. Optional neural dense embedding similarity (fastembed or HTTP)
+        neural_scores: list[float] | None = None
+        embedder = self._ensure_fastembed()
+        if embedder is not None:
+            with contextlib.suppress(Exception):
+                is_e5 = "e5" in self.config.embed_model.lower()
+                q_str = f"query: {query}" if is_e5 else query
+                d_strs = [f"passage: {t[:1200]}" if is_e5 else t[:1200] for t in texts]
+                vecs = [list(v) for v in embedder.embed([q_str] + d_strs)]
+                if len(vecs) == len(texts) + 1:
+                    q_emb = vecs[0]
+                    neural_scores = [self._dense_cosine(q_emb, dv) for dv in vecs[1:]]
+
+        if neural_scores is None and self.config.embed_base_url:
+            vecs = self._http_embeddings([query] + [t[:1200] for t in texts])
+            if vecs and len(vecs) == len(texts) + 1:
+                q_emb = vecs[0]
+                neural_scores = [self._dense_cosine(q_emb, dv) for dv in vecs[1:]]
+
+        # 3. Optional neural Cross-Encoder / HTTP Reranker
+        rerank_scores: list[float] | None = None
+        if self.config.rerank_base_url:
+            rerank_scores = self._http_rerank(query, [t[:1500] for t in texts])
+        if rerank_scores is None and self.cross_encoder.is_available():
+            rerank_scores = self.cross_encoder.score_texts(query, [t[:1500] for t in texts])
+
+        if rerank_scores is not None:
+            # Sigmoid-normalize logits into (0, 1)
+            norm_rr = [1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, s)))) for s in rerank_scores]
+            if neural_scores is not None:
+                return [
+                    round(0.55 * r + 0.25 * n + 0.20 * b, 4)
+                    for r, n, b in zip(norm_rr, neural_scores, builtin_scores, strict=True)
+                ]
+            return [round(0.65 * r + 0.35 * b, 4) for r, b in zip(norm_rr, builtin_scores, strict=True)]
+
+        if neural_scores is not None:
+            return [round(0.65 * n + 0.35 * b, 4) for n, b in zip(neural_scores, builtin_scores, strict=True)]
+
+        return [round(b, 4) for b in builtin_scores]
+
+    def score_candidates(self, query: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Score pre-scrape candidate items (title + snippet) and update ScoreComponents."""
+        if not items or not query.strip():
+            return items
+        texts = [f"{it.get('title') or ''} {it.get('content') or it.get('snippet') or ''}" for it in items]
+        scores = self.score_texts(query, texts)
+        for item, sc in zip(items, scores, strict=True):
+            item["semantic_score"] = sc
+            comps = item.get("score_components")
+            if isinstance(comps, ScoreComponents):
+                comps.semantic_relevance = sc
+            elif isinstance(comps, dict):
+                comps["semantic_relevance"] = sc
+        return items
+
+
+def apply_mmr_diversity(
+    items: list[Any],
+    *,
+    score_getter: Any,
+    text_getter: Any,
+    limit: int,
+    lambda_param: float = 0.78,
+) -> list[Any]:
+    """Select up to ``limit`` items using Maximal Marginal Relevance (MMR).
+
+    Balances individual item relevance against redundancy with already selected items.
+    """
+    if not items or limit <= 0:
+        return []
+    if len(items) <= 1 or limit == 1:
+        return list(items[:limit])
+
+    lam = max(0.0, min(1.0, float(lambda_param)))
+    raw_scores = [float(score_getter(it) or 0.0) for it in items]
+    max_s = max(raw_scores) if raw_scores else 1.0
+    norm_scores = [s / max_s if max_s > 0 else 0.0 for s in raw_scores]
+    vecs = [_subword_features(str(text_getter(it) or "")[:800]) for it in items]
+
+    selected_indices: list[int] = []
+    remaining = list(range(len(items)))
+
+    while remaining and len(selected_indices) < limit:
+        best_idx = remaining[0]
+        best_mmr = -1e9
+        for idx in remaining:
+            rel = norm_scores[idx]
+            if not selected_indices:
+                div_penalty = 0.0
+            else:
+                div_penalty = max(_cosine_sparse(vecs[idx], vecs[s_idx]) for s_idx in selected_indices)
+            mmr = lam * rel - (1.0 - lam) * div_penalty
+            if mmr > best_mmr:
+                best_mmr = mmr
+                best_idx = idx
+        selected_indices.append(best_idx)
+        remaining.remove(best_idx)
+
+    return [items[i] for i in selected_indices]

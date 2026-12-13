@@ -2540,8 +2540,18 @@
                 code: (snippets.curl_deep_md || '') + '\n\n# PowerShell:\n' + (snippets.pwsh_deep || '')
               },
               {
-                title: 'Claude Code (MCP 登録コマンド)',
-                desc: 'ターミナルで1行実行するだけで、Claude Code に searxng_deep_search / searxng_search / searxng_scrape を追加します。',
+                title: 'Tavily 互換 API (/tavily/search, /extract, /crawl, /map)',
+                desc: 'LangChain, LlamaIndex, Dify, CrewAI 等から接続先URLを差し替えるだけでそのまま利用できます。',
+                code: snippets.tavily_curl || ''
+              },
+              {
+                title: 'Exa 互換 API (/exa/search, /contents, /findSimilar, /answer)',
+                desc: 'Exaクライアント互換の検索・類似ページ探索・引用付き回答APIを提供します。',
+                code: snippets.exa_curl || ''
+              },
+              {
+                title: 'Claude Code (統合 MCP 登録コマンド)',
+                desc: 'ターミナルで1行実行するだけで、web_search / web_extract / web_crawl / find_similar を追加します。Streamable HTTP: ' + (snippets.mcp_http || '/mcp'),
                 code: snippets.claude_code || ''
               },
               {
