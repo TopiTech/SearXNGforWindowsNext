@@ -1,5 +1,7 @@
 param(
-    [switch]$SkipInstall
+    [switch]$SkipInstall,
+    [switch]$NoMutate,
+    [switch]$Offline
 )
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
@@ -42,8 +44,8 @@ try {
     Stop-PortListeners -Port 8888
 
     # 1. Install dependencies
-    if ($SkipInstall) {
-        Write-Host "[1/6] Skipping Python dependency installation (-SkipInstall requested)..." -ForegroundColor Yellow
+    if ($SkipInstall -or $NoMutate) {
+        Write-Host "[1/6] Skipping Python dependency installation..." -ForegroundColor Yellow
     } else {
         Write-Host "[1/6] Installing Python dependencies (including -Dev)..." -ForegroundColor Green
         & .\tools\install-requirements.ps1 -Dev
@@ -52,33 +54,51 @@ try {
         }
     }
 
-    # 2. Ensure settings.yml is present. The Python tool seeds it from the
-    # tracked settings.yml.example on its own, so we just run it here.
+    # 2. Ensure settings.yml is present.
     Write-Host "[2/6] Checking configuration files..." -ForegroundColor Green
     if (-not (Test-Path "config\settings.yml")) {
-        Write-Host "  -> config\settings.yml not found; tools\ensure-secret-key.py will seed it from settings.yml.example." -ForegroundColor Yellow
+        if ($NoMutate) {
+            Write-Host "  -> config\settings.yml not found (-NoMutate active; using defaults/temp)." -ForegroundColor Yellow
+        } else {
+            Write-Host "  -> config\settings.yml not found; tools\ensure-secret-key.py will seed it from settings.yml.example." -ForegroundColor Yellow
+        }
     } else {
         Write-Host "  -> config\settings.yml is present." -ForegroundColor Gray
     }
 
-    # 3. Ensure a secure secret key is configured. The tool seeds
-    # config\settings.yml from the example if missing and prints
-    # `set SEARXNG_SECRET=<key>` on stdout (info goes to stderr).
+    # 3. Ensure a secure secret key is configured.
     Write-Host "[3/6] Securing instance secret key..." -ForegroundColor Green
-    $secretKeyLine = & ".\python\python.exe" "tools\ensure-secret-key.py"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to verify or generate secure secret key."
+    if ($NoMutate) {
+        if (-not $env:SEARXNG_SECRET) {
+            if (Test-Path "config\secret.key") {
+                $env:SEARXNG_SECRET = (Get-Content "config\secret.key" -Raw).Trim()
+            } else {
+                $env:SEARXNG_SECRET = ("0" * 64)
+            }
+        }
+        $tempCacheDb = Join-Path ([System.IO.Path]::GetTempPath()) ("sxng_run_tests_" + $PID + ".db")
+        $env:SEARXNG_CACHE_DB = $tempCacheDb
+        $env:PYTHONDONTWRITEBYTECODE = "1"
+    } else {
+        $secretKeyLine = & ".\python\python.exe" "tools\ensure-secret-key.py"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to verify or generate secure secret key."
+        }
+        if ($secretKeyLine -notmatch '^set SEARXNG_SECRET=(.+)$') {
+            throw "tools\ensure-secret-key.py did not emit a SEARXNG_SECRET line. Got: $secretKeyLine"
+        }
+        $env:SEARXNG_SECRET = $Matches[1]
     }
-    if ($secretKeyLine -notmatch '^set SEARXNG_SECRET=(.+)$') {
-        throw "tools\ensure-secret-key.py did not emit a SEARXNG_SECRET line. Got: $secretKeyLine"
-    }
-    $env:SEARXNG_SECRET = $Matches[1]
 
-    # 3.5 Ensure all patches are applied
-    Write-Host "  -> Applying Windows compatibility and feature patches..." -ForegroundColor Green
-    & ".\python\python.exe" "tools\apply-patches.py"
+    # 3.5 Ensure all patches are applied / verified
+    Write-Host "  -> Verifying Windows compatibility and feature patches..." -ForegroundColor Green
+    if ($NoMutate) {
+        & ".\python\python.exe" "-B" "tools\apply-patches.py" "--check"
+    } else {
+        & ".\python\python.exe" "tools\apply-patches.py"
+    }
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to apply patches via apply-patches.py"
+        throw "Failed to apply/verify patches via apply-patches.py"
     }
 
     # 4. Run Unit Tests (patch idempotency, engine disabling, secret key generation, agent tools)
@@ -120,7 +140,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Adversarial tests in tests\test_challenger_m3_r_adversarial.py failed with exit code $LASTEXITCODE"
     }
-    & ".\python\python.exe" "tests\test_challenger_m4_adversarial.py"
+    if ($Offline) {
+        Write-Host "  -> Running offline subset of tests\test_challenger_m4_adversarial.py..." -ForegroundColor Yellow
+        $m4Cmd = "import sys, unittest; sys.path.insert(0, '.'); from tests import test_challenger_m4_adversarial as m4; loader = unittest.TestLoader(); suite = unittest.TestSuite([loader.loadTestsFromTestCase(obj) for name, obj in vars(m4).items() if isinstance(obj, type) and issubclass(obj, unittest.TestCase) and name != 'TestE2EConcurrencyAndStress']); res = unittest.TextTestRunner(verbosity=1).run(suite); sys.exit(0 if res.wasSuccessful() else 1)"
+        & ".\python\python.exe" "-B" "-c" $m4Cmd
+    } else {
+        & ".\python\python.exe" "tests\test_challenger_m4_adversarial.py"
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Adversarial tests in tests\test_challenger_m4_adversarial.py failed with exit code $LASTEXITCODE"
     }
@@ -157,6 +183,9 @@ try {
     }
     Write-Host "  [OK] Unit tests, benchmark, and static checks passed!" -ForegroundColor Green
 
+    if ($Offline) {
+        Write-Host "[5/6] Skipping live server startup & smoke tests (-Offline active)." -ForegroundColor Yellow
+    } else {
     # 5. Start SearXNG server in the background
     Write-Host "[5/6] Starting SearXNG server in background..." -ForegroundColor Green
     $env:SEARXNG_SETTINGS_PATH = "$repoRoot\config\settings.yml"
@@ -206,6 +235,7 @@ try {
     # Run smoke-test.ps1 and capture the result
     & .\tools\smoke-test.ps1
     $testExitCode = $LASTEXITCODE
+    }
 }
 catch {
     Write-Host ""
@@ -245,6 +275,9 @@ finally {
     }
     # Ensure any lingering listeners on 8888 are terminated
     Stop-PortListeners -Port 8888
+    if ($NoMutate -and $env:SEARXNG_CACHE_DB -and (Test-Path $env:SEARXNG_CACHE_DB)) {
+        Remove-Item -LiteralPath "$($env:SEARXNG_CACHE_DB)*" -Force -ErrorAction SilentlyContinue
+    }
     Pop-Location
     
     # Exit with the test exit code

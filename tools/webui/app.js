@@ -93,17 +93,27 @@
       function createFaviconElement(domain) {
         var fav = document.createElement('img');
         fav.className = 'card-favicon';
-        fav.src = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(domain) + '&sz=32';
         fav.alt = '';
         fav.loading = 'lazy';
         fav.referrerPolicy = 'no-referrer';
+        if (safeGetStorage('sxng_pref_ext_favicon', 'off') === 'on') {
+          fav.src = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(domain) + '&sz=32';
+        } else {
+          var ch = (String(domain || '?').replace(/^www\./i, '').charAt(0) || '?').toUpperCase();
+          var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
+            '<rect width="16" height="16" rx="3" fill="#4b5563"/>' +
+            '<text x="8" y="11.5" text-anchor="middle" font-family="system-ui,sans-serif" font-size="10" font-weight="600" fill="#f9fafb">' +
+            escapeHtml(ch) + '</text></svg>';
+          fav.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+        }
         fav.onerror = function () { this.style.display = 'none'; };
         return fav;
       }
 
       function escapeShellDoubleQuoted(str) {
         return String(str == null ? '' : str)
-          .replace(/[\\$"\\`!]/g, function (ch) { return String.fromCharCode(92) + ch; });
+          .replace(/[\r\n]+/g, ' ')
+          .replace(/[\\$"`!]/g, function (ch) { return String.fromCharCode(92) + ch; });
       }
 
       function formatMarkdownLink(title, url) {
@@ -389,7 +399,7 @@
         if (['deep', 'classic', 'agent', 'settings'].indexOf(m) === -1) m = 'deep';
         var cat = p.get('category') || p.get('categories') || '';
         var tr = p.get('time_range') || '';
-        var pg = parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1;
+        var pg = Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1);
         var site = p.get('site') || '';
         var popCount = p.get('count') || p.get('max_results') || safeGetStorage('sxng_pref_count', null);
         var popTok = p.get('tokens') || p.get('max_tokens') || safeGetStorage('sxng_pref_tokens', null);
@@ -2506,25 +2516,36 @@
       });
 
       addListener('btn-reset-general-prefs', 'click', function () {
-        if (document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = 'deep';
-        if (document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = '1';
-        applySearchPreferenceControls('10', '3000');
-        if (document.getElementById('pref-autocomplete')) {
-          document.getElementById('pref-autocomplete').value = 'duckduckgo';
-        }
-        try {
-          localStorage.removeItem('sxng_pref_mode');
-          localStorage.removeItem('sxng_pref_safesearch');
-          localStorage.removeItem('sxng_pref_count');
-          localStorage.removeItem('sxng_pref_tokens');
-          localStorage.removeItem('sxng_pref_autocomplete');
-        } catch (e) {}
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ reset_preferences: true })
-        }).catch(function () {});
-        showToast('初期設定を復元しました');
+        })
+          .then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          })
+          .then(function (res) {
+            var defSs = (res && res.safesearch != null) ? String(res.safesearch) : '1';
+            var defAc = (res && res.autocomplete) ? String(res.autocomplete) : 'duckduckgo';
+            if (document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = 'deep';
+            if (document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = defSs;
+            applySearchPreferenceControls('10', '3000');
+            if (document.getElementById('pref-autocomplete')) {
+              setSelectValue('pref-autocomplete', defAc, 'duckduckgo');
+            }
+            try {
+              localStorage.removeItem('sxng_pref_mode');
+              localStorage.removeItem('sxng_pref_safesearch');
+              localStorage.removeItem('sxng_pref_count');
+              localStorage.removeItem('sxng_pref_tokens');
+              localStorage.removeItem('sxng_pref_autocomplete');
+            } catch (e) {}
+            showToast('初期設定を復元しました');
+          })
+          .catch(function () {
+            showToast('初期設定の復元に失敗しました', true);
+          });
       });
 
       /* -------------------------------------------------------------

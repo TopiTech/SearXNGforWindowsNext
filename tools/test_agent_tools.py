@@ -1575,6 +1575,267 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         sent_req = mock_urlopen.call_args.args[0]
         self.assertEqual(sent_req.get_header("Authorization"), "Bearer my-secret-key")
 
+    @patch("urllib.request.urlopen")
+    def test_client_search_forwards_api_key_header(self, mock_urlopen: MagicMock) -> None:
+        """search() must forward Bearer auth via _build_api_headers() when SEARXNG_API_KEY is set."""
+
+        class _FakeResp:
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self, n: int = -1) -> bytes:
+                return json.dumps({"results": [], "answers": [], "suggestions": []}).encode("utf-8")
+
+        mock_urlopen.return_value = _FakeResp()
+        with patch.dict(os.environ, {"SEARXNG_API_KEY": "search-secret-key"}, clear=False):
+            res = searxng_client.search("test query")
+        self.assertEqual(res["results"], [])
+        sent_req = mock_urlopen.call_args.args[0]
+        self.assertEqual(sent_req.get_header("Authorization"), "Bearer search-secret-key")
+
+    @patch("searxng_client._post_local_json")
+    def test_client_extract_urls_forwards_max_length(self, mock_post: MagicMock) -> None:
+        """extract_urls(..., max_length=...) must forward max_length in /tavily/extract payload."""
+        mock_post.return_value = {"results": [], "failed_results": []}
+        searxng_client.extract_urls("https://example.org/p", max_length=2400)
+        sent_payload = mock_post.call_args.args[1]
+        self.assertEqual(sent_payload["max_length"], 2400)
+
+    def test_render_js_page_uses_dns_pinned_fetch_and_blocks_websocket(self) -> None:
+        """ISSUE-08: Playwright subresources must fulfill via DNS-pinned HTTP and close WebSockets."""
+        from types import SimpleNamespace
+
+        import content_extractor
+
+        events: dict[str, Any] = {"continued": 0, "aborted": 0, "fulfilled": 0, "ws_closed": 0}
+
+        class _FakeRoute:
+            def __init__(self, url: str) -> None:
+                self.request = SimpleNamespace(url=url, method="GET", headers={"Accept": "*/*"})
+
+            def continue_(self) -> None:
+                events["continued"] += 1
+
+            def abort(self) -> None:
+                events["aborted"] += 1
+
+            def fulfill(self, **kwargs: Any) -> None:
+                events["fulfilled"] += 1
+                self.last_fulfill = kwargs
+
+        class _FakeWs:
+            def close(self) -> None:
+                events["ws_closed"] += 1
+
+        class _FakePage:
+            def __init__(self) -> None:
+                self.route_handler: Any = None
+                self.ws_handler: Any = None
+
+            def route_websocket(self, _pattern: str, handler: Any) -> None:
+                self.ws_handler = handler
+
+            def route(self, _pattern: str, handler: Any) -> None:
+                self.route_handler = handler
+
+            def goto(self, _url: str, **_kwargs: Any) -> None:
+                if self.ws_handler is not None:
+                    self.ws_handler(_FakeWs())
+                if self.route_handler is not None:
+                    self.route_handler(_FakeRoute("http://127.0.0.1/secret"))
+                    self.route_handler(_FakeRoute("https://example.org/app.js"))
+
+            def content(self) -> str:
+                return "<html><body>Rendered</body></html>"
+
+        class _FakeSyncPlaywrightCM:
+            def __enter__(self) -> SimpleNamespace:
+                return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_kw: fake_browser))
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        fake_page = _FakePage()
+        fake_ctx = SimpleNamespace(new_page=lambda: fake_page, close=lambda: None)
+        fake_browser = SimpleNamespace(new_context=lambda **_kw: fake_ctx, close=lambda: None)
+        fake_pw_mod = SimpleNamespace(sync_playwright=lambda: _FakeSyncPlaywrightCM())
+
+        with (
+            patch.dict(os.environ, {"SEARXNG_ENABLE_JS_RENDER": "true"}, clear=False),
+            patch.object(content_extractor, "is_safe_retrieval_url", side_effect=lambda u, **_kw: "127.0.0.1" not in u),
+            patch.object(content_extractor.importlib, "import_module", return_value=fake_pw_mod),
+            patch.object(
+                content_extractor,
+                "_pinned_fetch_for_playwright",
+                return_value=(200, {"content-type": "text/html"}, b"console.log(1)"),
+            ),
+        ):
+            rendered = content_extractor.render_js_page_if_needed("https://example.org/spa")
+
+        self.assertIn("Rendered", rendered)
+        self.assertEqual(events["continued"], 0)
+        self.assertEqual(events["aborted"], 1)
+        self.assertEqual(events["fulfilled"], 1)
+        self.assertEqual(events["ws_closed"], 1)
+
+    def test_mcp_web_search_research_filters_and_include_answer_single_search(self) -> None:
+        """ISSUE-11: research mode forwards filters & include_answer must not trigger a second unfiltered search."""
+        with patch(
+            "searxng_client.research_query",
+            return_value={"report": "Filtered research [src_01]", "sources": []},
+        ) as mock_res:
+            resp = mcp_server.process_message(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 50,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "web_search",
+                            "arguments": {
+                                "query": "fastapi",
+                                "mode": "research",
+                                "category": "it",
+                                "engines": "bing",
+                                "time_range": "week",
+                                "include_domains": ["fastapi.tiangolo.com"],
+                                "exclude_domains": ["spam.example"],
+                                "start_date": "2025-01-01",
+                                "end_date": "2025-12-31",
+                            },
+                        },
+                    }
+                )
+            )
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"])
+        rk = mock_res.call_args.kwargs
+        self.assertEqual(rk["categories"], "it")
+        self.assertEqual(rk["engines"], "bing")
+        self.assertEqual(rk["time_range"], "week")
+        self.assertEqual(rk["include_domains"], ["fastapi.tiangolo.com"])
+        self.assertEqual(rk["exclude_domains"], ["spam.example"])
+        self.assertEqual(rk["start_date"], "2025-01-01")
+        self.assertEqual(rk["end_date"], "2025-12-31")
+
+        # Verify handle_research forwards those filters to search_func as well
+        import compat_api
+
+        captured_search_kw: list[dict[str, Any]] = []
+
+        def fake_search(**kw: Any) -> dict[str, Any]:
+            captured_search_kw.append(kw)
+            return {
+                "results": [
+                    {
+                        "url": "https://fastapi.tiangolo.com/",
+                        "title": "FastAPI",
+                        "content": "FastAPI async docs.",
+                    }
+                ]
+            }
+
+        with patch("compat_api.is_safe_retrieval_url", return_value=True):
+            r_data, r_code = compat_api.handle_research(
+                {
+                    "query": "fastapi",
+                    "max_rounds": 1,
+                    "engines": "bing",
+                    "include_domains": ["fastapi.tiangolo.com"],
+                },
+                search_func=fake_search,
+                scrape_func=lambda u, **_k: {"url": u, "content": "FastAPI docs"},
+            )
+        self.assertEqual(r_code, 200)
+        self.assertIn("FastAPI", r_data.get("report", ""))
+        self.assertEqual(captured_search_kw[0]["engines"], "bing")
+
+        # Verify include_answer uses single filtered retrieval_search and never calls answer_query
+        with (
+            patch(
+                "searxng_client.retrieval_search",
+                return_value={
+                    "schema_version": "1.0",
+                    "query": {"original": "fastapi"},
+                    "results": [
+                        {
+                            "id": "src_01",
+                            "url": "https://fastapi.tiangolo.com/",
+                            "title": "FastAPI",
+                            "snippet": "FastAPI is a modern web framework.",
+                            "score": 1.0,
+                        }
+                    ],
+                    "markdown": "## Search",
+                },
+            ) as mock_ret,
+            patch("searxng_client.answer_query", side_effect=AssertionError("answer_query must not be called")),
+        ):
+            ans_resp = mcp_server.process_message(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 51,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "web_search",
+                            "arguments": {
+                                "query": "fastapi",
+                                "mode": "balanced",
+                                "include_answer": True,
+                                "include_domains": ["fastapi.tiangolo.com"],
+                            },
+                        },
+                    }
+                )
+            )
+        assert ans_resp is not None
+        self.assertTrue(mock_ret.call_args.kwargs.get("include_answer"))
+        self.assertIn("FastAPI", ans_resp["result"]["structuredContent"].get("answer", ""))
+
+    def test_mcp_web_extract_no_duplicate_on_error_and_forwards_max_length(self) -> None:
+        """ISSUE-11: single-URL scrape errors must not re-invoke extract_urls, and extract_urls must receive max_length."""
+        with (
+            patch(
+                "searxng_client.scrape", return_value={"url": "https://example.org/p", "content": "", "error": "422"}
+            ),
+            patch("searxng_client.extract_urls", side_effect=AssertionError("duplicate request on single-URL error")),
+        ):
+            err_resp = mcp_server.process_message(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 52,
+                        "method": "tools/call",
+                        "params": {"name": "web_extract", "arguments": {"url": "https://example.org/p"}},
+                    }
+                )
+            )
+        assert err_resp is not None
+        self.assertTrue(err_resp["result"]["isError"])
+
+        with patch("searxng_client.extract_urls", return_value={"results": [], "failed_results": []}) as mock_ext:
+            mcp_server.process_message(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 53,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "web_extract",
+                            "arguments": {
+                                "urls": ["https://example.org/a", "https://example.org/b"],
+                                "max_length": 1800,
+                            },
+                        },
+                    }
+                )
+            )
+        self.assertEqual(mock_ext.call_args.kwargs.get("max_length"), 1800)
+
     def test_mcp_web_search_research_schema_conformance(self) -> None:
         with patch(
             "searxng_client.research_query",

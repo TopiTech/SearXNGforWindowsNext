@@ -11,6 +11,7 @@ Designed to be thread-safe (WAL mode + per-operation lock) and Windows-safe.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import json
@@ -609,21 +610,22 @@ class RetrievalCache:
                 return 0
 
     def _evict_if_needed(self, table: str, max_entries: int) -> None:
-        if self._conn is None:
-            return
-        self._flush_pending_touches(table)
-        now = time.time()
-        self._conn.execute(f"DELETE FROM {table} WHERE expires_at < ?", (now,))
-        cnt_row = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-        cnt = int(cnt_row[0]) if cnt_row else 0
-        if cnt > max_entries:
-            overflow = cnt - max_entries
-            key_col = "cache_key" if table == "search_cache" else "url_key"
-            self._conn.execute(
-                f"DELETE FROM {table} WHERE {key_col} IN "
-                f"(SELECT {key_col} FROM {table} ORDER BY last_accessed ASC LIMIT ?)",
-                (overflow,),
-            )
+        with self._lock:
+            if self._conn is None:
+                return
+            self._flush_pending_touches(table)
+            now = time.time()
+            self._conn.execute(f"DELETE FROM {table} WHERE expires_at < ?", (now,))
+            cnt_row = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+            cnt = int(cnt_row[0]) if cnt_row else 0
+            if cnt > max_entries:
+                overflow = cnt - max_entries
+                key_col = "cache_key" if table == "search_cache" else "url_key"
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE {key_col} IN "
+                    f"(SELECT {key_col} FROM {table} ORDER BY last_accessed ASC LIMIT ?)",
+                    (overflow,),
+                )
 
     def clear(self) -> dict[str, int]:
         """Clear both search and page cache tables and return removed counts."""
@@ -647,11 +649,17 @@ class RetrievalCache:
         s_entries = 0
         p_entries = 0
         e_tracked = 0
-        if self._conn is not None:
-            with self._lock, contextlib.suppress(sqlite3.Error):
-                s_entries = int(self._conn.execute("SELECT COUNT(*) FROM search_cache").fetchone()[0])
-                p_entries = int(self._conn.execute("SELECT COUNT(*) FROM page_cache").fetchone()[0])
-                e_tracked = int(self._conn.execute("SELECT COUNT(*) FROM engine_stats").fetchone()[0])
+        with self._lock:
+            if self._conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    s_entries = int(self._conn.execute("SELECT COUNT(*) FROM search_cache").fetchone()[0])
+                    p_entries = int(self._conn.execute("SELECT COUNT(*) FROM page_cache").fetchone()[0])
+                    e_tracked = int(self._conn.execute("SELECT COUNT(*) FROM engine_stats").fetchone()[0])
+            s_hits = self._hits_search
+            s_misses = self._misses_search
+            p_hits = self._hits_page
+            p_misses = self._misses_page
+            reval_304 = self._revalidations_304
         return {
             "enabled": self.enabled,
             "db_path": self.db_path,
@@ -660,11 +668,11 @@ class RetrievalCache:
             "search_entries": s_entries,
             "page_entries": p_entries,
             "engines_tracked": e_tracked,
-            "search_hits": self._hits_search,
-            "search_misses": self._misses_search,
-            "page_hits": self._hits_page,
-            "page_misses": self._misses_page,
-            "revalidations_304": self._revalidations_304,
+            "search_hits": s_hits,
+            "search_misses": s_misses,
+            "page_hits": p_hits,
+            "page_misses": p_misses,
+            "revalidations_304": reval_304,
         }
 
     def close(self) -> None:
@@ -681,12 +689,25 @@ class RetrievalCache:
 
 _SERVER_CACHE_SINGLETON: RetrievalCache | None = None
 _SERVER_CACHE_LOCK = threading.Lock()
+_ATEXIT_REGISTERED = False
+
+
+def _close_server_cache() -> None:
+    """Flush and close the shared server cache singleton at interpreter exit."""
+    global _SERVER_CACHE_SINGLETON
+    with _SERVER_CACHE_LOCK:
+        if _SERVER_CACHE_SINGLETON is not None:
+            _SERVER_CACHE_SINGLETON.close()
+            _SERVER_CACHE_SINGLETON = None
 
 
 def get_server_cache() -> RetrievalCache:
     """Return shared server-level RetrievalCache instance."""
-    global _SERVER_CACHE_SINGLETON
+    global _SERVER_CACHE_SINGLETON, _ATEXIT_REGISTERED
     with _SERVER_CACHE_LOCK:
         if _SERVER_CACHE_SINGLETON is None:
             _SERVER_CACHE_SINGLETON = RetrievalCache()
+            if not _ATEXIT_REGISTERED:
+                atexit.register(_close_server_cache)
+                _ATEXIT_REGISTERED = True
         return _SERVER_CACHE_SINGLETON

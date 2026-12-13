@@ -864,7 +864,29 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         out_format = str(arguments.get("format") or "markdown").strip().lower()
 
         if w_mode == "research":
-            data = searxng_client.research_query(query=query, max_results=count)
+            res_kwargs: dict[str, Any] = {"query": query, "max_results": count}
+            valid_cat = (
+                category if category in ("general", "it", "science", "news", "files", "images", "videos") else ""
+            )
+            if valid_cat:
+                res_kwargs["categories"] = valid_cat
+            if category:
+                res_kwargs["category"] = category
+            if topic:
+                res_kwargs["topic"] = topic
+            if engines:
+                res_kwargs["engines"] = engines
+            if time_range:
+                res_kwargs["time_range"] = time_range
+            if include_domains:
+                res_kwargs["include_domains"] = include_domains
+            if exclude_domains:
+                res_kwargs["exclude_domains"] = exclude_domains
+            if start_date:
+                res_kwargs["start_date"] = str(start_date)
+            if end_date:
+                res_kwargs["end_date"] = str(end_date)
+            data = searxng_client.research_query(**res_kwargs)
             is_error = bool(data.get("error"))
             structured_research = _build_structured_content(
                 data,
@@ -910,12 +932,29 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         }
         if page > 1:
             ret_kwargs["pageno"] = page
+        if include_answer:
+            ret_kwargs["include_answer"] = True
         data = searxng_client.retrieval_search(**ret_kwargs)
-        if include_answer and not data.get("error"):
-            ans_data = searxng_client.answer_query(query=query, mode=w_mode, num_results=count)
-            if ans_data.get("answer"):
-                data["answer"] = ans_data["answer"]
-                data["citations"] = ans_data.get("cited_ids", [])
+        if include_answer and not data.get("error") and not data.get("answer") and data.get("results"):
+            import llm_layer
+            import retrieval_models
+
+            r_items = [
+                retrieval_models.RetrievalResultItem(
+                    id=str(r.get("id") or f"src_{idx:02d}"),
+                    url=str(r.get("url") or ""),
+                    title=str(r.get("title") or ""),
+                    snippet=str(r.get("snippet") or r.get("content") or ""),
+                    score=float(r.get("score") or 0.0),
+                )
+                for idx, r in enumerate(data.get("results") or [], start=1)
+                if isinstance(r, dict)
+            ]
+            if r_items:
+                synth = llm_layer.OptionalLLMLayer().synthesize_answer(query, r_items, depth="basic")
+                if synth.get("answer"):
+                    data["answer"] = synth["answer"]
+                    data["citations"] = synth.get("citations", [])
 
         is_error = bool(data.get("error"))
         if out_format == "json_ai":
@@ -956,27 +995,43 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
 
         if len(url_list) == 1 and not focus_q and fmt == "markdown":
             single_res = searxng_client.scrape(url=url_list[0], max_length=max_length)
-            if not single_res.get("error"):
-                data = {
-                    "results": [{"url": url_list[0], "raw_content": single_res.get("content", "")}],
-                    "failed_results": [],
+            if single_res.get("error"):
+                err_msg = str(single_res.get("error") or "Scrape failed")
+                err_data: dict[str, Any] = {
+                    "results": [],
+                    "failed_results": [{"url": url_list[0], "error": err_msg}],
+                    "error": err_msg,
                 }
-                text_out = searxng_client.format_scrape_markdown(single_res)
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "result": {
-                        "content": [{"type": "text", "text": text_out}],
-                        "structuredContent": _sanitize_json_value(data),
-                        "isError": False,
+                        "content": [{"type": "text", "text": f"### Extract Error\n\n- {url_list[0]}: {err_msg}"}],
+                        "structuredContent": _build_structured_content(err_data, {"results": [], "failed_results": []}),
+                        "isError": True,
                     },
                 }
+            data = {
+                "results": [{"url": url_list[0], "raw_content": single_res.get("content", "")}],
+                "failed_results": [],
+            }
+            text_out = searxng_client.format_scrape_markdown(single_res)
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": text_out}],
+                    "structuredContent": _sanitize_json_value(data),
+                    "isError": False,
+                },
+            }
 
         data = searxng_client.extract_urls(
             url_list,
             output_format=fmt,
             query=focus_q,
             chunks_per_source=chunks_per_source,
+            max_length=max_length,
         )
         is_error = bool(data.get("error") or (not data.get("results") and data.get("failed_results")))
         structured_extract = _build_structured_content(
@@ -1182,6 +1237,96 @@ def process_message(line: str, *, consolidated: bool | None = None) -> dict[str,
 
 
 _MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _extract_host_port(raw_host: str) -> tuple[str, int | None]:
+    h = (raw_host or "").strip().lower()
+    if not h:
+        return "", None
+    if h.startswith("[") and "]" in h:
+        end = h.index("]")
+        name = h[1:end]
+        rest = h[end + 1 :]
+        if rest.startswith(":") and rest[1:].isdigit():
+            p = int(rest[1:])
+            return (name, p) if 1 <= p <= 65535 else ("", None)
+        return (name, None) if not rest else ("", None)
+    if h.count(":") == 1:
+        name, port_s = h.rsplit(":", 1)
+        if port_s.isdigit():
+            p = int(port_s)
+            return (name, p) if 1 <= p <= 65535 else ("", None)
+        return "", None
+    return h, None
+
+
+def _validate_mcp_http_headers(headers: Any, *, require_json_ct: bool = False) -> tuple[int, str] | None:
+    """Validate Host, Origin, Sec-Fetch-Site, optional API key, and Content-Type for MCP HTTP."""
+    configured_base = (os.environ.get("SEARXNG_BASE_URL") or "").strip()
+    base_host = ""
+    base_port: int | None = None
+    if configured_base:
+        with contextlib.suppress(ValueError):
+            bp = urllib.parse.urlsplit(configured_base)
+            base_host = (bp.hostname or "").lower()
+            base_scheme = (bp.scheme or "").lower()
+            base_port = bp.port or (443 if base_scheme == "https" else (80 if base_scheme == "http" else None))
+    bind_addr = (os.environ.get("SEARXNG_BIND_ADDRESS") or "").strip().lower().strip("[]")
+
+    host_hdr = str(headers.get("Host") or "").strip() if headers else ""
+    host_name = ""
+    host_port: int | None = None
+    if host_hdr:
+        host_name, host_port = _extract_host_port(host_hdr)
+        trusted_hosts = set(_LOOPBACK_HOSTS)
+        if base_host:
+            trusted_hosts.add(base_host)
+        if bind_addr and bind_addr not in ("0.0.0.0", "::"):
+            trusted_hosts.add(bind_addr)
+        if not host_name or host_name not in trusted_hosts:
+            return 403, "Forbidden: Untrusted Host header"
+
+    sec_fetch_site = str(headers.get("Sec-Fetch-Site") or "").strip().lower() if headers else ""
+    if sec_fetch_site == "cross-site":
+        return 403, "Forbidden: Cross-site request rejected"
+
+    origin_hdr = str(headers.get("Origin") or "").strip() if headers else ""
+    if origin_hdr:
+        if origin_hdr.lower() == "null":
+            return 403, "Forbidden: Null Origin rejected"
+        try:
+            o_parsed = urllib.parse.urlsplit(origin_hdr)
+            o_scheme = (o_parsed.scheme or "").lower()
+            o_host = (o_parsed.hostname or "").lower()
+            o_port = o_parsed.port or (443 if o_scheme == "https" else (80 if o_scheme == "http" else None))
+        except ValueError:
+            return 403, "Forbidden: Malformed Origin header"
+        allowed_origin_hosts = set(_LOOPBACK_HOSTS) if (not host_name or host_name in _LOOPBACK_HOSTS) else {host_name}
+        if base_host:
+            allowed_origin_hosts.add(base_host)
+        if o_scheme not in ("http", "https") or o_host not in allowed_origin_hosts:
+            return 403, "Forbidden: Cross-origin request rejected"
+        target_port = host_port if host_port is not None else base_port
+        if target_port is not None and o_port != target_port:
+            return 403, "Forbidden: Cross-origin port rejected"
+
+    try:
+        import compat_api
+
+        if compat_api.get_configured_api_keys():
+            ok_auth, auth_msg = compat_api.verify_api_key(headers)
+            if not ok_auth:
+                return 401, auth_msg
+    except ImportError:
+        pass
+
+    if require_json_ct:
+        ctype = str(headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() if headers else ""
+        if ctype != "application/json":
+            return 415, "Unsupported Media Type: Content-Type must be application/json"
+
+    return None
 
 
 def _create_mcp_http_handler(use_consolidated: bool | None) -> type[Any]:
@@ -1201,11 +1346,43 @@ def _create_mcp_http_handler(use_consolidated: bool | None) -> type[Any]:
             self.end_headers()
             self.wfile.write(out_bytes)
 
+        def do_GET(self) -> None:
+            parsed_path = urllib.parse.urlsplit(self.path)
+            if parsed_path.path.rstrip("/") not in ("/mcp", ""):
+                self.send_response(404)
+                self.end_headers()
+                return
+            header_err = _validate_mcp_http_headers(self.headers, require_json_ct=False)
+            if header_err is not None:
+                self._send_json_error(header_err[0], header_err[1])
+                return
+            qs = urllib.parse.parse_qs(parsed_path.query)
+            req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
+            out_bytes = json.dumps(
+                {
+                    "transport": "streamable-http",
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "server": SERVER_NAME,
+                    "toolset": "full" if req_toolset == "legacy" else "consolidated",
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(out_bytes)))
+            self.end_headers()
+            self.wfile.write(out_bytes)
+
         def do_POST(self) -> None:
             parsed_path = urllib.parse.urlsplit(self.path)
             if parsed_path.path.rstrip("/") not in ("/mcp", ""):
                 self.send_response(404)
                 self.end_headers()
+                return
+
+            header_err = _validate_mcp_http_headers(self.headers, require_json_ct=True)
+            if header_err is not None:
+                self._send_json_error(header_err[0], header_err[1])
                 return
 
             raw_cl = self.headers.get("Content-Length")

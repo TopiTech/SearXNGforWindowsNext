@@ -59,7 +59,7 @@ def fetch_official_api_results(
         return []
 
     out: list[dict[str, Any]] = []
-    eff_count = max(1, min(int(count), 20))
+    eff_count = max(1, min(count, 20))
     eff_timeout = max(1.0, min(float(timeout), 10.0))
 
     # 1. Brave Search API

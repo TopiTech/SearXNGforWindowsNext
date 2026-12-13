@@ -313,6 +313,7 @@ def handle_tavily_extract(
     want_favicon = _coerce_bool(payload.get("include_favicon"), False)
     focus_q = str(payload.get("query") or "").strip()
     chunks_per_source = _coerce_int(payload.get("chunks_per_source"), 3, 1, 8)
+    max_length = _coerce_int(payload.get("max_length"), 25000, 500, 50000)
     cached_scraper = _build_cached_scraper(scrape_func, cache)
     chunker = HeadingPassageChunker()
     reranker = get_shared_semantic_reranker()
@@ -324,7 +325,7 @@ def handle_tavily_extract(
             target_u,
             output_format=fmt,
             include_images=want_images,
-            max_length=25000,
+            max_length=max_length,
             timeout=10.0,
         )
         return res if isinstance(res, dict) else {"error": "invalid scrape response"}
@@ -804,6 +805,25 @@ def handle_research(
     if mode not in ("fast", "balanced", "deep"):
         mode = "deep"
 
+    def _csv(v: Any) -> str:
+        if isinstance(v, (list, tuple)):
+            return ",".join(x.strip() for x in v if isinstance(x, str) and x.strip())
+        return str(v or "").strip()
+
+    inc_doms = normalize_domain_list(
+        payload.get("include_domains") or payload.get("includeDomains") or payload.get("site")
+    )
+    exc_doms = normalize_domain_list(
+        payload.get("exclude_domains") or payload.get("excludeDomains") or payload.get("exclude_site")
+    )
+    categories = _csv(payload.get("categories"))
+    category = str(payload.get("category") or "").strip()
+    topic = str(payload.get("topic") or "").strip()
+    engines = _csv(payload.get("engines"))
+    time_range = str(payload.get("time_range") or payload.get("timeRange") or "").strip().lower()
+    start_date = payload.get("start_date") or payload.get("startDate") or payload.get("startPublishedDate")
+    end_date = payload.get("end_date") or payload.get("endDate") or payload.get("endPublishedDate")
+
     svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
     llm = OptionalLLMLayer()
     res = llm.run_research(
@@ -812,11 +832,21 @@ def handle_research(
         max_rounds=max_rounds,
         max_results=max_results,
         mode=mode,
+        categories=categories,
+        category=category,
+        topic=topic,
+        engines=engines,
+        time_range=time_range,
+        include_domains=inc_doms or None,
+        exclude_domains=exc_doms or None,
+        start_date=str(start_date).strip() if start_date else None,
+        end_date=str(end_date).strip() if end_date else None,
     )
     res["requestId"] = req_id
     has_err = bool(res.get("error") or not str(res.get("report") or "").strip())
     get_telemetry().record_request("/api/research", mode, float(res.get("elapsed_ms") or 0.0), error=has_err)
-    return res, 200
+    status = 502 if (res.get("error") and not str(res.get("report") or "").strip()) else 200
+    return res, status
 
 
 def call_compat_callable(fn: Callable[..., Any], **kwargs: Any) -> Any:

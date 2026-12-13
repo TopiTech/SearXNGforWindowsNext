@@ -43,7 +43,7 @@ def _encode_idna_host(host: str) -> str:
 
 def _normalize_domain_token(raw: str) -> str:
     """Extract canonical domain/host from a single domain filter token or URL."""
-    cleaned = str(raw).strip().strip("\"'").translate(_HOST_DOT_TRANSLATION).strip()
+    cleaned = raw.strip().strip("\"'").translate(_HOST_DOT_TRANSLATION).strip()
     if not cleaned:
         return ""
     candidate = cleaned if ("://" in cleaned or cleaned.startswith("//")) else f"http://{cleaned}"
@@ -362,7 +362,7 @@ def normalize_domain_list(
         raw_items = []
         for item in value:
             if item:
-                raw_items.extend(str(item).split(","))
+                raw_items.extend(item.split(","))
     else:
         return []
 

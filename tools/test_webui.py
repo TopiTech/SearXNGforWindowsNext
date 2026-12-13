@@ -2585,6 +2585,32 @@ class TestUnit5RegressionFixes(unittest.TestCase):
         reset_block = html[reset_start : html.find("showToast('初期設定を復元しました'", reset_start)]
         self.assertNotIn("opt-count').value = '5'", reset_block)
 
+    def test_reset_preferences_resets_server_prefs_and_returns_defaults(self) -> None:
+        """ISSUE-06: reset_preferences resets server-side key_value_settings and awaits fetch in UI."""
+        ss_setting = MagicMock()
+        ac_setting = MagicMock()
+        fake_prefs = types.SimpleNamespace(
+            key_value_settings={"safesearch": ss_setting, "autocomplete": ac_setting},
+        )
+        fake_webapp = types.SimpleNamespace(
+            sxng_request=types.SimpleNamespace(preferences=fake_prefs),
+            searx=types.SimpleNamespace(settings={"search": {"safe_search": 0, "autocomplete": "google"}}),
+        )
+        res = webui_next.save_engines_settings_data(fake_webapp, {"reset_preferences": True})
+        self.assertTrue(res["success"])
+        self.assertEqual(res["safesearch"], "0")
+        self.assertEqual(res["autocomplete"], "google")
+        ss_setting.parse.assert_called_once_with("0")
+        ac_setting.parse.assert_called_once_with("google")
+
+        html = webui_next.AI_WORKSPACE_HTML
+        reset_start = html.find("addListener('btn-reset-general-prefs'")
+        reset_end = html.find("loadAgentHub()", reset_start)
+        reset_js = html[reset_start:reset_end]
+        self.assertIn("fetch('/api/settings/engines'", reset_js)
+        self.assertLess(reset_js.find(".then(function (res)"), reset_js.find("showToast('初期設定を復元しました'"))
+        self.assertIn("初期設定の復元に失敗しました", reset_js)
+
 
 class TestReviewBatch4WebUIFixes(unittest.TestCase):
     """Regression tests for Batch 4 YAML scoping, ASCII port bounds, Balanced UI, and markdown fixes."""
@@ -3140,6 +3166,305 @@ class TestAIWorkspaceSourceLoading(unittest.TestCase):
             webui_next._EMBEDDED_AI_WORKSPACE_HTML,
             "embedded snapshot is stale; run python tools/webui/bundle.py",
         )
+
+
+class TestPhase3ApiBoundariesAndSsrfGuards(unittest.TestCase):
+    """Phase 3 regressions for rate-limits, CORS/Host guards, redirects, max_tokens, and params."""
+
+    def setUp(self) -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
+
+    def tearDown(self) -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
+
+    def test_scrape_endpoint_is_rate_limited(self) -> None:
+        self.assertIn("/scrape", webui_next._RATE_LIMITED_PATHS)
+        app = Flask(__name__)
+
+        @app.route("/scrape", methods=["GET", "POST"])
+        def _fake_scrape() -> tuple[str, int]:
+            return "ok", 200
+
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+        with (
+            webui_next._RATELOCK,
+        ):
+            webui_next._RATE_BUCKETS.clear()
+        with patch.dict(os.environ, {"SEARXNG_RATE_CAPACITY": "1", "SEARXNG_RATE_REFILL": "0.1"}):
+            r1 = client.get("/scrape?url=https://example.org")
+            self.assertEqual(r1.status_code, 200)
+            r2 = client.get("/scrape?url=https://example.org")
+            self.assertEqual(r2.status_code, 429)
+            self.assertIn("Retry-After", r2.headers)
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
+
+    def test_api_and_mcp_routes_enforce_host_origin_sec_fetch_and_content_type(self) -> None:
+        app = Flask(__name__)
+
+        @app.route("/scrape", methods=["GET", "POST"])
+        def _fake_scrape() -> tuple[str, int]:
+            return "ok", 200
+
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        for path in ("/api/scrape_analyze", "/tavily/search", "/exa/search", "/deep_search", "/mcp"):
+            r_host = client.post(path, json={"q": "x"}, headers={"Host": "attacker.example.com"})
+            self.assertEqual(r_host.status_code, 403, f"Untrusted Host must fail on {path}")
+            r_origin = client.post(path, json={"q": "x"}, headers={"Origin": "https://evil.example.com"})
+            self.assertEqual(r_origin.status_code, 403, f"Foreign Origin must fail on {path}")
+            r_sfs = client.post(path, json={"q": "x"}, headers={"Sec-Fetch-Site": "cross-site"})
+            self.assertEqual(r_sfs.status_code, 403, f"cross-site must fail on {path}")
+
+        self.assertEqual(client.get("/scrape", headers={"Host": "attacker.example.com"}).status_code, 403)
+        self.assertEqual(client.get("/mcp", headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403)
+
+        r_ct = client.post("/mcp", data="{}", content_type="text/plain")
+        self.assertEqual(r_ct.status_code, 415)
+
+    def test_malformed_json_rejected_and_domain_getlist_and_accept_markdown(self) -> None:
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        for ep in ("/api/settings/engines", "/deep_search", "/api/retrieval", "/api/scrape_analyze"):
+            resp = client.post(ep, data="{bad json", content_type="application/json")
+            self.assertEqual(resp.status_code, 400, f"Malformed JSON must return 400 on {ep}")
+
+        with patch(
+            "webui_next.execute_server_deep_search",
+            return_value={"query": "x", "results": [], "markdown": "## OK"},
+        ) as mock_ds:
+            r_ds = client.get(
+                "/deep_search?q=x&include_domains=a.com&include_domains=b.com&exclude_domains=c.com&exclude_site=d.com"
+            )
+            self.assertEqual(r_ds.status_code, 200)
+            self.assertEqual(mock_ds.call_args.kwargs["include_domains"], ["a.com", "b.com"])
+            self.assertEqual(mock_ds.call_args.kwargs["exclude_domains"], ["c.com", "d.com"])
+
+        with patch(
+            "webui_next.execute_server_retrieval_search",
+            return_value={"schema_version": "1.0", "results": [], "markdown": "## Retrieved"},
+        ) as mock_ret:
+            r_ret = client.get(
+                "/api/retrieval?q=x&include_domains=e.com&site=f.com&exclude_domains=g.com",
+                headers={"Accept": "text/markdown"},
+            )
+            self.assertEqual(r_ret.status_code, 200)
+            self.assertIn("text/markdown", r_ret.content_type)
+            self.assertEqual(r_ret.get_data(as_text=True), "## Retrieved")
+            self.assertEqual(mock_ret.call_args.kwargs["include_domains"], ["e.com", "f.com"])
+            self.assertEqual(mock_ret.call_args.kwargs["exclude_domains"], ["g.com"])
+
+    def test_scrape_url_direct_propagates_post_redirect_final_url(self) -> None:
+        import contextlib
+        import threading
+        from unittest.mock import MagicMock
+
+        @contextlib.contextmanager
+        def _noop_dns(*_args: Any, **_kwargs: Any):
+            yield
+
+        class _Resp:
+            def __init__(self, status_code: int, headers: dict[str, str], body: str = "") -> None:
+                self.status_code = status_code
+                self.headers = headers
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+        fake_client = types.SimpleNamespace(
+            stream=MagicMock(
+                side_effect=[
+                    _Resp(302, {"location": "https://target.example.org/app/article"}),
+                    _Resp(200, {"content-type": "text/html"}, '<html><div id="root"></div><script></script></html>'),
+                ]
+            )
+        )
+        fake_webapp = types.SimpleNamespace(
+            httpx=types.SimpleNamespace(Timeout=lambda *a, **kw: None),
+            _scrape_client=fake_client,
+            _scrape_client_lock=threading.Lock(),
+            _scrape_client_verify_ssl=True,
+            _is_blocked_scrape_host=lambda *_a, **_kw: False,
+            _is_ip_blocked=lambda *_a, **_kw: False,
+            _normalize_scrape_host=lambda h: h,
+            pinned_dns=_noop_dns,
+            _read_scrape_response=lambda *_a, **_kw: '<html><div id="root"></div><script></script></html>',
+            _ScrapeBlockedError=ValueError,
+            _ScrapeResponseTooLargeError=ValueError,
+        )
+
+        with (
+            patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 80))]),
+            patch("content_extractor.looks_like_spa_shell", return_value=True),
+            patch("content_extractor.render_js_page_if_needed", return_value="<p>Final SPA text</p>") as mock_js,
+            patch(
+                "content_extractor.extract_html_content",
+                return_value={"content": "Final SPA text", "markdown": "Final SPA text"},
+            ) as mock_ehc,
+            patch(
+                "content_extractor.extract_links_and_assets",
+                return_value={"links": [], "images": [], "favicon": ""},
+            ) as mock_links,
+        ):
+            res = webui_next._scrape_url_direct(fake_webapp, "https://short.example.org/go", output_format="markdown")
+
+        final = "https://target.example.org/app/article"
+        self.assertEqual(res.get("final_url"), final)
+        self.assertEqual(mock_js.call_args.args[0], final)
+        self.assertEqual(mock_ehc.call_args.kwargs["url"], final)
+        self.assertEqual(mock_links.call_args.kwargs["base_url"], final)
+
+    def test_execute_server_deep_search_allows_20000_max_tokens(self) -> None:
+        with patch("agentic_search.execute_unified_search", return_value={"results": []}) as mock_exec:
+            webui_next.execute_server_deep_search("test query", max_tokens=20000)
+        self.assertEqual(mock_exec.call_args.kwargs["max_tokens"], 20000)
+
+
+class TestPhase4ContextPreferencesAndAutocompleter(unittest.TestCase):
+    """Phase 4 regressions: worker-thread request context, /preferences JSON, and autocompleter locale."""
+
+    def test_worker_thread_search_reuses_request_context_without_http_fallback(self) -> None:
+        from flask import copy_current_request_context, request
+        from werkzeug.local import LocalProxy
+
+        app = Flask(__name__)
+
+        class _FakeRC:
+            pass
+
+        class _FakeSearchWithPlugins:
+            def __init__(self, _sq: Any, req: Any, plugins: list[Any]) -> None:
+                self.req_obj = req._get_current_object() if hasattr(req, "_get_current_object") else req
+                self.plugins = list(plugins)
+
+            def search(self) -> _FakeRC:
+                @copy_current_request_context
+                def _sub() -> None:
+                    self.seen_prefs = getattr(request, "preferences", None)
+
+                _sub()
+                return _FakeRC()
+
+        def _fake_get_sq(prefs: Any, form: dict[str, str]) -> tuple[Any, None, None, None, None]:
+            self.assertEqual(prefs, "USER_PREFS")
+            return types.SimpleNamespace(query=form.get("q", ""), engineref_list=["mock"]), None, None, None, None
+
+        def _fake_json_lite(sq: Any, _rc: Any) -> str:
+            return json.dumps(
+                {
+                    "results": [
+                        {"url": "https://docs.python.org/3/", "title": "Python Docs", "content": f"Info {sq.query}"}
+                    ],
+                    "answers": [],
+                    "infoboxes": [],
+                    "suggestions": [],
+                }
+            )
+
+        fake_webapp = types.SimpleNamespace(
+            app=app,
+            sxng_request=LocalProxy(lambda: request),
+            get_search_query_from_webapp=_fake_get_sq,
+            searx=types.SimpleNamespace(search=types.SimpleNamespace(SearchWithPlugins=_FakeSearchWithPlugins)),
+            webutils=types.SimpleNamespace(get_json_lite_response=_fake_json_lite),
+        )
+
+        with (
+            app.test_request_context("/api/retrieval?q=asyncio", headers={"Cookie": "language=ja"}),
+            patch("searxng_client.search", side_effect=AssertionError("HTTP fallback must not fire")),
+            patch.object(
+                webui_next,
+                "_scrape_url_direct",
+                return_value={"url": "https://docs.python.org/3/", "content": "asyncio documentation body"},
+            ),
+        ):
+            req_getter = getattr(request, "_get_current_object", None)
+            req_target = req_getter() if callable(req_getter) else request
+            vars(req_target)["preferences"] = "USER_PREFS"
+            vars(req_target)["user_plugins"] = ["plug1"]
+            res = webui_next.execute_server_retrieval_search(
+                query="asyncio",
+                webapp_mod=fake_webapp,
+                mode="deep",
+                count=2,
+                use_cache=False,
+            )
+            self.assertEqual(len(res["results"]), 1)
+
+    def test_preferences_json_passthrough_and_autocompleter_locale(self) -> None:
+        app = Flask(__name__)
+
+        @app.route("/preferences", methods=["GET", "POST"])
+        def orig_preferences() -> tuple[Any, int]:
+            return app.response_class('{"preferences": true}', mimetype="application/json"), 200
+
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        r_json = client.get("/preferences?format=json")
+        self.assertEqual(r_json.status_code, 200)
+        self.assertEqual(r_json.get_json(), {"preferences": True})
+
+        r_accept = client.get("/preferences", headers={"Accept": "application/json"})
+        self.assertEqual(r_accept.status_code, 200)
+
+        r_html = client.get("/preferences", headers={"Accept": "text/html"})
+        self.assertEqual(r_html.status_code, 302)
+
+        from unittest.mock import MagicMock
+
+        mock_ac = MagicMock(return_value=["python 3"])
+        fake_ac = types.SimpleNamespace(
+            backends={"duckduckgo": object(), "bing": object()},
+            search_autocomplete=mock_ac,
+        )
+        with patch.dict(sys.modules, {"searx.autocomplete": fake_ac}):
+            r_ac1 = client.get("/autocompleter?q=py&locale=ja-JP&backend=duckduckgo")
+            self.assertEqual(r_ac1.status_code, 200)
+            self.assertEqual(mock_ac.call_args.args, ("duckduckgo", "py", "ja-JP"))
+
+            r_ac2 = client.get(
+                "/autocompleter?q=py&backend=bing",
+                headers={"Accept-Language": "de-DE,en-US;q=0.8"},
+            )
+            self.assertEqual(r_ac2.status_code, 200)
+            self.assertEqual(mock_ac.call_args.args, ("bing", "py", "de-DE"))
+
+
+class TestPhase5UiSubpathAndPrivacyFixes(unittest.TestCase):
+    """Phase 5 regressions: favicon privacy default, shell escaper cleanup, popstate bounds, embed subpath."""
+
+    def test_favicon_defaults_privacy_preserving_and_popstate_clamps_page(self) -> None:
+        html = webui_next.AI_WORKSPACE_HTML
+        fn_start = html.find("function createFaviconElement(domain)")
+        fn_end = html.find("return fav;", fn_start)
+        fn_body = html[fn_start:fn_end]
+        self.assertIn("safeGetStorage('sxng_pref_ext_favicon', 'off') === 'on'", fn_body)
+        self.assertIn("data:image/svg+xml;charset=utf-8,", fn_body)
+
+        esc_start = html.find("function escapeShellDoubleQuoted(str)")
+        esc_body = html[esc_start : html.find("function formatMarkdownLink", esc_start)]
+        self.assertIn(".replace(/[\\r\\n]+/g, ' ')", esc_body)
+        self.assertIn('[\\\\$"`!]', esc_body)
+
+        pop_start = html.find("window.addEventListener('popstate'")
+        pop_slice = html[pop_start : html.find("suppressUrlSync", pop_start)]
+        self.assertIn("Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1)", pop_slice)
+
+        self.assertIn("_basePrefix", webui_next.SIMPLE_EMBED_JS)
 
 
 if __name__ == "__main__":

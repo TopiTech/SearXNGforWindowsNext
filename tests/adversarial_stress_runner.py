@@ -11,6 +11,7 @@ This harness stress-tests:
 
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import json
 import os
@@ -33,7 +34,7 @@ if TOOLS_DIR not in sys.path:
 from query_pipeline import QueryProcessor
 
 
-def run_benchmark():
+def run_benchmark(output_path: str | None = None):
     results: dict[str, Any] = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "regex_stress": [],
@@ -400,14 +401,27 @@ def run_benchmark():
             f"[{status}] {desc:<35} | Query: {query_str:<25} | Intent: {actual_intent} (exp {expected_intent}) | Expansions: {actual_exp}"
         )
 
-    # Output JSON summary
-    summary_path = os.path.join(REPO_ROOT, ".agents", "teamwork", "challenger_m1_1", "stress_test_results.json")
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(results, f, ensure_ascii=False, indent=2)
-    print(f"\nSaved raw benchmark results to {summary_path}")
+    # Output JSON summary only when --output is explicitly specified
+    if output_path:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(results, f, ensure_ascii=False, indent=2)
+        print(f"\nSaved raw benchmark results to {output_path}")
 
     return results
 
 
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Adversarial stress benchmark for QueryProcessor.")
+    parser.add_argument(
+        "--output",
+        default="",
+        help="Optional file path to write JSON benchmark summary (omit to avoid modifying repository files).",
+    )
+    args = parser.parse_args()
+    run_benchmark(output_path=args.output or None)
+    return 0
+
+
 if __name__ == "__main__":
-    run_benchmark()
+    raise SystemExit(main())

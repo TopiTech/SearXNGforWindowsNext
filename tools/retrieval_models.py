@@ -522,7 +522,7 @@ class RetrievalResponse:
 
         if self.answers:
             for ans in self.answers:
-                ans_clean = str(ans).strip() if ans is not None else ""
+                ans_clean = ans.strip() if ans is not None else ""
                 if ans_clean:
                     ans_lines = ans_clean.splitlines()
                     quoted_ans = "\n".join(f"> {line}" for line in ans_lines[1:])

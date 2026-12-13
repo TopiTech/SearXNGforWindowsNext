@@ -1163,6 +1163,7 @@ def patch_webapp_json_handler(content, path):
         "output_format == 'json_lite'" in content,
         bool(re.search(r"^import ipaddress", content, re.MULTILINE)),
         "WindowsSelectorEventLoopPolicy" in content,
+        "cont_disp = 'attachment;Filename=searx_-_{0}.csv'.format(search_query.query)" not in content,
     ]
     if all(checks):
         return "ALREADY_APPLIED"
@@ -1241,6 +1242,15 @@ def patch_webapp_json_handler(content, path):
                 f"Patch failed for {path}: Could not find json format handler anchor to inject json_lite handler."
             )
 
+    legacy_cd = "cont_disp = 'attachment;Filename=searx_-_{0}.csv'.format(search_query.query)"
+    if legacy_cd in content:
+        safe_cd = (
+            "_safe_csv_q = re.sub(r'[^A-Za-z0-9._-]+', '_', str(search_query.query or '').strip()).strip('._')[:64] "
+            "or 'results'\n"
+            "        cont_disp = 'attachment; filename=\"searx_-_{0}.csv\"'.format(_safe_csv_q)"
+        )
+        content = content.replace(legacy_cd, safe_cd, 1)
+
     return content
 
 
@@ -1300,6 +1310,7 @@ def patch_webapp_scrape_route(content, path):
         "_wildcard_prefix_blocked",
         "_hop_timeout",
         "isascii",
+        "return True  # fail-closed on DNS resolution failure",
     ]
     if all(anchor in content for anchor in required_anchors) and (
         "def pinned_dns(" not in content or "prev_pin = getattr(_thread_local_dns, 'pin', None)" in content
@@ -1858,7 +1869,7 @@ def _is_blocked_scrape_host(host, resolve_dns=True):
             if _is_ip_blocked(res[4][0]):
                 return True
     except (socket.gaierror, ValueError, OSError):
-        pass
+        return True  # fail-closed on DNS resolution failure
     return False
 
 
@@ -2234,7 +2245,11 @@ def patch_engines_fast_load(content: str, path: str) -> str:
         '                engine_data.get("name", "???"),\n'
         "            )"
     )
-    if "sxng-fast-engine-load-v1" in content and old_log_fmt not in content:
+    if (
+        "sxng-fast-engine-load-v1" in content
+        and old_log_fmt not in content
+        and "engine_data.get('categories', [])" not in content
+    ):
         return "ALREADY_APPLIED"
 
     fast_load_code = (
@@ -2243,7 +2258,7 @@ def patch_engines_fast_load(content: str, path: str) -> str:
         "        return None\n"
         "    _using_tor = settings['outgoing'].get('using_tor_proxy') or engine_data.get('using_tor_proxy', False)\n"
         "    if not _using_tor and (\n"
-        "        'onions' in engine_data.get('categories', []) or module_name in ('ahmia', 'torch')\n"
+        "        'onions' in (engine_data.get('categories') or ()) or module_name in ('ahmia', 'torch')\n"
         "    ):\n"
         "        return None\n"
     )
@@ -2258,6 +2273,8 @@ def patch_engines_fast_load(content: str, path: str) -> str:
                 content = content.replace(target_fb, "        return None\n" + fast_load_code + "    try:", 1)
             else:
                 raise RuntimeError("Could not find injection point in engines/__init__.py for fast-load")
+    elif "engine_data.get('categories', [])" in content:
+        content = content.replace("engine_data.get('categories', [])", "(engine_data.get('categories') or ())")
 
     old_log = "logger.error(\n                f\"(PID {os.getpid()}) {engine_data.get('name', '???')}: can't register engine (loading engine failed)\"\n            )"
     new_log = "logger.debug(\n                f\"(PID {os.getpid()}) {engine_data.get('name', '???')}: can't register engine (loading engine skipped or failed)\"\n            )"
@@ -2287,7 +2304,10 @@ def patch_google_captcha(content, path):
     # replace() rewrite; unchanged means upstream no longer has the old block
     # (either fixed upstream or already patched). Nothing left to do.
     setattr(patch_google_captcha, "_noop_when_unchanged", True)  # noqa: B010
-    if 'loc = (resp.headers.get("Location")' in content:
+    if 'loc = (resp.headers.get("Location")' in content and (
+        "_exc.response = resp" in content
+        or not re.search(r"raise\s+SearxEngine(?:Captcha|AccessDenied|TooManyRequests)Exception\s*\(", content)
+    ):
         return "ALREADY_APPLIED"
     old = (
         "    if resp.status_code == 302:\n"
@@ -2306,7 +2326,8 @@ def patch_google_captcha(content, path):
         "        raise SearxEngineCaptchaException()"
     )
     if old in content:
-        return content.replace(old, new)
+        content = content.replace(old, new)
+    content, _ = _attach_response_to_raises(content)
     return content
 
 
@@ -2314,7 +2335,15 @@ def patch_google_captcha(content, path):
 def patch_sogou_captcha(content, path):
     # replace() rewrite; unchanged == nothing to do (see patch_google_captcha).
     setattr(patch_sogou_captcha, "_noop_when_unchanged", True)  # noqa: B010
-    if "antispider" in content and "captcha" in content.lower() and "resp.headers.get" in content:
+    if (
+        "antispider" in content
+        and "captcha" in content.lower()
+        and "resp.headers.get" in content
+        and (
+            "_exc.response = resp" in content
+            or not re.search(r"raise\s+SearxEngine(?:Captcha|AccessDenied|TooManyRequests)Exception\s*\(", content)
+        )
+    ):
         return "ALREADY_APPLIED"
     old = (
         "def response(resp):\n"
@@ -2343,7 +2372,8 @@ def patch_sogou_captcha(content, path):
         "                raise SearxEngineCaptchaException()"
     )
     if old in content:
-        return content.replace(old, new)
+        content = content.replace(old, new)
+    content, _ = _attach_response_to_raises(content)
     return content
 
 
@@ -2630,12 +2660,18 @@ def patch_settings_yml(content, path):
 
 
 def patch_config_settings_yml(content, path):
-    if "SearxEngineCaptcha: 900" in content:
-        return "ALREADY_APPLIED"
-    # If user has custom SearxEngineCaptcha (not legacy 86400/3600), or if absent, preserve user customization
-    if re.search(r"SearxEngineCaptcha:\s*(?!86400|3600)\d+", content) or "SearxEngineCaptcha" not in content:
-        return "ALREADY_APPLIED"
-    patched = patch_settings_yml(content, path)
+    suspend_rules = (
+        ("SearxEngineCaptcha", ("86400", "3600"), "900"),
+        ("SearxEngineAccessDenied", ("86400",), "900"),
+        ("SearxEngineTooManyRequests", ("3600", "86400"), "600"),
+        ("cf_SearxEngineCaptcha", ("1296000", "86400"), "3600"),
+        ("cf_SearxEngineAccessDenied", ("86400", "1296000"), "1800"),
+        ("recaptcha_SearxEngineCaptcha", ("604800", "86400"), "3600"),
+    )
+    patched = content
+    for key, legacy_vals, target_val in suspend_rules:
+        pattern = rf"(?m)^([ \t]*{re.escape(key)}:\s*)(?:{'|'.join(legacy_vals)})\b"
+        patched = re.sub(pattern, rf"\g<1>{target_val}", patched)
     if patched == content:
         # Preserve user customization without raising RuntimeError in update_file
         return "ALREADY_APPLIED"
@@ -2702,8 +2738,9 @@ except Exception as _webui_exc:
 def patch_simple_base_ai_webui(content, path):
     required_anchors = (
         'class="link_on_top_ai"',
-        'href="/ai/embed.css"',
-        'src="/ai/embed.js"',
+        "href=\"{{ url_for('index') }}ai/embed.css\"",
+        "src=\"{{ url_for('index') }}ai/embed.js\"",
+        "data-base-url=\"{{ url_for('index') }}\"",
     )
     if all(anchor in content for anchor in required_anchors):
         return "ALREADY_APPLIED"
@@ -2712,7 +2749,7 @@ def patch_simple_base_ai_webui(content, path):
     if 'class="link_on_top_ai"' not in patched:
         ai_nav_block = (
             "      {%- block linkto_ai_workspace -%}\n"
-            '        <a href="/ai" class="link_on_top_ai" title="AI Search &amp; Context Studio"><span>⚡ AI Workspace</span></a>\n'
+            '        <a href="{{ url_for(\'index\') }}ai" class="link_on_top_ai" title="AI Search &amp; Context Studio"><span>⚡ AI Workspace</span></a>\n'
             "      {%- endblock -%}\n"
         )
         if "{%- block linkto_about -%}" in patched:
@@ -2721,14 +2758,23 @@ def patch_simple_base_ai_webui(content, path):
             )
         elif '<nav id="links_on_top">' in patched:
             patched = patched.replace('<nav id="links_on_top">\n', '<nav id="links_on_top">\n' + ai_nav_block, 1)
+    elif 'href="/ai"' in patched:
+        patched = patched.replace('href="/ai"', "href=\"{{ url_for('index') }}ai\"")
 
-    if 'src="/ai/embed.js"' not in patched:
-        embed_tags = (
-            '  <link rel="stylesheet" href="/ai/embed.css" type="text/css">\n'
-            '  <script defer src="/ai/embed.js"></script>\n'
-        )
-        if "</body>" in patched:
-            patched = patched.replace("</body>", embed_tags + "</body>", 1)
+    if "src=\"{{ url_for('index') }}ai/embed.js\"" not in patched:
+        if 'src="/ai/embed.js"' in patched:
+            patched = patched.replace('href="/ai/embed.css"', "href=\"{{ url_for('index') }}ai/embed.css\"")
+            patched = patched.replace(
+                '<script defer src="/ai/embed.js"></script>',
+                "<script defer src=\"{{ url_for('index') }}ai/embed.js\" data-base-url=\"{{ url_for('index') }}\"></script>",
+            )
+        else:
+            embed_tags = (
+                '  <link rel="stylesheet" href="{{ url_for(\'index\') }}ai/embed.css" type="text/css">\n'
+                "  <script defer src=\"{{ url_for('index') }}ai/embed.js\" data-base-url=\"{{ url_for('index') }}\"></script>\n"
+            )
+            if "</body>" in patched:
+                patched = patched.replace("</body>", embed_tags + "</body>", 1)
 
     return patched
 
@@ -2740,6 +2786,7 @@ def patch_simple_index_ai_webui(content, path):
         'class="sxng-next-badge"',
         'class="sxng-next-badge-wrap"',
         "⚡ AI Search &amp; Scrape Studio",
+        "url_for('index')",
     )
     if all(anchor in content for anchor in required_anchors):
         return "ALREADY_APPLIED"
@@ -2774,9 +2821,9 @@ def patch_simple_index_ai_webui(content, path):
     new_home_bar = (
         '    <div class="sxng-ai-home-bar" role="region" aria-label="AI Search Actions">\n'
         '        <button type="button" class="sxng-ai-btn sxng-ai-btn-primary" id="sxng-home-deep-btn" '
-        "onclick=\"var q=document.getElementById('q');window.location.href='/ai'+(q&&q.value.trim()?'?q='+encodeURIComponent(q.value.trim()):'');\">"
+        "onclick=\"var q=document.getElementById('q');window.location.href={{ (url_for('index') ~ 'ai')|tojson }}+(q&&q.value.trim()?'?q='+encodeURIComponent(q.value.trim()):'');\">"
         "⚡ AI Search &amp; Scrape Studio</button>\n"
-        '        <a href="/ai?mode=agent" class="sxng-ai-btn">🤖 Agent &amp; MCP Hub</a>\n'
+        '        <a href="{{ url_for(\'index\') }}ai?mode=agent" class="sxng-ai-btn">🤖 Agent &amp; MCP Hub</a>\n'
         '        <script>(function(){var p=window.location.pathname;if(!window.__AI_STUDIO_LOADED__&&/\\/index\\.html$/i.test(p)){window.location.replace(p.replace(/index\\.html$/i,"")+(window.location.search||""));}})();</script>\n'
         "    </div>"
     )
@@ -2804,6 +2851,8 @@ def patch_simple_results_ai_webui(content, path):
     required_anchors = (
         'id="sxng-ai-results-bar"',
         'id="sxng-ai-deep-drawer"',
+        "url_for('search')",
+        "url_for('index')",
     )
     if all(anchor in content for anchor in required_anchors):
         return "ALREADY_APPLIED"
@@ -2823,12 +2872,21 @@ def patch_simple_results_ai_webui(content, path):
         '      <button type="button" id="sxng-ai-copy-prompt-btn" class="sxng-ai-btn">💬 プロンプト形式でコピー</button>\n'
         "    </div>\n"
         '    <div class="sxng-ai-results-bar-right">\n'
-        '      <a href="/search?q={{ q|urlencode }}&amp;format=json_lite" target="_blank" rel="noopener" class="sxng-ai-btn">{ } json_lite</a>\n'
-        '      <a href="/ai?q={{ q|urlencode }}&amp;mode=deep" class="sxng-ai-btn">🚀 AI Studioで開く</a>\n'
+        '      <a href="{{ url_for(\'search\') }}?q={{ q|urlencode }}&amp;format=json_lite" target="_blank" rel="noopener" class="sxng-ai-btn">{ } json_lite</a>\n'
+        '      <a href="{{ url_for(\'index\') }}ai?q={{ q|urlencode }}&amp;mode=deep" class="sxng-ai-btn">🚀 AI Studioで開く</a>\n'
         "    </div>\n"
         "  </div>\n"
         '  <div id="sxng-ai-deep-drawer" class="sxng-ai-deep-drawer" aria-live="polite"></div>'
     )
+    if 'id="sxng-ai-results-bar"' in content:
+        patched = content.replace(
+            'href="/search?q={{ q|urlencode }}&amp;format=json_lite"',
+            "href=\"{{ url_for('search') }}?q={{ q|urlencode }}&amp;format=json_lite\"",
+        )
+        return patched.replace(
+            'href="/ai?q={{ q|urlencode }}&amp;mode=deep"',
+            "href=\"{{ url_for('index') }}ai?q={{ q|urlencode }}&amp;mode=deep\"",
+        )
     return content.replace(target_div, toolkit_bar, 1)
 
 
@@ -2961,6 +3019,27 @@ def patch_autocomplete_timeout(content: str, path: str) -> str:
         content = re.sub(target3_pattern, repl3, content, count=1)
 
     return content
+
+
+def patch_limiter_windows_path(content: str, path: str) -> str:
+    """Fallback to repo config/limiter.toml when /etc/searxng/limiter.toml is absent on Windows."""
+    if "_repo_limiter = _resolved_file.parents[4] / 'config' / 'limiter.toml'" in content:
+        return "ALREADY_APPLIED"
+    old_line = '        cfg_file = (settings_loader.get_user_cfg_folder() or Path("/etc/searxng")) / "limiter.toml"'
+    old_line_sq = "        cfg_file = (settings_loader.get_user_cfg_folder() or Path('/etc/searxng')) / 'limiter.toml'"
+    anchor = old_line if old_line in content else (old_line_sq if old_line_sq in content else "")
+    if not anchor:
+        return content
+    replacement = (
+        f"{anchor}\n"
+        "        if not cfg_file.is_file():\n"
+        "            _resolved_file = Path(__file__).resolve()\n"
+        "            if len(_resolved_file.parents) > 4:\n"
+        "                _repo_limiter = _resolved_file.parents[4] / 'config' / 'limiter.toml'\n"
+        "                if _repo_limiter.is_file():\n"
+        "                    cfg_file = _repo_limiter"
+    )
+    return content.replace(anchor, replacement, 1)
 
 
 PATCH_SPECS = [
@@ -3269,6 +3348,19 @@ PATCH_SPECS = [
         ],
         diagnostic_hint="Ensures autocompleter passes explicit timeout to get/post to prevent request thread hangs.",
     ),
+    PatchSpec(
+        name="limiter_windows_path",
+        target_path=os.path.join(SITE_PACKAGES, "searx", "limiter.py"),
+        description="limiter.py (repo config/limiter.toml fallback on Windows)",
+        patch_func=patch_limiter_windows_path,
+        severity=PatchSeverity.OPTIONAL,
+        required_file=True,
+        expected_anchors=[
+            "def get_cfg()",
+            "limiter.toml",
+        ],
+        diagnostic_hint="Uses repository config/limiter.toml when /etc/searxng/limiter.toml does not exist on Windows.",
+    ),
 ]
 
 
@@ -3474,8 +3566,8 @@ def main() -> int:
                     print(f"      * {s}")
         print("=" * 72 + "\n")
 
-    # Save diagnostic report file if requested or if any failures occurred
-    report_path = args.report or (REPORT_FILE if all_failures else None)
+    # Save diagnostic report file only on explicit --report or mutating failure runs (never in read-only --check)
+    report_path = args.report or (REPORT_FILE if (all_failures and not args.check) else None)
     if report_path:
         norm_report = os.path.realpath(report_path)
         norm_repo = os.path.realpath(REPO_ROOT)

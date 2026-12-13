@@ -48,7 +48,9 @@ class TestRetrievalCacheAndTelemetry(unittest.TestCase):
     def test_two_layer_cache_and_adaptive_weights(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "cache.db")
-            cache = retrieval_cache.RetrievalCache(db_path=db_path, search_ttl_sec=60.0, scrape_ttl_sec=60.0)
+            cache = retrieval_cache.RetrievalCache(
+                db_path=db_path, search_ttl_sec=60.0, scrape_ttl_sec=60.0, enabled=True
+            )
             try:
                 key = cache.build_search_key("FastAPI lifespan", categories="it", count=5)
                 self.assertIsNone(cache.get_search(key))
@@ -109,7 +111,9 @@ class TestRetrievalCacheAndTelemetry(unittest.TestCase):
             with open(db_path, "wb") as f:
                 f.write(b"this is not a sqlite database" * 100)
 
-            cache = retrieval_cache.RetrievalCache(db_path=db_path, search_ttl_sec=60.0, scrape_ttl_sec=60.0)
+            cache = retrieval_cache.RetrievalCache(
+                db_path=db_path, search_ttl_sec=60.0, scrape_ttl_sec=60.0, enabled=True
+            )
             try:
                 self.assertEqual(cache.db_path, ":memory:")
                 key = cache.build_search_key("fallback")
@@ -144,10 +148,68 @@ class TestRetrievalCacheAndTelemetry(unittest.TestCase):
         finally:
             cache.close()
 
+    def test_server_cache_registers_atexit_and_flushes_pending_touches(self) -> None:
+        """ISSUE-05: _close_server_cache flushes pending touches and closes the SQLite connection."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "srv_atexit.db")
+            orig_singleton = retrieval_cache._SERVER_CACHE_SINGLETON
+            orig_flag = retrieval_cache._ATEXIT_REGISTERED
+            try:
+                retrieval_cache._SERVER_CACHE_SINGLETON = None
+                retrieval_cache._ATEXIT_REGISTERED = False
+                with (
+                    patch.dict(os.environ, {"SEARXNG_CACHE_ENABLED": "true", "SEARXNG_CACHE_DB": db_path}),
+                    patch("retrieval_cache.atexit.register") as mock_reg,
+                ):
+                    srv = retrieval_cache.get_server_cache()
+                    mock_reg.assert_called_once_with(retrieval_cache._close_server_cache)
+                    k = srv.build_search_key("atexit flush test")
+                    srv.put_search(k, "atexit flush test", {"results": [{"url": "https://example.org"}]})
+                    assert srv._conn is not None
+                    srv._conn.execute("UPDATE search_cache SET last_accessed = 1.0 WHERE cache_key = ?", (k,))
+                    srv._conn.commit()
+                    self.assertIsNotNone(srv.get_search(k))
+                    self.assertIn(k, srv._pending_search_touch)
+
+                    retrieval_cache._close_server_cache()
+                    self.assertIsNone(srv._conn)
+                    self.assertIsNone(retrieval_cache._SERVER_CACHE_SINGLETON)
+
+                # Verify updated timestamp was flushed before connection closed
+                conn_verify = sqlite3.connect(db_path)
+                try:
+                    row = conn_verify.execute(
+                        "SELECT last_accessed FROM search_cache WHERE cache_key = ?", (k,)
+                    ).fetchone()
+                    self.assertIsNotNone(row)
+                    assert row is not None
+                    self.assertGreater(float(row[0]), 1.0)
+                finally:
+                    conn_verify.close()
+            finally:
+                if retrieval_cache._SERVER_CACHE_SINGLETON is not None:
+                    retrieval_cache._SERVER_CACHE_SINGLETON.close()
+                retrieval_cache._SERVER_CACHE_SINGLETON = orig_singleton
+                retrieval_cache._ATEXIT_REGISTERED = orig_flag
+
+    def test_cache_tests_remain_active_when_env_disabled(self) -> None:
+        """Explicit enabled=True overrides SEARXNG_CACHE_ENABLED=false in test environments."""
+        with patch.dict(os.environ, {"SEARXNG_CACHE_ENABLED": "false"}):
+            c = retrieval_cache.RetrievalCache(db_path=":memory:", enabled=True)
+            try:
+                key = c.build_search_key("env disabled override")
+                c.put_search(key, "env disabled override", {"results": [{"url": "https://example.org"}]})
+                self.assertIsNotNone(c.get_search(key))
+                self.assertEqual(c.stats()["search_hits"], 1)
+            finally:
+                c.close()
+
     def test_cache_corrupt_json_counts_miss_and_deferred_touch_flushes_on_close(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "cache_touch.db")
-            cache = retrieval_cache.RetrievalCache(db_path=db_path, search_ttl_sec=60.0, scrape_ttl_sec=60.0)
+            cache = retrieval_cache.RetrievalCache(
+                db_path=db_path, search_ttl_sec=60.0, scrape_ttl_sec=60.0, enabled=True
+            )
             try:
                 k1 = cache.build_search_key("good query")
                 cache.put_search(k1, "good query", {"results": [{"url": "https://example.org/a"}]})
@@ -1141,7 +1203,9 @@ class TestCompatAPIsAndMCPHttp(unittest.TestCase):
             srv.server_close()
 
     def test_settings_engines_save_invalidates_search_cache_only(self) -> None:
-        srv_cache = retrieval_cache.RetrievalCache(db_path=":memory:", search_ttl_sec=60.0, scrape_ttl_sec=60.0)
+        srv_cache = retrieval_cache.RetrievalCache(
+            db_path=":memory:", search_ttl_sec=60.0, scrape_ttl_sec=60.0, enabled=True
+        )
         s_key = srv_cache.build_search_key("engine invalidation test")
         srv_cache.put_search(s_key, "engine invalidation test", {"results": [{"url": "https://example.org/1"}]})
         srv_cache.put_page("https://example.org/1", content="Kept page content")
@@ -1164,6 +1228,157 @@ class TestCompatAPIsAndMCPHttp(unittest.TestCase):
             self.assertIsNotNone(srv_cache.get_page("https://example.org/1"))
         finally:
             srv_cache.close()
+
+    def test_searx_webapp_metrics_not_shadowed(self) -> None:
+        """ISSUE-01: Live searx.webapp.app /metrics must serve GenAI Prometheus metrics when open_metrics is off."""
+        orig_secret = os.environ.get("SEARXNG_SECRET")
+        try:
+            if not orig_secret:
+                os.environ["SEARXNG_SECRET"] = "0" * 64
+            import searx.webapp as sx_webapp
+
+            client = sx_webapp.app.test_client()
+            resp = client.get("/metrics")
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("searxng_genai_requests_total", resp.get_data(as_text=True))
+
+            alias_resp = client.get("/api/metrics/prometheus")
+            self.assertEqual(alias_resp.status_code, 200)
+            self.assertIn("searxng_genai_requests_total", alias_resp.get_data(as_text=True))
+
+            # When upstream open_metrics is explicitly enabled with a password, preserve 401/auth gate
+            orig_om = sx_webapp.settings["general"].get("open_metrics")
+            orig_em = sx_webapp.settings["general"].get("enable_metrics")
+            try:
+                sx_webapp.settings["general"]["enable_metrics"] = True
+                sx_webapp.settings["general"]["open_metrics"] = "secret-pw"
+                auth_resp = client.get("/metrics")
+                self.assertEqual(auth_resp.status_code, 401)
+                self.assertEqual(client.get("/api/metrics/prometheus").status_code, 200)
+            finally:
+                sx_webapp.settings["general"]["enable_metrics"] = orig_em
+                sx_webapp.settings["general"]["open_metrics"] = orig_om
+        finally:
+            if orig_secret is None:
+                os.environ.pop("SEARXNG_SECRET", None)
+            else:
+                os.environ["SEARXNG_SECRET"] = orig_secret
+
+    def test_mcp_http_security_guards_and_get_info(self) -> None:
+        """ISSUE-07: Standalone MCP HTTP transport must validate Host, Origin, Sec-Fetch-Site, auth, and Content-Type."""
+        import http.client
+        from http.server import ThreadingHTTPServer
+
+        import mcp_server
+
+        handler_cls = mcp_server._create_mcp_http_handler(True)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. GET /mcp returns transport info on local request
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/mcp")
+            r_get = conn.getresponse()
+            info = json.loads(r_get.read().decode("utf-8"))
+            self.assertEqual(r_get.status, 200)
+            self.assertEqual(info["transport"], "streamable-http")
+            conn.close()
+
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+
+            # 2. Wrong Content-Type on POST /mcp returns 415
+            conn_ct = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn_ct.request("POST", "/mcp", body=body, headers={"Content-Type": "text/plain"})
+            self.assertEqual(conn_ct.getresponse().status, 415)
+            conn_ct.close()
+
+            # 3. Untrusted Host / cross-site headers / mismatched Origin port return 403
+            bad_header_sets = [
+                {"Host": "attacker.example.com", "Content-Type": "application/json"},
+                {"Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+                {"Origin": "https://evil.example.com", "Content-Type": "application/json"},
+                {"Origin": "null", "Content-Type": "application/json"},
+                {
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": f"http://127.0.0.1:{port + 1}",
+                    "Content-Type": "application/json",
+                },
+            ]
+            for hdrs in bad_header_sets:
+                c_bad = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c_bad.request("POST", "/mcp", body=body, headers=hdrs)
+                self.assertEqual(c_bad.getresponse().status, 403, f"Expected 403 for {hdrs}")
+                c_bad.close()
+
+            # 4. API key gate when SEARXNG_API_KEY is configured
+            with patch.dict(os.environ, {"SEARXNG_API_KEY": "mcp-secret"}, clear=False):
+                c_unauth = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c_unauth.request("GET", "/mcp")
+                self.assertEqual(c_unauth.getresponse().status, 401)
+                c_unauth.close()
+
+                c_auth = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c_auth.request(
+                    "POST",
+                    "/mcp",
+                    body=body,
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer mcp-secret"},
+                )
+                self.assertEqual(c_auth.getresponse().status, 200)
+                c_auth.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_tavily_extract_max_length_and_research_502_on_error(self) -> None:
+        """ISSUE-09: handle_tavily_extract forwards bounded max_length and handle_research returns 502 on empty error."""
+        import compat_api
+
+        captured_lengths: list[int] = []
+
+        def fake_scrape(url: str, **kwargs: Any) -> dict[str, Any]:
+            captured_lengths.append(int(kwargs.get("max_length", -1)))
+            return {"url": url, "content": "Extracted page body", "markdown": "Extracted page body"}
+
+        data, status = compat_api.handle_tavily_extract(
+            {"urls": ["https://example.org/doc"], "max_length": 1500},
+            scrape_func=fake_scrape,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(captured_lengths[-1], 1500)
+        self.assertEqual(len(data["results"]), 1)
+
+        _, _ = compat_api.handle_tavily_extract(
+            {"urls": ["https://example.org/doc2"], "max_length": 10},
+            scrape_func=fake_scrape,
+        )
+        self.assertEqual(captured_lengths[-1], 500)
+
+        with patch(
+            "llm_layer.OptionalLLMLayer.run_research",
+            return_value={"error": "search backend down", "report": "", "sources": []},
+        ):
+            err_data, err_status = compat_api.handle_research(
+                {"query": "test research failure"},
+                search_func=lambda **_kw: {},
+                scrape_func=fake_scrape,
+            )
+            self.assertEqual(err_data["error"], "search backend down")
+            self.assertEqual(err_status, 502)
+
+        with patch(
+            "llm_layer.OptionalLLMLayer.run_research",
+            return_value={"error": "partial warning", "report": "Partial synthesis", "sources": []},
+        ):
+            ok_data, ok_status = compat_api.handle_research(
+                {"query": "test partial report"},
+                search_func=lambda **_kw: {},
+                scrape_func=fake_scrape,
+            )
+            self.assertEqual(ok_status, 200)
+            self.assertEqual(ok_data["report"], "Partial synthesis")
 
 
 if __name__ == "__main__":

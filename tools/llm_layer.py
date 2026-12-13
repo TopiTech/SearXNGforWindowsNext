@@ -327,6 +327,15 @@ class OptionalLLMLayer:
         max_results: int = 8,
         mode: str = "balanced",
         timeout: float = 25.0,
+        categories: str = "",
+        category: str = "",
+        topic: str = "",
+        engines: str = "",
+        time_range: str = "",
+        include_domains: list[str] | None = None,
+        exclude_domains: list[str] | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> dict[str, Any]:
         """Execute iterative multi-round research (plan -> search -> gap check -> synthesize)."""
         t0 = time.monotonic()
@@ -345,6 +354,26 @@ class OptionalLLMLayer:
         rounds_executed = 0
         executed_queries: list[str] = []
 
+        filter_kwargs: dict[str, Any] = {}
+        if categories:
+            filter_kwargs["categories"] = categories
+        if category:
+            filter_kwargs["category"] = category
+        if topic:
+            filter_kwargs["topic"] = topic
+        if engines:
+            filter_kwargs["engines"] = engines
+        if time_range:
+            filter_kwargs["time_range"] = time_range
+        if include_domains:
+            filter_kwargs["include_domains"] = include_domains
+        if exclude_domains:
+            filter_kwargs["exclude_domains"] = exclude_domains
+        if start_date:
+            filter_kwargs["start_date"] = start_date
+        if end_date:
+            filter_kwargs["end_date"] = end_date
+
         for r_idx in range(eff_rounds):
             rem = deadline - time.monotonic()
             if rem <= 1.0:
@@ -359,6 +388,7 @@ class OptionalLLMLayer:
                 mode=mode,
                 count=eff_max_results,
                 timeout=min(10.0, rem),
+                **filter_kwargs,
             )
             for item in resp.results:
                 norm_u = normalize_url(item.url) or item.url

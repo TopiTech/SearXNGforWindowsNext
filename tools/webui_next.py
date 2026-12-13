@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import importlib
+import io
 import ipaddress
 import json
 import logging
@@ -521,15 +523,22 @@ def _scrape_url_direct(
             raise RuntimeError("Too many redirects")
 
         # Handle PDF payloads cleanly
+        final_url = current_url or clean_url
         if raw_bytes_payload is not None:
             pdf_text = content_extractor.extract_pdf_text(raw_bytes_payload, max_chars=max(50000, max_length or 50000))
             if not pdf_text:
-                return {"url": clean_url, "content": "", "error": "PDFからテキストを抽出できませんでした。"}
+                return {
+                    "url": clean_url,
+                    "final_url": final_url,
+                    "content": "",
+                    "error": "PDFからテキストを抽出できませんでした。",
+                }
             orig_len = len(pdf_text)
             is_truncated = bool(max_length and max_length > 0 and orig_len > max_length)
             final_pdf = pdf_text[:max_length] if is_truncated else pdf_text
             return {
                 "url": clean_url,
+                "final_url": final_url,
                 "content": final_pdf,
                 "markdown": final_pdf,
                 "raw_html": "",
@@ -571,13 +580,13 @@ def _scrape_url_direct(
 
         if downloaded and content_extractor.looks_like_spa_shell(downloaded, content_text or ""):
             rendered = content_extractor.render_js_page_if_needed(
-                clean_url, timeout_sec=max(2.0, min(8.0, redirect_deadline - time.monotonic()))
+                final_url, timeout_sec=max(2.0, min(8.0, redirect_deadline - time.monotonic()))
             )
             if rendered:
                 downloaded = rendered
                 parsed_rendered = content_extractor.extract_html_content(
                     rendered,
-                    url=clean_url,
+                    url=final_url,
                     output_format=output_format,
                     include_links=True,
                     include_images=include_images,
@@ -586,14 +595,14 @@ def _scrape_url_direct(
                 md_text = parsed_rendered.get("markdown") or md_text
 
         assets = (
-            content_extractor.extract_links_and_assets(downloaded, base_url=clean_url)
+            content_extractor.extract_links_and_assets(downloaded, base_url=final_url)
             if downloaded
             else {"links": [], "images": [], "favicon": ""}
         )
 
         if (not content_text or (len(content_text) < 200 and output_format == "markdown")) and downloaded:
             md_fallback = content_extractor.html_to_markdown_fallback(
-                downloaded, base_url=clean_url, include_links=True
+                downloaded, base_url=final_url, include_links=True
             )
             if md_fallback and (not content_text or len(md_fallback) > len(content_text) * 1.5):
                 md_text = md_fallback
@@ -610,6 +619,7 @@ def _scrape_url_direct(
         if not content_text:
             return {
                 "url": clean_url,
+                "final_url": final_url,
                 "content": "",
                 "error_code": "extract_error",
                 "error": "本文テキストを抽出できませんでした。",
@@ -623,6 +633,7 @@ def _scrape_url_direct(
 
         return {
             "url": clean_url,
+            "final_url": final_url,
             "content": content_text,
             "markdown": (md_text or content_text)[:max_length] if is_truncated else (md_text or content_text),
             "raw_html": downloaded,
@@ -690,6 +701,50 @@ def _sanitize_local_base_url(base_url: str | None) -> str | None:
     return base_clean if base_clean in allowed else None
 
 
+def _capture_request_snapshot(webapp_mod: Any) -> dict[str, Any] | None:
+    """Capture active Flask request state synchronously before spawning worker threads."""
+    if webapp_mod is None:
+        return None
+    try:
+        from flask import current_app, has_request_context, request
+
+        if not has_request_context():
+            return None
+        sxng_req = getattr(webapp_mod, "sxng_request", None)
+        prefs = getattr(sxng_req, "preferences", None)
+        if prefs is None:
+            return None
+        app_obj = getattr(webapp_mod, "app", None)
+        if app_obj is None or not hasattr(app_obj, "request_context"):
+            curr_getter = getattr(current_app, "_get_current_object", None)
+            app_obj = curr_getter() if callable(curr_getter) else current_app
+        safe_env: dict[str, Any] = {}
+        for k, v in request.environ.items():
+            if k.startswith(("HTTP_", "SERVER_", "wsgi.url_scheme")) or k in (
+                "REQUEST_METHOD",
+                "PATH_INFO",
+                "QUERY_STRING",
+                "REMOTE_ADDR",
+                "CONTENT_TYPE",
+                "SCRIPT_NAME",
+            ):
+                safe_env[k] = v
+        safe_env["wsgi.version"] = (1, 0)
+        safe_env["wsgi.url_scheme"] = request.environ.get("wsgi.url_scheme", "http")
+        safe_env["wsgi.errors"] = sys.stderr
+        safe_env["wsgi.multithread"] = True
+        safe_env["wsgi.multiprocess"] = False
+        safe_env["wsgi.run_once"] = False
+        return {
+            "app": app_obj,
+            "environ": safe_env,
+            "preferences": prefs,
+            "user_plugins": list(getattr(sxng_req, "user_plugins", []) or []),
+        }
+    except (RuntimeError, ImportError, AttributeError):
+        return None
+
+
 def _search_in_process(
     webapp_mod: Any,
     query: str,
@@ -700,6 +755,7 @@ def _search_in_process(
     pageno: int = 1,
     base_url: str | None = None,
     timeout: float | None = None,
+    request_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute SearXNG meta-search in-process when running inside webapp.py, or fallback to HTTP client."""
     clean_query = (query or "").strip()
@@ -715,64 +771,94 @@ def _search_in_process(
 
     base_url = _sanitize_local_base_url(base_url)
 
+    def _run_with_resolved_req(sxng_req: Any, prefs: Any, plugins: list[Any]) -> dict[str, Any]:
+        def _run_form(form_dict: dict[str, str]) -> dict[str, Any]:
+            sq, _, _, _, _ = webapp_mod.get_search_query_from_webapp(prefs, form_dict)
+            if not getattr(sq, "engineref_list", None) and ("categories" in form_dict or "engines" in form_dict):
+                fallback_form = {"q": clean_query}
+                if time_range.strip():
+                    fallback_form["time_range"] = time_range.strip()
+                if page_int > 1:
+                    fallback_form["pageno"] = str(page_int)
+                sq, _, _, _, _ = webapp_mod.get_search_query_from_webapp(prefs, fallback_form)
+            search_obj = webapp_mod.searx.search.SearchWithPlugins(sq, sxng_req, plugins)
+            rc = search_obj.search()
+            lite_raw = webapp_mod.webutils.get_json_lite_response(sq, rc)
+            return json.loads(lite_raw)
+
+        form: dict[str, str] = {"q": clean_query}
+        if categories.strip():
+            form["categories"] = categories.strip()
+        if engines.strip():
+            form["engines"] = engines.strip()
+        if time_range.strip():
+            form["time_range"] = time_range.strip()
+        if page_int > 1:
+            form["pageno"] = str(page_int)
+
+        data = _run_form(form)
+        results = data.get("results", [])
+
+        # If specialized engine routing returned 0 results, retry once with user's default enabled engines
+        # (Only when engines were explicitly specified without categories, never override a specific user category)
+        if not results and engines.strip() and not categories.strip():
+            fallback_form = {"q": clean_query}
+            if time_range.strip():
+                fallback_form["time_range"] = time_range.strip()
+            if page_int > 1:
+                fallback_form["pageno"] = str(page_int)
+            data = _run_form(fallback_form)
+            results = data.get("results", [])
+
+        if count_int and len(results) > count_int:
+            results = results[:count_int]
+
+        return {
+            "query": clean_query,
+            "results": results,
+            "page": page_int,
+            "answers": data.get("answers", []),
+            "infoboxes": data.get("infoboxes", []),
+            "suggestions": data.get("suggestions", []),
+        }
+
     if webapp_mod is not None:
         try:
+            in_ctx = False
+            with contextlib.suppress(RuntimeError, ImportError):
+                from flask import has_request_context
+
+                in_ctx = has_request_context()
+
+            if not in_ctx and request_snapshot is not None:
+                app_obj = request_snapshot.get("app")
+                base_env = request_snapshot.get("environ")
+                snap_prefs = request_snapshot.get("preferences")
+                snap_plugins = list(request_snapshot.get("user_plugins") or [])
+                if app_obj is not None and isinstance(base_env, dict) and snap_prefs is not None:
+                    env_copy = dict(base_env)
+                    env_copy["wsgi.input"] = io.BytesIO(b"")
+                    with app_obj.request_context(env_copy):
+                        sxng_req = getattr(webapp_mod, "sxng_request", None)
+                        if sxng_req is not None:
+                            with contextlib.suppress(AttributeError, RuntimeError):
+                                sxng_req.preferences = snap_prefs
+                                sxng_req.user_plugins = snap_plugins
+                            return _run_with_resolved_req(sxng_req, snap_prefs, snap_plugins)
+
             sxng_req = getattr(webapp_mod, "sxng_request", None)
-            prefs = getattr(sxng_req, "preferences", None)
+            prefs = (
+                request_snapshot.get("preferences")
+                if request_snapshot is not None
+                else getattr(sxng_req, "preferences", None)
+            )
             if prefs is not None:
-
-                def _run_form(form_dict: dict[str, str]) -> dict[str, Any]:
-                    sq, _, _, _, _ = webapp_mod.get_search_query_from_webapp(prefs, form_dict)
-                    if not getattr(sq, "engineref_list", None) and (
-                        "categories" in form_dict or "engines" in form_dict
-                    ):
-                        fallback_form = {"q": clean_query}
-                        if time_range.strip():
-                            fallback_form["time_range"] = time_range.strip()
-                        if page_int > 1:
-                            fallback_form["pageno"] = str(page_int)
-                        sq, _, _, _, _ = webapp_mod.get_search_query_from_webapp(prefs, fallback_form)
-                    user_plugins = getattr(sxng_req, "user_plugins", [])
-                    search_obj = webapp_mod.searx.search.SearchWithPlugins(sq, sxng_req, user_plugins)
-                    rc = search_obj.search()
-                    lite_raw = webapp_mod.webutils.get_json_lite_response(sq, rc)
-                    return json.loads(lite_raw)
-
-                form: dict[str, str] = {"q": clean_query}
-                if categories.strip():
-                    form["categories"] = categories.strip()
-                if engines.strip():
-                    form["engines"] = engines.strip()
-                if time_range.strip():
-                    form["time_range"] = time_range.strip()
-                if page_int > 1:
-                    form["pageno"] = str(page_int)
-
-                data = _run_form(form)
-                results = data.get("results", [])
-
-                # If specialized engine routing returned 0 results, retry once with user's default enabled engines
-                # (Only when engines were explicitly specified without categories, never override a specific user category)
-                if not results and engines.strip() and not categories.strip():
-                    fallback_form = {"q": clean_query}
-                    if time_range.strip():
-                        fallback_form["time_range"] = time_range.strip()
-                    if page_int > 1:
-                        fallback_form["pageno"] = str(page_int)
-                    data = _run_form(fallback_form)
-                    results = data.get("results", [])
-
-                if count_int and len(results) > count_int:
-                    results = results[:count_int]
-
-                return {
-                    "query": clean_query,
-                    "results": results,
-                    "page": page_int,
-                    "answers": data.get("answers", []),
-                    "infoboxes": data.get("infoboxes", []),
-                    "suggestions": data.get("suggestions", []),
-                }
+                plugins = (
+                    list(request_snapshot.get("user_plugins") or [])
+                    if request_snapshot is not None
+                    else list(getattr(sxng_req, "user_plugins", []) or [])
+                )
+                return _run_with_resolved_req(sxng_req, prefs, plugins)
         except Exception as exc:  # noqa: BLE001
             # Fall back to HTTP client if outside request context or any internal
             # mismatch. Log the failure so real bugs in the in-process path are
@@ -825,9 +911,10 @@ def execute_server_deep_search(
         depth = "advanced"
 
     max_res = _parse_int(max_results, default=5, minimum=1, maximum=50)
-    max_tok = _parse_int(max_tokens, default=3000, minimum=500, maximum=16000)
+    max_tok = _parse_int(max_tokens, default=3000, minimum=500, maximum=20000)
     page_num = _parse_int(pageno, default=1, minimum=1, maximum=100)
     safe_base_url = _sanitize_local_base_url(base_url)
+    req_snapshot = _capture_request_snapshot(webapp_mod)
 
     def _s_func(
         query: str,
@@ -851,6 +938,7 @@ def execute_server_deep_search(
             pageno=eff_page,
             base_url=base_url,
             timeout=timeout,
+            request_snapshot=req_snapshot,
         )
 
     def _sc_func(
@@ -923,6 +1011,7 @@ def execute_server_retrieval_search(
     count_int = _parse_int(count, default=5, minimum=1, maximum=50)
     page_num = _parse_int(pageno, default=1, minimum=1, maximum=100)
     safe_base_url = _sanitize_local_base_url(base_url)
+    req_snapshot = _capture_request_snapshot(webapp_mod)
 
     def _s_func(
         query: str,
@@ -946,6 +1035,7 @@ def execute_server_retrieval_search(
             pageno=eff_page,
             base_url=base_url,
             timeout=timeout,
+            request_snapshot=req_snapshot,
         )
 
     def _sc_func(
@@ -1150,6 +1240,53 @@ def _engine_name_from_choice(entry: Any) -> str:
     return str(entry or "").strip().split("__", 1)[0].strip()
 
 
+def _resolve_general_defaults(webapp_mod: Any = None) -> tuple[str, str]:
+    """Return configured (autocomplete, safesearch) defaults from loaded SearXNG settings."""
+    default_ac = "duckduckgo"
+    default_ss = "1"
+    search_cfg: dict[str, Any] = {}
+    w_searx = getattr(webapp_mod, "searx", None) if webapp_mod is not None else None
+    if w_searx is not None and isinstance(getattr(w_searx, "settings", None), dict):
+        search_cfg = w_searx.settings.get("search") or {}
+    if not search_cfg:
+        searx_loaded = sys.modules.get("searx")
+        if searx_loaded is not None and isinstance(getattr(searx_loaded, "settings", None), dict):
+            search_cfg = searx_loaded.settings.get("search") or {}
+    if isinstance(search_cfg, dict):
+        if "autocomplete" in search_cfg:
+            cfg_ac = str(search_cfg.get("autocomplete") or "").strip().lower()
+            default_ac = cfg_ac or "off"
+        cfg_ss = search_cfg.get("safe_search")
+        if cfg_ss is not None and str(cfg_ss).strip() in ("0", "1", "2"):
+            default_ss = str(cfg_ss).strip()
+    return default_ac, default_ss
+
+
+def _resolve_active_general_defaults(webapp_mod: Any = None, cookies: dict[str, str] | None = None) -> tuple[str, str]:
+    default_ac, default_ss = _resolve_general_defaults(webapp_mod)
+    req_cookies = cookies or {}
+
+    pref_ac = ""
+    pref_ss = ""
+    if webapp_mod is not None:
+        with contextlib.suppress(Exception):
+            sxng_req = getattr(webapp_mod, "sxng_request", None)
+            prefs = getattr(sxng_req, "preferences", None) if sxng_req else None
+            if prefs and hasattr(prefs, "get_value"):
+                val_ac = str(prefs.get_value("autocomplete") or "").strip().lower()
+                if val_ac:
+                    pref_ac = val_ac
+                val_ss = str(prefs.get_value("safesearch") or "").strip()
+                if val_ss in ("0", "1", "2"):
+                    pref_ss = val_ss
+
+    cookie_ac = (req_cookies.get("autocomplete") or "").strip().lower()
+    eff_ac = cookie_ac or pref_ac or default_ac
+    cookie_ss = (req_cookies.get("safesearch") or "").strip()
+    eff_ss = cookie_ss if cookie_ss in ("0", "1", "2") else (pref_ss or default_ss)
+    return eff_ac, eff_ss
+
+
 def get_engines_settings_data(
     webapp_mod: Any = None,
     request_cookies: dict[str, str] | None = None,
@@ -1295,44 +1432,7 @@ def get_engines_settings_data(
     active_count = sum(1 for item in engine_items if item["enabled"])
     avg_latency = round(total_latency / latency_count, 1) if latency_count > 0 else 0
     avg_rel = round(total_reliability / rel_count, 1) if rel_count > 0 else 100.0
-
-    # Resolve configured defaults and active cookie/preference overrides for autocomplete & safesearch
-    default_ac = "duckduckgo"
-    default_ss = "1"
-    searx_loaded = sys.modules.get("searx")
-    search_cfg: dict[str, Any] = {}
-    if searx_loaded is not None and isinstance(getattr(searx_loaded, "settings", None), dict):
-        search_cfg = searx_loaded.settings.get("search") or {}
-    elif webapp_mod is not None:
-        w_searx = getattr(webapp_mod, "searx", None)
-        if w_searx is not None and isinstance(getattr(w_searx, "settings", None), dict):
-            search_cfg = w_searx.settings.get("search") or {}
-    if isinstance(search_cfg, dict):
-        cfg_ac = str(search_cfg.get("autocomplete") or "").strip().lower()
-        if cfg_ac:
-            default_ac = cfg_ac
-        cfg_ss = search_cfg.get("safe_search")
-        if cfg_ss is not None and str(cfg_ss).strip() in ("0", "1", "2"):
-            default_ss = str(cfg_ss).strip()
-
-    pref_ac = ""
-    pref_ss = ""
-    if webapp_mod is not None:
-        with contextlib.suppress(Exception):
-            sxng_req = getattr(webapp_mod, "sxng_request", None)
-            prefs = getattr(sxng_req, "preferences", None) if sxng_req else None
-            if prefs and hasattr(prefs, "get_value"):
-                val_ac = str(prefs.get_value("autocomplete") or "").strip().lower()
-                if val_ac:
-                    pref_ac = val_ac
-                val_ss = str(prefs.get_value("safesearch") or "").strip()
-                if val_ss in ("0", "1", "2"):
-                    pref_ss = val_ss
-
-    cookie_ac = (cookies.get("autocomplete") or "").strip().lower()
-    eff_ac = cookie_ac or pref_ac or default_ac
-    cookie_ss = (cookies.get("safesearch") or "").strip()
-    eff_ss = cookie_ss if cookie_ss in ("0", "1", "2") else (pref_ss or default_ss)
+    eff_ac, eff_ss = _resolve_active_general_defaults(webapp_mod, cookies)
 
     return {
         "success": True,
@@ -1818,17 +1918,20 @@ def save_engines_settings_data(
 
     has_engine_changes = bool(clean_en or clean_dis)
     has_general_prefs = any(k in payload for k in ("safesearch", "autocomplete", "default_mode", "reset_preferences"))
+    default_ac, default_ss = _resolve_general_defaults(webapp_mod)
 
     # 1. Persist engine enablement directly into config/settings.yml when engines were supplied.
     # General-preferences-only POSTs ({safesearch, default_mode, autocomplete}) must not fail YAML sync
     # with "no engine names provided".
+    sync_error: str | None = None
     if has_engine_changes or not has_general_prefs:
         sync_result = sync_engines_to_settings_file_result(clean_en, clean_dis)
         synced_yml = sync_result.persisted
+        sync_error = sync_result.error
     else:
         synced_yml = True
 
-    # 2. Live in-memory update for the running process
+    # 2. Live in-memory update for the running process (keep engine state aligned)
     se = None
     if webapp_mod is not None:
         searx_pkg = getattr(webapp_mod, "searx", None)
@@ -1857,6 +1960,13 @@ def save_engines_settings_data(
             ):
                 prefs.engines.parse_cookie(dis_str, en_str)
             if prefs and hasattr(prefs, "key_value_settings"):
+                if payload.get("reset_preferences") is True:
+                    ss_setting = prefs.key_value_settings.get("safesearch")
+                    if ss_setting and hasattr(ss_setting, "parse"):
+                        ss_setting.parse(default_ss)
+                    ac_setting = prefs.key_value_settings.get("autocomplete")
+                    if ac_setting and hasattr(ac_setting, "parse"):
+                        ac_setting.parse("" if default_ac in ("off", "none", "0", "false", "") else default_ac)
                 if "safesearch" in payload:
                     ss_val = str(payload["safesearch"]).strip()
                     ss_setting = prefs.key_value_settings.get("safesearch")
@@ -1874,12 +1984,18 @@ def save_engines_settings_data(
     if response is not None:
         apply_settings_cookies(response, payload)
 
-    return {
+    out: dict[str, Any] = {
         "success": True,
         "disabled_engines_count": len(clean_dis),
         "enabled_engines_count": len(clean_en),
         "synced_settings_yml": synced_yml,
     }
+    if sync_error:
+        out["sync_error"] = sync_error
+    if payload.get("reset_preferences") is True:
+        out["safesearch"] = default_ss
+        out["autocomplete"] = default_ac
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2108,6 +2224,10 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
 (function () {
   'use strict';
 
+  var _embedScript = document.currentScript;
+  var _rawBase = (_embedScript && _embedScript.getAttribute('data-base-url')) || '';
+  var _basePrefix = _rawBase.replace(/\\/+$/, '');
+
   function escapeHtml(str) {
     return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
@@ -2277,7 +2397,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
 
         var qInput = document.getElementById('q');
         var qVal = qInput ? qInput.value.trim() : '';
-        var apiUrl = '/api/scrape_analyze?url=' + encodeURIComponent(targetUrl) + '&q=' + encodeURIComponent(qVal) + '&max_length=6000';
+        var apiUrl = _basePrefix + '/api/scrape_analyze?url=' + encodeURIComponent(targetUrl) + '&q=' + encodeURIComponent(qVal) + '&max_length=6000';
         fetch(apiUrl)
           .then(function (r) {
             if (!r.ok) {
@@ -2384,7 +2504,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
         }
 
         deepDrawer.innerHTML = '<div>⚡ <strong>Agentic Deep Search 実行中...</strong> (並列本文抽出 + BM25 ハイライト + ドメイン評価)</div>';
-        fetch('/deep_search?q=' + encodeURIComponent(q) + '&depth=advanced&max_results=5&max_tokens=3000')
+        fetch(_basePrefix + '/deep_search?q=' + encodeURIComponent(q) + '&depth=advanced&max_results=5&max_tokens=3000')
           .then(function (r) {
             if (!r.ok) {
               return r.text().then(function (txt) {
@@ -4599,17 +4719,27 @@ footer.ws-footer {
       function createFaviconElement(domain) {
         var fav = document.createElement('img');
         fav.className = 'card-favicon';
-        fav.src = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(domain) + '&sz=32';
         fav.alt = '';
         fav.loading = 'lazy';
         fav.referrerPolicy = 'no-referrer';
+        if (safeGetStorage('sxng_pref_ext_favicon', 'off') === 'on') {
+          fav.src = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(domain) + '&sz=32';
+        } else {
+          var ch = (String(domain || '?').replace(/^www\./i, '').charAt(0) || '?').toUpperCase();
+          var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
+            '<rect width="16" height="16" rx="3" fill="#4b5563"/>' +
+            '<text x="8" y="11.5" text-anchor="middle" font-family="system-ui,sans-serif" font-size="10" font-weight="600" fill="#f9fafb">' +
+            escapeHtml(ch) + '</text></svg>';
+          fav.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+        }
         fav.onerror = function () { this.style.display = 'none'; };
         return fav;
       }
 
       function escapeShellDoubleQuoted(str) {
         return String(str == null ? '' : str)
-          .replace(/[\\$"\\`!]/g, function (ch) { return String.fromCharCode(92) + ch; });
+          .replace(/[\r\n]+/g, ' ')
+          .replace(/[\\$"`!]/g, function (ch) { return String.fromCharCode(92) + ch; });
       }
 
       function formatMarkdownLink(title, url) {
@@ -4895,7 +5025,7 @@ footer.ws-footer {
         if (['deep', 'classic', 'agent', 'settings'].indexOf(m) === -1) m = 'deep';
         var cat = p.get('category') || p.get('categories') || '';
         var tr = p.get('time_range') || '';
-        var pg = parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1;
+        var pg = Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1);
         var site = p.get('site') || '';
         var popCount = p.get('count') || p.get('max_results') || safeGetStorage('sxng_pref_count', null);
         var popTok = p.get('tokens') || p.get('max_tokens') || safeGetStorage('sxng_pref_tokens', null);
@@ -7012,25 +7142,36 @@ footer.ws-footer {
       });
 
       addListener('btn-reset-general-prefs', 'click', function () {
-        if (document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = 'deep';
-        if (document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = '1';
-        applySearchPreferenceControls('10', '3000');
-        if (document.getElementById('pref-autocomplete')) {
-          document.getElementById('pref-autocomplete').value = 'duckduckgo';
-        }
-        try {
-          localStorage.removeItem('sxng_pref_mode');
-          localStorage.removeItem('sxng_pref_safesearch');
-          localStorage.removeItem('sxng_pref_count');
-          localStorage.removeItem('sxng_pref_tokens');
-          localStorage.removeItem('sxng_pref_autocomplete');
-        } catch (e) {}
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ reset_preferences: true })
-        }).catch(function () {});
-        showToast('初期設定を復元しました');
+        })
+          .then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          })
+          .then(function (res) {
+            var defSs = (res && res.safesearch != null) ? String(res.safesearch) : '1';
+            var defAc = (res && res.autocomplete) ? String(res.autocomplete) : 'duckduckgo';
+            if (document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = 'deep';
+            if (document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = defSs;
+            applySearchPreferenceControls('10', '3000');
+            if (document.getElementById('pref-autocomplete')) {
+              setSelectValue('pref-autocomplete', defAc, 'duckduckgo');
+            }
+            try {
+              localStorage.removeItem('sxng_pref_mode');
+              localStorage.removeItem('sxng_pref_safesearch');
+              localStorage.removeItem('sxng_pref_count');
+              localStorage.removeItem('sxng_pref_tokens');
+              localStorage.removeItem('sxng_pref_autocomplete');
+            } catch (e) {}
+            showToast('初期設定を復元しました');
+          })
+          .catch(function () {
+            showToast('初期設定の復元に失敗しました', true);
+          });
       });
 
       /* -------------------------------------------------------------
@@ -7332,6 +7473,7 @@ _RATE_BUCKETS: dict[str, _TokenBucket] = {}
 _RATE_LIMITED_PATHS = frozenset(
     {
         "/deep_search",
+        "/scrape",
         "/api/search",
         "/api/retrieval",
         "/api/scrape_analyze",
@@ -7460,6 +7602,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     orig_preferences: Callable[..., Any] | None = app.view_functions.get("preferences")
     orig_about: Callable[..., Any] | None = app.view_functions.get("about")
     orig_autocompleter: Callable[..., Any] | None = app.view_functions.get("autocompleter")
+    orig_open_metrics: Callable[..., Any] | None = app.view_functions.get("stats_open_metrics")
 
     def unified_autocompleter_view() -> Any:
         q = (request.args.get("q") or request.form.get("q") or "").strip()
@@ -7495,7 +7638,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
         if not results:
             with contextlib.suppress(Exception):
-                import searx.autocomplete as sxng_ac
+                sxng_ac = importlib.import_module("searx.autocomplete")
 
                 cfg_ac = ""
                 if webapp_mod is not None:
@@ -7512,9 +7655,20 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                     if fb not in fallback_backends and fb in backends_dict:
                         fallback_backends.append(fb)
 
+                ac_locale = (
+                    request.args.get("locale") or request.args.get("lang") or request.cookies.get("language") or ""
+                ).strip()
+                if not ac_locale:
+                    accept_lang = (
+                        (request.headers.get("Accept-Language") or "").split(",", 1)[0].split(";", 1)[0].strip()
+                    )
+                    if accept_lang and all(ch.isalnum() or ch in ("-", "_") for ch in accept_lang):
+                        ac_locale = accept_lang.replace("_", "-")
+                ac_locale = ac_locale or "all"
+
                 for backend in fallback_backends:
                     with contextlib.suppress(Exception):
-                        cand = sxng_ac.search_autocomplete(backend, q, "auto")
+                        cand = sxng_ac.search_autocomplete(backend, q, ac_locale)
                         if cand and isinstance(cand, list):
                             clean_cand = [
                                 x.strip() for x in cand if isinstance(x, str) and x.strip() and x.strip() != q
@@ -7574,34 +7728,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             return True
         return False
 
-    @app.before_request
-    def sxng_rate_limit_guard() -> Any:
-        norm_path = request.path.rstrip("/") or "/"
-        # Optional API key guard (active only when SEARXNG_API_KEY / SEARXNG_API_KEYS is set)
-        if compat_api.get_configured_api_keys() and (
-            norm_path.startswith(("/api/", "/tavily/", "/exa/")) or norm_path in ("/deep_search", "/scrape", "/mcp")
-        ):
-            payload = request.get_json(silent=True) if request.is_json else None
-            ok_auth, auth_msg = compat_api.verify_api_key(
-                request.headers,
-                payload if isinstance(payload, dict) else None,
-                request.args,
-            )
-            if not ok_auth:
-                return jsonify({"error": auth_msg}), 401
-
-        if norm_path in _RATE_LIMITED_PATHS:
-            client_id = _rate_limit_client_id()
-            if not _rate_limit_check(client_id):
-                refill_rate = _get_rate_refill()
-                retry_after = max(1, round(1.0 / refill_rate)) if refill_rate > 0 else 2
-                resp = jsonify({"error": "Rate limit exceeded", "retry_after": retry_after})
-                resp.status_code = 429
-                resp.headers["Retry-After"] = str(retry_after)
-                return resp
-        return None
-
-    # --- CSRF / DNS-rebinding guard for state-changing requests ---
+    # --- CSRF / DNS-rebinding guard (runs before API key / rate-limit so invalid origins cannot drain buckets) ---
     # The app binds to localhost and has no authentication, so any web page in
     # the user's browser (or a DNS-rebound attacker domain) could otherwise
     # POST JSON to /api/settings/engines and rewrite config/settings.yml or
@@ -7609,6 +7736,25 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     # but a rebinding attacker can send JSON directly — so the Host header
     # must match a locally trusted name.
     _STATE_CHANGING_PATHS = frozenset({"/api/settings/engines", "/api/cache", "/preferences", "/clear_cookies"})
+    _PROTECTED_PREFIXES = ("/api/", "/tavily/", "/exa/")
+    _PROTECTED_EXACT = frozenset({"/deep_search", "/scrape", "/mcp"})
+    _PROTECTED_GET_PATHS = frozenset(
+        {
+            "/clear_cookies",
+            "/mcp",
+            "/scrape",
+            "/deep_search",
+            "/api/scrape_analyze",
+            "/api/search",
+            "/api/retrieval",
+            "/api/answer",
+            "/api/research",
+            "/api/crawl",
+            "/api/map",
+            "/api/settings/engines",
+            "/api/cache",
+        }
+    )
     _LOOPBACK_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
     _BLOCKED_FETCH_DESTS = frozenset({"image", "script", "style", "font", "audio", "video", "embed", "object"})
 
@@ -7709,9 +7855,13 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.before_request
     def sxng_state_change_guard() -> Any:
         norm_path = request.path.rstrip("/") or "/"
-        is_mutating = request.method in ("POST", "PUT", "DELETE") and norm_path in _STATE_CHANGING_PATHS
+        is_api_or_tool = norm_path.startswith(_PROTECTED_PREFIXES) or norm_path in _PROTECTED_EXACT
+        is_mutating = request.method in ("POST", "PUT", "DELETE") and (
+            norm_path in _STATE_CHANGING_PATHS or is_api_or_tool
+        )
         is_clear_cookies_get = request.method == "GET" and norm_path == "/clear_cookies"
-        if is_mutating or is_clear_cookies_get:
+        is_protected_get = request.method == "GET" and norm_path in _PROTECTED_GET_PATHS
+        if is_mutating or is_protected_get:
             sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
             if sec_fetch_site == "cross-site":
                 return jsonify({"error": "Cross-site request rejected"}), 403
@@ -7724,12 +7874,39 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             if origin:
                 if not _is_allowed_origin(origin):
                     return jsonify({"error": "Cross-origin request rejected"}), 403
-            else:
+            elif is_mutating or is_clear_cookies_get:
                 referer = (request.headers.get("Referer") or "").strip()
                 if referer and not _is_allowed_origin(referer):
                     return jsonify({"error": "Cross-origin request rejected"}), 403
             if not _request_host_trusted():
                 return jsonify({"error": "Untrusted Host header"}), 403
+        return None
+
+    @app.before_request
+    def sxng_rate_limit_guard() -> Any:
+        norm_path = request.path.rstrip("/") or "/"
+        # Optional API key guard (active only when SEARXNG_API_KEY / SEARXNG_API_KEYS is set)
+        if compat_api.get_configured_api_keys() and (
+            norm_path.startswith(("/api/", "/tavily/", "/exa/")) or norm_path in ("/deep_search", "/scrape", "/mcp")
+        ):
+            payload = request.get_json(silent=True) if request.is_json else None
+            ok_auth, auth_msg = compat_api.verify_api_key(
+                request.headers,
+                payload if isinstance(payload, dict) else None,
+                request.args,
+            )
+            if not ok_auth:
+                return jsonify({"error": auth_msg}), 401
+
+        if norm_path in _RATE_LIMITED_PATHS:
+            client_id = _rate_limit_client_id()
+            if not _rate_limit_check(client_id):
+                refill_rate = _get_rate_refill()
+                retry_after = max(1, round(1.0 / refill_rate)) if refill_rate > 0 else 2
+                resp = jsonify({"error": "Rate limit exceeded", "retry_after": retry_after})
+                resp.status_code = 429
+                resp.headers["Retry-After"] = str(retry_after)
+                return resp
         return None
 
     # --- Tier A: app.before_request hook (Earliest Interception) ---
@@ -7779,7 +7956,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         return redirect(f"/?{qs}" if qs else "/", code=302)
 
     def unified_preferences_view() -> Any:
-        if request.method == "POST" and orig_preferences:
+        out_fmt = (request.values.get("format") or "").strip().lower()
+        accept = request.headers.get("Accept") or ""
+        if (request.method == "POST" or out_fmt or "application/json" in accept) and orig_preferences:
             return orig_preferences()
         return redirect("/?mode=settings", code=302)
 
@@ -7828,12 +8007,32 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             host_url = "http://127.0.0.1:8888"
         return jsonify(get_ai_info(webapp_mod=webapp_mod, host_url=host_url))
 
+    def _parse_optional_json_object() -> tuple[dict[str, Any], tuple[Any, int] | None]:
+        """Parse an optional JSON object body, rejecting malformed non-empty JSON with HTTP 400."""
+        if not request.is_json:
+            return {}, None
+        parsed = request.get_json(silent=True)
+        if isinstance(parsed, dict):
+            return parsed, None
+        raw_text = request.get_data(as_text=True) or ""
+        if parsed is None and not raw_text.strip():
+            return {}, None
+        msg = "Invalid JSON payload" if parsed is None else "JSON payload must be an object"
+        return {}, (jsonify({"error": msg}), 400)
+
+    def _extract_domain_param(payload_obj: dict[str, Any], primary: str, alias: str) -> list[str]:
+        vals = [*request.values.getlist(primary), *request.values.getlist(alias)]
+        if vals:
+            return _parse_domain_list(vals)
+        return _parse_domain_list(payload_obj.get(primary) or payload_obj.get(alias))
+
     @app.route("/api/settings/engines", methods=["GET", "POST"])
     def settings_engines_route() -> Any:
         """Endpoint to query and persist engine health, latency, reliability, and enablement."""
         if request.method == "POST":
-            payload = request.get_json(silent=True) if request.is_json else None
-            payload = payload if isinstance(payload, dict) else {}
+            payload, json_err = _parse_optional_json_object()
+            if json_err is not None:
+                return json_err
             data = save_engines_settings_data(webapp_mod, payload)
             if payload.get("enabled_engines") is not None or payload.get("disabled_engines") is not None:
                 srv_cache = _active_server_cache()
@@ -7850,8 +8049,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/api/scrape_analyze", methods=["GET", "POST"])
     def scrape_analyze_route() -> Any:
         """Extract clean article text, token estimate, and optional BM25 highlights from a URL."""
-        payload = request.get_json(silent=True) if request.is_json else None
-        payload = payload if isinstance(payload, dict) else {}
+        payload, json_err = _parse_optional_json_object()
+        if json_err is not None:
+            return json_err
 
         url = _first_present(request.values.get("url"), payload.get("url")) or ""
         query = (
@@ -7917,8 +8117,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/api/search", methods=["GET", "POST"])
     def deep_search_route() -> Any:
         """Unified Search & Scrape HTTP endpoint (supports mode=auto|deep|fast|classic|scrape)."""
-        payload = request.get_json(silent=True) if request.is_json else None
-        payload = payload if isinstance(payload, dict) else {}
+        payload, json_err = _parse_optional_json_object()
+        if json_err is not None:
+            return json_err
 
         query = (
             _first_present(
@@ -8007,18 +8208,8 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             default=True,
         )
 
-        inc_domains = _parse_domain_list(
-            request.values.getlist("site")
-            or request.values.get("include_domains")
-            or payload.get("include_domains")
-            or payload.get("site")
-        )
-        exc_domains = _parse_domain_list(
-            request.values.getlist("exclude_site")
-            or request.values.get("exclude_domains")
-            or payload.get("exclude_domains")
-            or payload.get("exclude_site")
-        )
+        inc_domains = _extract_domain_param(payload, "include_domains", "site")
+        exc_domains = _extract_domain_param(payload, "exclude_domains", "exclude_site")
 
         if out_fmt in ("json_ai", "evidence_json", "ai") or mode in ("balanced", "retrieval"):
             ret_mode = "balanced" if mode in ("balanced", "retrieval", "auto") else mode
@@ -8068,8 +8259,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/api/retrieval", methods=["GET", "POST"])
     def retrieval_api_route() -> Any:
         """Dedicated GenAI Retrieval API endpoint returning schema_version 1.0 JSON."""
-        payload = request.get_json(silent=True) if request.is_json else None
-        payload = payload if isinstance(payload, dict) else {}
+        payload, json_err = _parse_optional_json_object()
+        if json_err is not None:
+            return json_err
 
         query = (
             _first_present(
@@ -8106,19 +8298,19 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         timeout = _parse_float(raw_timeout, 15.0, 1.0, 60.0) if raw_timeout is not None else None
         raw_base_url = _first_present(request.values.get("base_url"), payload.get("base_url"))
         base_url = str(raw_base_url).strip() if raw_base_url else None
-        inc_domains = _parse_domain_list(
-            request.values.getlist("site")
-            or request.values.get("include_domains")
-            or payload.get("include_domains")
-            or payload.get("site")
+        inc_domains = _extract_domain_param(payload, "include_domains", "site")
+        exc_domains = _extract_domain_param(payload, "exclude_domains", "exclude_site")
+        out_fmt = (
+            str(
+                _first_present(
+                    request.values.get("format"),
+                    payload.get("format"),
+                    "markdown" if "text/markdown" in (request.headers.get("Accept") or "") else "json",
+                )
+            )
+            .strip()
+            .lower()
         )
-        exc_domains = _parse_domain_list(
-            request.values.getlist("exclude_site")
-            or request.values.get("exclude_domains")
-            or payload.get("exclude_domains")
-            or payload.get("exclude_site")
-        )
-        out_fmt = str(request.values.get("format") or payload.get("format") or "json").strip().lower()
         topic = str(_first_present(request.values.get("topic"), payload.get("topic")) or "").strip()
         category = str(_first_present(request.values.get("category"), payload.get("category")) or "").strip()
         country = str(_first_present(request.values.get("country"), payload.get("country")) or "").strip()
@@ -8186,8 +8378,13 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         return jsonify(res), 200
 
     # --- Shared in-process adapters for Tavily/Exa/Answer/Research/Crawl/Map ---
-    def _compat_search_fn(**kw: Any) -> dict[str, Any]:
-        return _search_in_process(webapp_mod=webapp_mod, **kw)
+    def _build_compat_search_fn() -> Callable[..., dict[str, Any]]:
+        snap = _capture_request_snapshot(webapp_mod)
+
+        def _search_fn(**kw: Any) -> dict[str, Any]:
+            return _search_in_process(webapp_mod=webapp_mod, request_snapshot=snap, **kw)
+
+        return _search_fn
 
     def _compat_scrape_fn(url: str, **kw: Any) -> dict[str, Any]:
         return _scrape_url_direct(webapp_mod=webapp_mod, url=url, **kw)
@@ -8211,7 +8408,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         payload = _json_payload_or_values()
         data, code = compat_api.handle_tavily_search(
             payload,
-            search_func=_compat_search_fn,
+            search_func=_build_compat_search_fn(),
             scrape_func=_compat_scrape_fn,
             cache=_active_server_cache(),
         )
@@ -8258,7 +8455,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         payload = _json_payload_or_values()
         data, code = compat_api.handle_exa_search(
             payload,
-            search_func=_compat_search_fn,
+            search_func=_build_compat_search_fn(),
             scrape_func=_compat_scrape_fn,
             cache=_active_server_cache(),
         )
@@ -8282,7 +8479,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         payload = _json_payload_or_values()
         data, code = compat_api.handle_exa_find_similar(
             payload,
-            search_func=_compat_search_fn,
+            search_func=_build_compat_search_fn(),
             scrape_func=_compat_scrape_fn,
             cache=_active_server_cache(),
         )
@@ -8295,7 +8492,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         payload = _json_payload_or_values()
         data, code = compat_api.handle_answer(
             payload,
-            search_func=_compat_search_fn,
+            search_func=_build_compat_search_fn(),
             scrape_func=_compat_scrape_fn,
             cache=_active_server_cache(),
         )
@@ -8308,15 +8505,34 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         payload = _json_payload_or_values()
         data, code = compat_api.handle_research(
             payload,
-            search_func=_compat_search_fn,
+            search_func=_build_compat_search_fn(),
             scrape_func=_compat_scrape_fn,
             cache=_active_server_cache(),
         )
         return jsonify(data), code
 
-    @app.route("/metrics", methods=["GET"])
-    def prometheus_metrics_route() -> Any:
+    @app.route("/api/metrics/prometheus", methods=["GET"])
+    def prometheus_metrics_alias_route() -> Any:
         return Response(telemetry.get_telemetry().to_prometheus(), status=200, mimetype="text/plain; version=0.0.4")
+
+    def unified_metrics_view() -> Any:
+        if orig_open_metrics is not None and webapp_mod is not None:
+            w_settings = getattr(webapp_mod, "settings", None)
+            if isinstance(w_settings, dict):
+                general_cfg = w_settings.get("general") or {}
+                if general_cfg.get("enable_metrics") and general_cfg.get("open_metrics"):
+                    return orig_open_metrics()
+        return Response(telemetry.get_telemetry().to_prometheus(), status=200, mimetype="text/plain; version=0.0.4")
+
+    if orig_open_metrics is not None:
+        app.view_functions["stats_open_metrics"] = unified_metrics_view
+    else:
+        app.add_url_rule(
+            "/metrics",
+            endpoint="prometheus_metrics_route",
+            view_func=unified_metrics_view,
+            methods=["GET"],
+        )
 
     @app.route("/api/metrics", methods=["GET"])
     def json_metrics_route() -> Any:
@@ -8346,6 +8562,12 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                     "toolset": "consolidated" if request.args.get("toolset") != "legacy" else "full",
                 }
             ), 200
+
+        if (request.mimetype or "").lower() != "application/json":
+            return (
+                jsonify(mcp_server.make_jsonrpc_error(None, -32600, "Content-Type must be application/json")),
+                415,
+            )
 
         raw_body = request.get_data(as_text=True) or ""
         if not raw_body.strip():

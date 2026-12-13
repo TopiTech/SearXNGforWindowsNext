@@ -300,7 +300,7 @@ def search(
     try:
         req = urllib.request.Request(
             search_url,
-            headers=DEFAULT_HEADERS,
+            headers=_build_api_headers(),
         )
         with urllib.request.urlopen(req, timeout=t) as resp:
             raw_bytes = _read_limited(resp, _MAX_RESPONSE_BYTES)
@@ -594,18 +594,22 @@ def format_scrape_markdown(scrape_data: dict[str, Any]) -> str:
     return "\n".join(lines).strip()
 
 
-def _load_agentic_search() -> Any:
-    """Import and return the agentic_search module safely regardless of working directory."""
+def _load_tool_module(module_name: str) -> Any:
+    """Import and return a sibling tools module safely regardless of working directory."""
     try:
-        import agentic_search
+        return __import__(module_name)
     except ImportError:
         import sys
 
         sys_path = os.path.dirname(os.path.abspath(__file__))
         if sys_path not in sys.path:
             sys.path.insert(0, sys_path)
-        import agentic_search
-    return agentic_search
+        return __import__(module_name)
+
+
+def _load_agentic_search() -> Any:
+    """Import and return the agentic_search module safely regardless of working directory."""
+    return _load_tool_module("agentic_search")
 
 
 def unified_search(
@@ -732,6 +736,7 @@ def retrieval_search(
     pageno: int = 1,
     base_url: str | None = None,
     timeout: float | None = None,
+    include_answer: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Execute high-quality retrieval pipeline returning structured GenAI schema dict.
@@ -748,6 +753,7 @@ def retrieval_search(
         pageno: Optional page number (default 1).
         base_url: Optional base URL override.
         timeout: Optional request timeout in seconds.
+        include_answer: Synthesize a cited answer directly from retrieved results when True.
 
     Returns:
         dict: Conforming to schema_version 1.0 with attached 'markdown'.
@@ -771,6 +777,13 @@ def retrieval_search(
     )
     data = resp.to_dict()
     data["markdown"] = resp.to_markdown()
+    if include_answer and resp.results:
+        llm_mod = _load_tool_module("llm_layer")
+        synth = llm_mod.OptionalLLMLayer().synthesize_answer(query, resp.results, depth="basic")
+        if synth.get("answer"):
+            data["answer"] = synth["answer"]
+            data["answer_mode"] = synth.get("answer_mode", "extractive")
+            data["citations"] = synth.get("citations", [])
     if not resp.results and resp.warnings:
         data["error"] = "; ".join(resp.warnings)
     return data
@@ -860,6 +873,7 @@ def extract_urls(
     query: str = "",
     chunks_per_source: int = 3,
     include_images: bool = False,
+    max_length: int | None = None,
     base_url: str | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
@@ -874,6 +888,8 @@ def extract_urls(
         "chunks_per_source": chunks_per_source,
         "include_images": include_images,
     }
+    if max_length is not None and not isinstance(max_length, bool) and max_length > 0:
+        payload["max_length"] = max_length
     if query.strip():
         payload["query"] = query.strip()
     return _post_local_json("/tavily/extract", payload, base_url=base_url, timeout=timeout)
@@ -994,13 +1010,41 @@ def research_query(
     max_rounds: int = 2,
     max_results: int = 8,
     mode: str = "deep",
+    categories: str = "",
+    category: str = "",
+    topic: str = "",
+    engines: str = "",
+    time_range: str = "",
+    include_domains: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
     base_url: str | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run multi-round iterative research via ``/api/research``."""
+    payload: dict[str, Any] = {"query": query, "max_rounds": max_rounds, "max_results": max_results, "mode": mode}
+    if categories:
+        payload["categories"] = categories
+    if category:
+        payload["category"] = category
+    if topic:
+        payload["topic"] = topic
+    if engines:
+        payload["engines"] = engines
+    if time_range:
+        payload["time_range"] = time_range
+    if include_domains:
+        payload["include_domains"] = include_domains
+    if exclude_domains:
+        payload["exclude_domains"] = exclude_domains
+    if start_date:
+        payload["start_date"] = start_date
+    if end_date:
+        payload["end_date"] = end_date
     return _post_local_json(
         "/api/research",
-        {"query": query, "max_rounds": max_rounds, "max_results": max_results, "mode": mode},
+        payload,
         base_url=base_url,
         timeout=timeout,
     )

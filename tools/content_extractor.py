@@ -17,17 +17,22 @@ import contextlib
 import hashlib
 import importlib
 import io
+import ipaddress
 import json
 import os
 import re
+import socket
+import threading
+import time
 import unicodedata
 import urllib.parse
 import zlib
+from collections.abc import Callable, Generator
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from typing import Any
 
-from url_normalizer import is_safe_retrieval_url
+from url_normalizer import _is_ip_blocked, is_safe_retrieval_url
 
 try:
     import trafilatura
@@ -605,11 +610,138 @@ def looks_like_spa_shell(raw_html: str, extracted_text: str) -> bool:
     return any(marker in low for marker in spa_markers) and "<script" in low
 
 
+_PW_DNS_LOCAL = threading.local()
+_PW_ORIG_GETADDRINFO: Callable[..., list[Any]] = vars(socket).setdefault(
+    "_sxng_ce_original_getaddrinfo",
+    socket.getaddrinfo,
+)
+
+
+def _pw_pinned_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
+    pin = getattr(_PW_DNS_LOCAL, "pin", None)
+    if pin:
+        pin_host = str(pin.get("host") or "").strip("[]").rstrip(".").lower()
+        h_raw = host.decode("utf-8", errors="replace") if isinstance(host, (bytes, bytearray)) else str(host or "")
+        h_clean = h_raw.strip("[]").rstrip(".").lower()
+        if pin_host and h_clean == pin_host:
+            req_family = args[0] if args else kwargs.get("family", 0)
+            p_raw = port.decode("ascii", errors="replace") if isinstance(port, (bytes, bytearray)) else port
+            pin_port = int(pin["port"])
+            if p_raw in (None, pin_port, str(pin_port), "http", "https"):
+                out: list[Any] = []
+                for ip_str in pin["ips"]:
+                    ip_obj = ipaddress.ip_address(ip_str)
+                    ip_fam = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+                    if req_family in (0, ip_fam):
+                        sockaddr = (ip_str, pin_port, 0, 0) if ip_obj.version == 6 else (ip_str, pin_port)
+                        out.append((ip_fam, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr))
+                if out:
+                    return out
+                raise socket.gaierror(socket.EAI_NONAME, f"Address family mismatch for pinned host {pin_host}")
+    return _PW_ORIG_GETADDRINFO(host, port, *args, **kwargs)
+
+
+@contextlib.contextmanager
+def _pw_dns_pin(host: str, ips: list[str], port: int) -> Generator[None]:
+    prev_pin = getattr(_PW_DNS_LOCAL, "pin", None)
+    _PW_DNS_LOCAL.pin = {"host": host, "ips": ips, "port": port}
+    prev_gai = socket.getaddrinfo
+    socket.getaddrinfo = _pw_pinned_getaddrinfo
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = prev_gai
+        if prev_pin is None:
+            if hasattr(_PW_DNS_LOCAL, "pin"):
+                delattr(_PW_DNS_LOCAL, "pin")
+        else:
+            _PW_DNS_LOCAL.pin = prev_pin
+
+
+def _pinned_fetch_for_playwright(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    timeout_sec: float = 8.0,
+) -> tuple[int, dict[str, str], bytes] | None:
+    """Fetch a browser subresource via DNS-pinned httpx (prevents Chromium TOCTOU DNS rebinding)."""
+    try:
+        httpx_mod = importlib.import_module("httpx")
+    except ImportError:
+        return None
+
+    eff_method = method.upper()
+    if eff_method not in ("GET", "HEAD"):
+        return None
+
+    max_bytes = 5 * 1024 * 1024
+    deadline = time.monotonic() + max(1.0, float(timeout_sec))
+    current = url
+    req_headers = {
+        k: v
+        for k, v in (headers or {}).items()
+        if k.lower() not in ("host", "content-length", "connection", "transfer-encoding")
+    }
+
+    with httpx_mod.Client(
+        follow_redirects=False,
+        trust_env=False,
+        limits=httpx_mod.Limits(max_keepalive_connections=0, max_connections=16),
+    ) as client:
+        for _ in range(4):
+            rem = deadline - time.monotonic()
+            if rem <= 0 or not is_safe_retrieval_url(current, resolve_dns=True):
+                return None
+            parsed = urllib.parse.urlsplit(current)
+            host = (parsed.hostname or "").strip("[]").rstrip(".").lower()
+            if not host:
+                return None
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            try:
+                addr_info = _PW_ORIG_GETADDRINFO(host, port)
+            except (socket.gaierror, OSError):
+                return None
+            safe_ips: list[str] = []
+            for res in addr_info:
+                ip_raw = str(res[4][0])
+                if _is_ip_blocked(ip_raw):
+                    return None
+                if ip_raw not in safe_ips:
+                    safe_ips.append(ip_raw)
+            if not safe_ips:
+                return None
+
+            try:
+                with (
+                    _pw_dns_pin(host, safe_ips, port),
+                    client.stream(eff_method, current, headers=req_headers, timeout=rem) as resp,
+                ):
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location")
+                        if not loc:
+                            return None
+                        current = urllib.parse.urljoin(current, loc.strip())
+                        continue
+                    chunks: list[bytes] = []
+                    total = 0
+                    for ch in resp.iter_bytes():
+                        total += len(ch)
+                        if total > max_bytes or time.monotonic() > deadline:
+                            return None
+                        chunks.append(ch)
+                    return resp.status_code, dict(resp.headers), b"".join(chunks)
+            except (httpx_mod.HTTPError, OSError, ValueError):
+                return None
+    return None
+
+
 def render_js_page_if_needed(url: str, *, timeout_sec: float = 8.0) -> str:
     """Render a JS-heavy SPA page with Playwright if explicitly enabled and installed.
 
-    Every subresource request is intercepted and validated with ``is_safe_retrieval_url``
-    so SSRF protection applies across all browser-initiated requests too.
+    Every subresource request is fetched through DNS-pinned Python HTTP rather
+    than letting Chromium resolve DNS directly (mitigating TOCTOU DNS rebinding),
+    and WebSocket upgrades are blocked cleanly.
     """
     if not _env_truthy("SEARXNG_ENABLE_JS_RENDER", False):
         return ""
@@ -628,12 +760,27 @@ def render_js_page_if_needed(url: str, *, timeout_sec: float = 8.0) -> str:
                 try:
                     page = context.new_page()
 
+                    if hasattr(page, "route_websocket"):
+                        page.route_websocket("**/*", lambda ws: ws.close())
+
                     def _route_guard(route: Any) -> None:
                         req_url = str(getattr(route.request, "url", "") or "")
-                        if is_safe_retrieval_url(req_url, resolve_dns=True):
-                            route.continue_()
-                        else:
+                        req_method = str(getattr(route.request, "method", "GET") or "GET")
+                        req_headers = dict(getattr(route.request, "headers", {}) or {})
+                        if not is_safe_retrieval_url(req_url, resolve_dns=True):
                             route.abort()
+                            return
+                        fetched = _pinned_fetch_for_playwright(
+                            req_url,
+                            method=req_method,
+                            headers=req_headers,
+                            timeout_sec=timeout_sec,
+                        )
+                        if fetched is None:
+                            route.abort()
+                            return
+                        status_code, resp_headers, body_bytes = fetched
+                        route.fulfill(status=status_code, headers=resp_headers, body=body_bytes)
 
                     page.route("**/*", _route_guard)
                     page.goto(url, wait_until="networkidle", timeout=int(max(1000, timeout_sec * 1000)))

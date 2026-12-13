@@ -560,6 +560,19 @@ class TestPatchEnginesFastLoad(unittest.TestCase):
         self.assertNotEqual(result, "ALREADY_APPLIED")
         self.assertIn("sxng-fast-engine-load-v1", result)
         self.assertIn("engine_data.get('inactive') is True", result)
+        self.assertIn("(engine_data.get('categories') or ())", result)
+
+    def test_null_categories_does_not_raise_type_error(self):
+        content = self._sample_content(already_applied=False)
+        patched = self.fn(content, "engines/__init__.py")
+        self.assertNotIn("engine_data.get('categories', [])", patched)
+        legacy = patched.replace("(engine_data.get('categories') or ())", "engine_data.get('categories', [])")
+        upgraded = self.fn(legacy, "engines/__init__.py")
+        self.assertIn("(engine_data.get('categories') or ())", upgraded)
+
+        # Evaluate compiled expression behavior with categories=None
+        engine_data = {"categories": None}
+        self.assertFalse("onions" in (engine_data.get("categories") or ()))
 
 
 class TestPatchSettingsYml(unittest.TestCase):
@@ -593,6 +606,28 @@ class TestPatchSettingsYml(unittest.TestCase):
 
         content_minimal = "general:\n  debug: false\n"
         self.assertEqual(self.cfg_fn(content_minimal, "config/settings.yml"), "ALREADY_APPLIED")
+
+    def test_config_settings_updates_remaining_legacy_keys_when_captcha_already_reduced(self):
+        # ISSUE-02 regression: SearxEngineCaptcha: 900 must not skip remaining legacy keys
+        mixed = (
+            "search:\n"
+            "  suspended_times:\n"
+            "    SearxEngineCaptcha: 900\n"
+            "    SearxEngineAccessDenied: 86400\n"
+            "    SearxEngineTooManyRequests: 3600\n"
+            "    cf_SearxEngineCaptcha: 1296000\n"
+            "    cf_SearxEngineAccessDenied: 86400\n"
+            "    recaptcha_SearxEngineCaptcha: 604800\n"
+        )
+        res = self.cfg_fn(mixed, "config/settings.yml")
+        self.assertNotEqual(res, "ALREADY_APPLIED")
+        self.assertIn("SearxEngineCaptcha: 900", res)
+        self.assertIn("SearxEngineAccessDenied: 900", res)
+        self.assertIn("SearxEngineTooManyRequests: 600", res)
+        self.assertIn("cf_SearxEngineCaptcha: 3600", res)
+        self.assertIn("cf_SearxEngineAccessDenied: 1800", res)
+        self.assertIn("recaptcha_SearxEngineCaptcha: 3600", res)
+        self.assertEqual(self.cfg_fn(res, "config/settings.yml"), "ALREADY_APPLIED")
 
 
 class TestPatchWebappJsonHandler(unittest.TestCase):
@@ -737,6 +772,7 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
             "_wildcard_prefix_blocked\n"
             "_hop_timeout\n"
             "isascii\n"
+            "return True  # fail-closed on DNS resolution failure\n"
         )
         self.assertEqual(self.fn(content, "webapp.py"), "ALREADY_APPLIED")
 
@@ -2727,9 +2763,33 @@ class TestAiWebuiPatches(unittest.TestCase):
         )
         patched = apply_patches.patch_simple_base_ai_webui(sample, "base.html")
         self.assertIn('class="link_on_top_ai"', patched)
-        self.assertIn('href="/ai/embed.css"', patched)
-        self.assertIn('src="/ai/embed.js"', patched)
+        self.assertIn("href=\"{{ url_for('index') }}ai/embed.css\"", patched)
+        self.assertIn("src=\"{{ url_for('index') }}ai/embed.js\"", patched)
+        self.assertIn("data-base-url=\"{{ url_for('index') }}\"", patched)
         self.assertEqual(apply_patches.patch_simple_base_ai_webui(patched, "base.html"), "ALREADY_APPLIED")
+
+        if flask is not None:
+            from flask import Flask, render_template_string
+
+            app = Flask(__name__)
+
+            @app.route("/")
+            def index() -> str:
+                return ""
+
+            with app.request_context(
+                {
+                    "REQUEST_METHOD": "GET",
+                    "PATH_INFO": "/",
+                    "SCRIPT_NAME": "/searxng",
+                    "SERVER_NAME": "localhost",
+                    "SERVER_PORT": "80",
+                    "wsgi.url_scheme": "http",
+                }
+            ):
+                rendered = render_template_string(patched)
+                self.assertIn('href="/searxng/ai/embed.css"', rendered)
+                self.assertIn('src="/searxng/ai/embed.js"', rendered)
 
     def test_patch_simple_index_ai_webui_injects_and_is_idempotent(self):
         sample = (
@@ -3386,31 +3446,33 @@ class TestPatchCache(unittest.TestCase):
         self.assertTrue(any("apply-patches.py" in k for k in fp))
 
     def test_cache_validity_roundtrip(self):
-        # Save cache and verify it's valid
-        apply_patches.save_patch_cache()
-        self.assertTrue(apply_patches.is_patch_cache_valid())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cache = os.path.join(tmpdir, ".patches_cache.json")
+            with mock.patch.object(apply_patches, "CACHE_FILE", tmp_cache):
+                apply_patches.save_patch_cache()
+                self.assertTrue(apply_patches.is_patch_cache_valid())
 
     def test_cache_invalidated_on_tamper(self):
-        apply_patches.save_patch_cache()
-        self.assertTrue(apply_patches.is_patch_cache_valid())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cache = os.path.join(tmpdir, ".patches_cache.json")
+            with mock.patch.object(apply_patches, "CACHE_FILE", tmp_cache):
+                apply_patches.save_patch_cache()
+                self.assertTrue(apply_patches.is_patch_cache_valid())
 
-        # Temporarily tamper with cache file
-        with open(apply_patches.CACHE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+                with open(tmp_cache, "r", encoding="utf-8") as f:
+                    data = json.load(f)
 
-        orig_files = data.get("files", {})
-        # Fake a modified mtime
-        if orig_files:
-            first_key = next(iter(orig_files))
-            data["files"][first_key]["size"] = orig_files[first_key]["size"] + 9999
-            with open(apply_patches.CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f)
+                orig_files = data.get("files", {})
+                if orig_files:
+                    first_key = next(iter(orig_files))
+                    data["files"][first_key]["size"] = orig_files[first_key]["size"] + 9999
+                    with open(tmp_cache, "w", encoding="utf-8") as f:
+                        json.dump(data, f)
 
-            self.assertFalse(apply_patches.is_patch_cache_valid())
+                    self.assertFalse(apply_patches.is_patch_cache_valid())
 
-        # Restore valid cache
-        apply_patches.save_patch_cache()
-        self.assertTrue(apply_patches.is_patch_cache_valid())
+                apply_patches.save_patch_cache()
+                self.assertTrue(apply_patches.is_patch_cache_valid())
 
 
 class TestPatchDiagnosticsAndResilience(unittest.TestCase):
@@ -3657,29 +3719,44 @@ class TestPatchDiagnosticsAndResilience(unittest.TestCase):
             )
         ]
 
-        # 1. Non-critical failure without --strict returns 2
-        with (
-            mock.patch.object(apply_patches, "PATCH_SPECS", mock_spec_optional_fail),
-            mock.patch("sys.argv", ["apply-patches.py", "--check"]),
-        ):
-            exit_code = apply_patches.main()
-            self.assertEqual(exit_code, 2)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            isolated_report = os.path.join(tmpdir, "report.json")
+            with mock.patch.object(apply_patches, "REPORT_FILE", isolated_report):
+                # 1. Non-critical failure without --strict returns 2
+                with (
+                    mock.patch.object(apply_patches, "PATCH_SPECS", mock_spec_optional_fail),
+                    mock.patch("sys.argv", ["apply-patches.py", "--check"]),
+                ):
+                    exit_code = apply_patches.main()
+                    self.assertEqual(exit_code, 2)
+                self.assertFalse(os.path.exists(isolated_report), "--check must not write REPORT_FILE automatically")
 
-        # 2. Non-critical failure with --strict returns 1
-        with (
-            mock.patch.object(apply_patches, "PATCH_SPECS", mock_spec_optional_fail),
-            mock.patch("sys.argv", ["apply-patches.py", "--check", "--strict"]),
-        ):
-            exit_code = apply_patches.main()
-            self.assertEqual(exit_code, 1)
+                # 2. Non-critical failure with --strict returns 1
+                with (
+                    mock.patch.object(apply_patches, "PATCH_SPECS", mock_spec_optional_fail),
+                    mock.patch("sys.argv", ["apply-patches.py", "--check", "--strict"]),
+                ):
+                    exit_code = apply_patches.main()
+                    self.assertEqual(exit_code, 1)
 
-        # 3. Critical failure returns 1
-        with (
-            mock.patch.object(apply_patches, "PATCH_SPECS", mock_spec_critical_fail),
-            mock.patch("sys.argv", ["apply-patches.py", "--check"]),
-        ):
-            exit_code = apply_patches.main()
-            self.assertEqual(exit_code, 1)
+                # 3. Critical failure returns 1
+                with (
+                    mock.patch.object(apply_patches, "PATCH_SPECS", mock_spec_critical_fail),
+                    mock.patch("sys.argv", ["apply-patches.py", "--check"]),
+                ):
+                    exit_code = apply_patches.main()
+                    self.assertEqual(exit_code, 1)
+
+    def test_patch_limiter_windows_path_and_idempotency(self):
+        sample = (
+            "def get_cfg():\n"
+            "    if CFG is None:\n"
+            '        cfg_file = (settings_loader.get_user_cfg_folder() or Path("/etc/searxng")) / "limiter.toml"\n'
+            "        return cfg_file\n"
+        )
+        patched = apply_patches.patch_limiter_windows_path(sample, "limiter.py")
+        self.assertIn("_repo_limiter = _resolved_file.parents[4] / 'config' / 'limiter.toml'", patched)
+        self.assertEqual(apply_patches.patch_limiter_windows_path(patched, "limiter.py"), "ALREADY_APPLIED")
 
     def test_patch_preferences_validation(self):
         sample = (
@@ -3880,17 +3957,16 @@ class TestPatchHardeningM2(unittest.TestCase):
 
     def test_cli_report_path_valid_accepted(self):
         """F2.3: Verify CLI --report within REPO_ROOT is accepted without error."""
-        valid_report = os.path.join(apply_patches.REPO_ROOT, ".test_m2_report.json")
-        try:
-            with mock.patch("sys.argv", ["apply-patches.py", "--check", "--report", valid_report]):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_repo = os.path.abspath(tmpdir)
+            valid_report = os.path.join(tmp_repo, ".test_m2_report.json")
+            with (
+                mock.patch.object(apply_patches, "REPO_ROOT", tmp_repo),
+                mock.patch("sys.argv", ["apply-patches.py", "--check", "--report", valid_report]),
+            ):
                 exit_code = apply_patches.main()
                 self.assertEqual(exit_code, 0)
-        finally:
-            if os.path.exists(valid_report):
-                try:
-                    os.remove(valid_report)
-                except OSError:
-                    pass
+            self.assertTrue(os.path.exists(valid_report))
 
     def test_ensure_secret_key_mkstemp_usage(self):
         """F2.4 & F2.5: Verify ensure-secret-key uses tempfile.mkstemp rather than static .tmp."""
@@ -4675,6 +4751,105 @@ class TestPatchIdempotencyContract(unittest.TestCase):
             with self.subTest(patch=func_name):
                 doc = getattr(apply_patches, func_name).__doc__ or ""
                 self.assertTrue(doc.strip(), f"{func_name} lost its docstring")
+
+
+class TestPhase3PatchSafety(unittest.TestCase):
+    """Phase 3 regressions: DNS fail-closed on scrape and quoted/sanitized CSV filename."""
+
+    def test_is_blocked_scrape_host_fails_closed_on_dns_error(self) -> None:
+        import ipaddress
+        import re as re_mod
+        import socket
+
+        content = "import warnings\nfrom flask import Flask\n\n@app.route('/search')\ndef search():\n    pass\n"
+        patched = apply_patches.patch_webapp_scrape_route(content, "webapp.py")
+        helpers_code = re_mod.search(
+            r"(def _is_reserved_scrape_host\(host\):.*?)(?=@app\.route\('/scrape')", patched, re_mod.DOTALL
+        )
+        self.assertIsNotNone(helpers_code)
+        assert helpers_code is not None
+
+        mock_socket = types.SimpleNamespace(
+            AF_INET=socket.AF_INET,
+            AF_INET6=socket.AF_INET6,
+            SOCK_STREAM=socket.SOCK_STREAM,
+            IPPROTO_TCP=socket.IPPROTO_TCP,
+            gaierror=socket.gaierror,
+            inet_aton=socket.inet_aton,
+            getaddrinfo=mock.MagicMock(side_effect=socket.gaierror("DNS failure")),
+        )
+        ns: dict[str, Any] = {
+            "chr": chr,
+            "idna": __import__("idna"),
+            "ipaddress": ipaddress,
+            "socket": mock_socket,
+            "_RESERVED_TLDS": (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".arpa"),
+        }
+        exec(helpers_code.group(1), ns)  # noqa: S102
+        self.assertTrue(ns["_is_blocked_scrape_host"]("unresolvable.example.org", resolve_dns=True))
+        self.assertFalse(ns["_is_blocked_scrape_host"]("unresolvable.example.org", resolve_dns=False))
+
+    def test_csv_content_disposition_sanitized_and_quoted(self) -> None:
+        content = (
+            "import sys\n"
+            "import warnings\n"
+            "import re\n"
+            "def index_error(output_format, err):\n"
+            "    if output_format == 'json':\n"
+            "        return err\n"
+            "    if output_format == 'json':\n"
+            "        response = webutils.get_json_response\n"
+            "    cont_disp = 'attachment;Filename=searx_-_{0}.csv'.format(search_query.query)\n"
+        )
+        res = apply_patches.patch_webapp_json_handler(content, "webapp.py")
+        self.assertIn("cont_disp = 'attachment; filename=\"searx_-_{0}.csv\"'.format(_safe_csv_q)", res)
+        self.assertNotIn("attachment;Filename=searx_-_{0}.csv", res)
+        self.assertEqual(apply_patches.patch_webapp_json_handler(res, "webapp.py"), "ALREADY_APPLIED")
+
+    def test_google_and_sogou_captcha_attach_response_for_retry_after(self) -> None:
+        class _ExcCaptcha(Exception):
+            pass
+
+        class _FakeResp:
+            def __init__(self, headers: dict[str, str]) -> None:
+                self.status_code = 302
+                self.headers = headers
+                self.text = ""
+                self.next_request = None
+
+        google_src = (
+            "def detect_google_sorry(resp):\n"
+            "    if resp.status_code == 302:\n"
+            "        raise SearxEngineCaptchaException()\n\n"
+            '    if len(resp.text) < 2000 and "/sorry/" in resp.text:\n'
+            "        raise SearxEngineCaptchaException()\n"
+        )
+        g_patched = apply_patches.patch_google_captcha(google_src, "google.py")
+        self.assertEqual(apply_patches.patch_google_captcha(g_patched, "google.py"), "ALREADY_APPLIED")
+        g_ns: dict[str, Any] = {"SearxEngineCaptchaException": _ExcCaptcha}
+        exec(g_patched, g_ns)  # noqa: S102
+        r_g = _FakeResp({"Location": "https://sorry.google.com/sorry", "Retry-After": "45"})
+        with self.assertRaises(_ExcCaptcha) as g_ctx:
+            g_ns["detect_google_sorry"](r_g)
+        self.assertIs(getattr(g_ctx.exception, "response", None), r_g)
+
+        sogou_src = (
+            "def response(resp):\n"
+            "    if (\n"
+            "        resp.status_code == 302\n"
+            "        and resp.next_request is not None\n"
+            '        and str(resp.next_request.url).startswith("http://www.sogou.com/antispider")\n'
+            "    ):\n"
+            "        raise SearxEngineCaptchaException()\n"
+        )
+        s_patched = apply_patches.patch_sogou_captcha(sogou_src, "sogou.py")
+        self.assertEqual(apply_patches.patch_sogou_captcha(s_patched, "sogou.py"), "ALREADY_APPLIED")
+        s_ns: dict[str, Any] = {"SearxEngineCaptchaException": _ExcCaptcha}
+        exec(s_patched, s_ns)  # noqa: S102
+        r_s = _FakeResp({"Location": "https://www.sogou.com/antispider/verify", "Retry-After": "90"})
+        with self.assertRaises(_ExcCaptcha) as s_ctx:
+            s_ns["response"](r_s)
+        self.assertIs(getattr(s_ctx.exception, "response", None), r_s)
 
 
 if __name__ == "__main__":
