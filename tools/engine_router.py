@@ -9,6 +9,7 @@ Maps Tavily ``topic``, Exa ``category``, and classified query ``intent`` into:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from url_normalizer import extract_domain
@@ -201,6 +202,10 @@ _VERTICAL_SPECS: dict[str, VerticalRoute] = {
 }
 
 
+_ACADEMIC_ASCII_RE = re.compile(r"\b(?:arxiv|papers?|citations?)\b|doi:", re.IGNORECASE)
+_FINANCE_ASCII_RE = re.compile(r"\b(?:10-[kq]|earnings|sec\s+filing)\b", re.IGNORECASE)
+
+
 def resolve_vertical_route(
     *,
     intent: str = "",
@@ -218,9 +223,9 @@ def resolve_vertical_route(
         vertical = _EXA_CATEGORY_MAP[cat_norm]
     elif top_norm in _TOPIC_MAP:
         vertical = _TOPIC_MAP[top_norm]
-    elif any(k in q_low for k in ("arxiv", "paper", "論文", "citation", "doi:")):
+    elif "論文" in q_low or bool(_ACADEMIC_ASCII_RE.search(q_low)):
         vertical = "academic"
-    elif any(k in q_low for k in ("10-k", "10-q", "earnings", "決算", "有価証券報告書", "sec filing")):
+    elif any(k in q_low for k in ("決算", "有価証券報告書")) or bool(_FINANCE_ASCII_RE.search(q_low)):
         vertical = "finance"
     else:
         vertical = _INTENT_MAP.get((intent or "").strip().lower(), "general")

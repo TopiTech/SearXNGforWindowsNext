@@ -611,9 +611,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if args.as_json:
         _print_json(res)
     else:
-        blocks = [f"## {r.get('url')}\n\n{r.get('raw_content', '')}" for r in res.get("results") or []]
+        results = res.get("results") or []
+        failed = res.get("failed_results") or []
+        blocks = [f"## {r.get('url')}\n\n{r.get('raw_content', '')}" for r in results]
+        if failed:
+            fail_lines = [
+                f"- {f.get('url') or '(unknown)'}: {f.get('error') or 'extraction failed'}"
+                for f in failed
+                if isinstance(f, dict)
+            ]
+            if fail_lines:
+                blocks.append("## Failed URLs\n" + "\n".join(fail_lines))
         _print_output("\n\n---\n\n".join(blocks) if blocks else f"Error: {res.get('error', 'No content')}")
-    return 1 if res.get("error") else 0
+    if res.get("error"):
+        return 1
+    if not (res.get("results") or []) and (res.get("failed_results") or []):
+        return 1
+    return 0
 
 
 def cmd_crawl(args: argparse.Namespace) -> int:
@@ -627,6 +641,8 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     )
     if args.as_json:
         _print_json(res)
+    elif res.get("error"):
+        _print_output(f"Error: {res['error']}")
     else:
         rows = res.get("results") or []
         blocks = [f"### {r.get('url')}\n\n{str(r.get('raw_content') or '')[:1500]}" for r in rows]
@@ -645,6 +661,8 @@ def cmd_map(args: argparse.Namespace) -> int:
     )
     if args.as_json:
         _print_json(res)
+    elif res.get("error"):
+        _print_output(f"Error: {res['error']}")
     else:
         urls_found = res.get("results") or []
         _print_output(f"## Site Map: {args.url} ({len(urls_found)} URLs)\n" + "\n".join(f"- {u}" for u in urls_found))
@@ -661,6 +679,8 @@ def cmd_similar(args: argparse.Namespace) -> int:
     )
     if args.as_json:
         _print_json(res)
+    elif res.get("error"):
+        _print_output(f"Error: {res['error']}")
     else:
         rows = res.get("results") or []
         _print_output("\n".join(f"- [{r.get('title') or r.get('url')}]({r.get('url')})" for r in rows) or "No results.")
@@ -677,6 +697,8 @@ def cmd_answer(args: argparse.Namespace) -> int:
     )
     if args.as_json:
         _print_json(res)
+    elif res.get("error"):
+        _print_output(f"Error: {res['error']}")
     else:
         _print_output(
             f"{res.get('answer', '')}\n\nSources:\n"
@@ -695,6 +717,8 @@ def cmd_research(args: argparse.Namespace) -> int:
     )
     if args.as_json:
         _print_json(res)
+    elif res.get("error"):
+        _print_output(f"Error: {res['error']}")
     else:
         _print_output(
             f"## Research: {args.query}\n\n{res.get('report', '')}\n\nSources:\n"

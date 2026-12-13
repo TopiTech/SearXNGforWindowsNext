@@ -301,6 +301,17 @@ def _compute_fingerprints() -> dict[str, dict[str, int]]:
             st = os.stat(p)
             rel_p = _safe_relpath(p, REPO_ROOT)
             fp[rel_p] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
+    engines_dir = os.path.join(SITE_PACKAGES, "searx", "engines")
+    if os.path.isdir(engines_dir):
+        try:
+            entries = sorted(e.name for e in os.scandir(engines_dir) if e.name.endswith(".py") or e.is_dir())
+            dir_st = os.stat(engines_dir)
+            fp[_safe_relpath(engines_dir, REPO_ROOT)] = {
+                "mtime_ns": dir_st.st_mtime_ns,
+                "size": len(entries),
+            }
+        except OSError:
+            pass
     return fp
 
 
@@ -962,7 +973,8 @@ def patch_simple_search_accessibility(content, path):
 def patch_preferences_accessibility(content, path):
     """Give the preferences hash input field an accessible, localized name."""
     setattr(patch_preferences_accessibility, "_noop_when_unchanged", True)  # noqa: B010
-    if 'id="pref-hash-input"' in content and "aria-label=" in content:
+    tag_m = re.search(r'<input\b[^>]*\bid=["\']pref-hash-input["\'][^>]*>', content)
+    if tag_m and "aria-label=" in tag_m.group(0):
         return "ALREADY_APPLIED"
     if 'id="pref-hash-input"' not in content:
         return content
@@ -1114,9 +1126,13 @@ def patch_webadapter_categories(content, path):
 # --- Patch 3g: webapp.py (tab categories in Preferences & safe pre_request) ---
 def patch_webapp_preferences_validation(content, path):
     """Ensure webapp.py includes categories_as_tabs in Preferences choices and catches ValidationException."""
+    old_cookie_try = "    try:\n        preferences.parse_dict(sxng_request.cookies)\n\n    except Exception as e:"
+    old_form_try = "        else:\n            preferences.parse_dict(sxng_request.form)\n    except Exception as e:"
     if (
         "all_categories = sorted(set(list(categories.keys()) + list(settings.get('categories_as_tabs', {}).keys())))"
         in content
+        and old_cookie_try not in content
+        and old_form_try not in content
     ):
         return "ALREADY_APPLIED"
 
@@ -1131,7 +1147,6 @@ def patch_webapp_preferences_validation(content, path):
         content = content.replace(old_pref_init, new_pref_init, 1)
 
     # Catch ValidationException in pre_request cookies and form
-    old_cookie_try = "    try:\n        preferences.parse_dict(sxng_request.cookies)\n\n    except Exception as e:"
     new_cookie_try = (
         "    try:\n"
         "        preferences.parse_dict(sxng_request.cookies)\n"
@@ -1142,7 +1157,6 @@ def patch_webapp_preferences_validation(content, path):
     if old_cookie_try in content:
         content = content.replace(old_cookie_try, new_cookie_try, 1)
 
-    old_form_try = "        else:\n            preferences.parse_dict(sxng_request.form)\n    except Exception as e:"
     new_form_try = (
         "        else:\n"
         "            preferences.parse_dict(sxng_request.form)\n"
@@ -1317,9 +1331,24 @@ def patch_webapp_scrape_route(content, path):
     ):
         return "ALREADY_APPLIED"
 
-    # 1. Add imports at module level (ensure re, html, httpx, idna, math, time, and urllib are present)
-    for mod in ("re", "html", "httpx", "idna", "math", "time", "urllib"):
-        if f"import {mod}" not in content:
+    # 1. Clean ALL previous helper blocks and scrape routes completely before checking imports
+    content = _strip_repeated_blocks(
+        content,
+        r"(?s)\n?# --- GenAI Scrape Helpers ---.*?\n# --- End GenAI Scrape ---\n?",
+        "\n",
+    )
+    content = _strip_repeated_blocks(
+        content,
+        r"(?s)\n# --- GenAI Scrape Helpers ---.*?(?=\n@app\.route|\n# --- GenAI Scrape Helpers ---|\Z)",
+    )
+    content = _strip_repeated_blocks(
+        content,
+        r'(?s)\n@app\.route\(\s*[\'"]/scrape[\'"].*?(?=\n# --- GenAI Next WebUI Integration ---|\n# --- End GenAI Scrape ---|\n@app\.route|\Z)',
+    )
+
+    # 2. Add imports at module level using line-anchored word-boundary checks
+    for mod in ("re", "html", "httpx", "idna", "math", "time", "urllib", "urllib.parse"):
+        if not re.search(rf"(?m)^import\s+{re.escape(mod)}(?:\s|$|#|,)", content):
             content, count = re.subn(r"(import warnings\n)", f"import {mod}\n" + r"\1", content, count=1)
             if count == 0:
                 content, count = re.subn(
@@ -1327,7 +1356,7 @@ def patch_webapp_scrape_route(content, path):
                 )
             if count == 0:
                 raise RuntimeError(f"Patch failed for {path}: Could not find import anchor for {mod}.")
-    if "import trafilatura" not in content:
+    if not re.search(r"(?m)^import\s+trafilatura(?:\s|$|#|,)", content):
         content, count = re.subn(
             r"(import flask\b|from flask import\b)",
             r"import trafilatura\nimport socket\nimport contextlib\nimport threading\n\1",
@@ -1346,7 +1375,7 @@ def patch_webapp_scrape_route(content, path):
     else:
         # ensure socket, contextlib, and threading exist
         for mod in ("socket", "contextlib", "threading"):
-            if f"import {mod}" not in content:
+            if not re.search(rf"(?m)^import\s+{re.escape(mod)}(?:\s|$|#|,)", content):
                 content, count = re.subn(r"(import trafilatura\n)", r"\1" + f"import {mod}\n", content)
                 if count == 0:
                     content, count = re.subn(
@@ -1354,21 +1383,6 @@ def patch_webapp_scrape_route(content, path):
                     )
                 if count == 0:
                     raise RuntimeError(f"Patch failed for {path}: Could not find import anchor for {mod}.")
-
-    # 2. Clean ALL previous helper blocks and scrape routes completely (idempotency & duplicate removal)
-    content = _strip_repeated_blocks(
-        content,
-        r"(?s)\n?# --- GenAI Scrape Helpers ---.*?\n# --- End GenAI Scrape ---\n?",
-        "\n",
-    )
-    content = _strip_repeated_blocks(
-        content,
-        r"(?s)\n# --- GenAI Scrape Helpers ---.*?(?=\n@app\.route|\n# --- GenAI Scrape Helpers ---|\Z)",
-    )
-    content = _strip_repeated_blocks(
-        content,
-        r'(?s)\n@app\.route\(\s*[\'"]/scrape[\'"].*?(?=\n# --- GenAI Next WebUI Integration ---|\n# --- End GenAI Scrape ---|\n@app\.route|\Z)',
-    )
 
     # 3. Inject global client holder and pinned_dns context manager before scrape route
     # Also define the new route
@@ -1451,12 +1465,19 @@ _SCRAPE_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 
 
 def _read_scrape_response(response, max_duration=15.0):
-    raw_dur = os.environ.get('SEARXNG_SCRAPE_MAX_DURATION', max_duration)
-    if not isinstance(raw_dur, bool):
+    raw_env = os.environ.get('SEARXNG_SCRAPE_MAX_DURATION')
+    if raw_env is not None and not isinstance(raw_env, bool):
         try:
-            env_dur = float(raw_dur)
+            env_dur = float(raw_env)
             if math.isfinite(env_dur) and env_dur > 0:
-                max_duration = env_dur
+                if max_duration == 15.0:
+                    max_duration = env_dur
+                elif not isinstance(max_duration, bool):
+                    arg_dur = float(max_duration)
+                    if math.isfinite(arg_dur) and arg_dur > 0:
+                        max_duration = min(arg_dur, env_dur)
+                    else:
+                        max_duration = env_dur
         except (ValueError, TypeError, OverflowError):
             pass
 
@@ -1572,6 +1593,8 @@ def _safe_getaddrinfo(h, p, *args, **kwargs):
                 raise socket.gaierror(socket.EAI_NONAME, f'Address family not supported for pinned host {pin_host}')
             else:
                 raise socket.gaierror(socket.EAI_NONAME, f'Port mismatch for pinned host {pin_host}: {p} != {pin_port}')
+        else:
+            raise socket.gaierror(socket.EAI_NONAME, f'Unpinned host resolution blocked during DNS pin: {h}')
     return _original_getaddrinfo(h, p, *args, **kwargs)
 
 socket.getaddrinfo = _safe_getaddrinfo
@@ -1662,19 +1685,31 @@ def _is_reserved_scrape_host(host):
                     continue
                 p_idx = 0
                 while p_idx < len(parts):
-                    matched_span = False
-                    for seg_len in range(4, 1, -1):
-                        sub = parts[p_idx : p_idx + seg_len]
-                        if len(sub) == seg_len and all(ipv4_part.fullmatch(p) for p in sub):
-                            ip_v4 = _parse_v4('.'.join(sub))
+                    if not ipv4_part.fullmatch(parts[p_idx]):
+                        p_idx += 1
+                        continue
+                    p_end = p_idx
+                    while p_end < len(parts) and ipv4_part.fullmatch(parts[p_end]):
+                        p_end += 1
+                    run_len = p_end - p_idx
+                    if run_len >= 4:
+                        for w_start in range(p_idx, p_end - 3):
+                            ip_v4 = _parse_v4('.'.join(parts[w_start : w_start + 4]))
                             if ip_v4 is None or _is_ip_blocked(ip_v4):
                                 return True
                             matched_any = True
-                            p_idx += seg_len
-                            matched_span = True
-                            break
-                    if not matched_span:
-                        p_idx += 1
+                        rem = run_len % 4
+                        if rem in (2, 3):
+                            ip_v4 = _parse_v4('.'.join(parts[p_end - rem : p_end]))
+                            if ip_v4 is None or _is_ip_blocked(ip_v4):
+                                return True
+                            matched_any = True
+                    elif run_len in (2, 3):
+                        ip_v4 = _parse_v4('.'.join(parts[p_idx:p_end]))
+                        if ip_v4 is None or _is_ip_blocked(ip_v4):
+                            return True
+                        matched_any = True
+                    p_idx = p_end
                 for sub_p in parts:
                     if hex8_pat.fullmatch(sub_p):
                         if _is_ip_blocked(ipaddress.IPv4Address(int(sub_p, 16))):
@@ -1693,23 +1728,21 @@ def _is_reserved_scrape_host(host):
                 run_end = i
                 while run_end < len(labels) and ipv4_part.fullmatch(labels[run_end]):
                     run_end += 1
-                j = i
-                while j < run_end:
-                    span_len = run_end - j
-                    if span_len >= 4:
-                        ip_v4 = _parse_v4('.'.join(labels[j : j + 4]))
+                run_len = run_end - i
+                if run_len >= 4:
+                    for w_start in range(i, run_end - 3):
+                        ip_v4 = _parse_v4('.'.join(labels[w_start : w_start + 4]))
                         if ip_v4 is None or _is_ip_blocked(ip_v4):
                             return True
                         matched_any = True
-                        j += 4
-                    elif span_len in (2, 3):
-                        ip_v4 = _parse_v4('.'.join(labels[j:run_end]))
+                    rem = run_len % 4
+                    if rem in (2, 3):
+                        ip_v4 = _parse_v4('.'.join(labels[run_end - rem : run_end]))
                         if ip_v4 is None or _is_ip_blocked(ip_v4):
                             return True
                         matched_any = True
-                        j = run_end
-                    else:
-                        tok = labels[j]
+                    elif rem == 1:
+                        tok = labels[run_end - 1]
                         if tok.lower().startswith(('0x', '0o', '0b')) or (tok.isascii() and tok.isdigit()):
                             try:
                                 ip_int_val = int(tok, 0)
@@ -1724,7 +1757,27 @@ def _is_reserved_scrape_host(host):
                                 if ip_v4 is None or _is_ip_blocked(ip_v4):
                                     return True
                                 matched_any = True
-                        j += 1
+                elif run_len in (2, 3):
+                    ip_v4 = _parse_v4('.'.join(labels[i:run_end]))
+                    if ip_v4 is None or _is_ip_blocked(ip_v4):
+                        return True
+                    matched_any = True
+                else:
+                    tok = labels[i]
+                    if tok.lower().startswith(('0x', '0o', '0b')) or (tok.isascii() and tok.isdigit()):
+                        try:
+                            ip_int_val = int(tok, 0)
+                        except ValueError:
+                            ip_int_val = None
+                        if ip_int_val is not None and 0 <= ip_int_val <= 0xFFFFFFFF:
+                            if _is_ip_blocked(ipaddress.IPv4Address(ip_int_val)):
+                                return True
+                            matched_any = True
+                        else:
+                            ip_v4 = _parse_v4(tok)
+                            if ip_v4 is None or _is_ip_blocked(ip_v4):
+                                return True
+                            matched_any = True
                 i = run_end
                 continue
             if hex8_pat.fullmatch(label):
@@ -2111,7 +2164,10 @@ def scrape():
                     location = response.headers.get('location')
                     if not location or not location.strip():
                         raise RuntimeError(f'Redirect without Location header (status {response.status_code})')
-                    current_url = urllib.parse.urljoin(safe_url, location.strip())
+                    try:
+                        current_url = urllib.parse.urljoin(safe_url, location.strip())
+                    except ValueError as exc:
+                        raise _ScrapeBlockedError(f'Invalid redirect URL: {exc}') from exc
         else:
             raise RuntimeError('Too many redirects')
 
@@ -2821,7 +2877,8 @@ def patch_simple_index_ai_webui(content, path):
     new_home_bar = (
         '    <div class="sxng-ai-home-bar" role="region" aria-label="AI Search Actions">\n'
         '        <button type="button" class="sxng-ai-btn sxng-ai-btn-primary" id="sxng-home-deep-btn" '
-        "onclick=\"var q=document.getElementById('q');window.location.href={{ (url_for('index') ~ 'ai')|tojson }}+(q&&q.value.trim()?'?q='+encodeURIComponent(q.value.trim()):'');\">"
+        "data-ai-url=\"{{ url_for('index') }}ai\" "
+        "onclick=\"var q=document.getElementById('q');window.location.href=this.dataset.aiUrl+(q&&q.value.trim()?'?q='+encodeURIComponent(q.value.trim()):'');\">"
         "⚡ AI Search &amp; Scrape Studio</button>\n"
         '        <a href="{{ url_for(\'index\') }}ai?mode=agent" class="sxng-ai-btn">🤖 Agent &amp; MCP Hub</a>\n'
         '        <script>(function(){var p=window.location.pathname;if(!window.__AI_STUDIO_LOADED__&&/\\/index\\.html$/i.test(p)){window.location.replace(p.replace(/index\\.html$/i,"")+(window.location.search||""));}})();</script>\n'

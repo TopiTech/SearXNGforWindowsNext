@@ -168,6 +168,7 @@ class RetrievalCache:
                     last_accessed REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_search_expires ON search_cache(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_search_accessed ON search_cache(last_accessed);
 
                 CREATE TABLE IF NOT EXISTS page_cache (
                     url_key TEXT PRIMARY KEY,
@@ -185,6 +186,7 @@ class RetrievalCache:
                     last_accessed REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_page_expires ON page_cache(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_page_accessed ON page_cache(last_accessed);
 
                 CREATE TABLE IF NOT EXISTS engine_stats (
                     engine TEXT PRIMARY KEY,
@@ -251,6 +253,9 @@ class RetrievalCache:
 
         now = time.time()
         with self._lock:
+            if self._conn is None:
+                self._bump("_misses_search")
+                return None
             try:
                 row = self._conn.execute(
                     "SELECT payload_json, created_at, expires_at FROM search_cache WHERE cache_key = ?",
@@ -311,6 +316,8 @@ class RetrievalCache:
             return
 
         with self._lock:
+            if self._conn is None:
+                return
             try:
                 self._flush_pending_touches("search_cache")
                 self._conn.execute(
@@ -325,7 +332,8 @@ class RetrievalCache:
                 self._evict_if_needed("search_cache", self.max_search_entries)
                 self._conn.commit()
             except sqlite3.Error:
-                pass
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.rollback()
 
     def get_page(
         self,
@@ -350,6 +358,9 @@ class RetrievalCache:
 
         now = time.time()
         with self._lock:
+            if self._conn is None:
+                self._bump("_misses_page")
+                return None
             try:
                 row = self._conn.execute(
                     """
@@ -450,6 +461,8 @@ class RetrievalCache:
         meta_json = json.dumps(metadata or {}, ensure_ascii=False, default=str)
 
         with self._lock:
+            if self._conn is None:
+                return
             try:
                 self._flush_pending_touches("page_cache")
                 self._conn.execute(
@@ -479,7 +492,8 @@ class RetrievalCache:
                 self._evict_if_needed("page_cache", self.max_page_entries)
                 self._conn.commit()
             except sqlite3.Error:
-                pass
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.rollback()
 
     def refresh_page_ttl(self, url: str, *, ttl_sec: float | None = None) -> None:
         """Bump fetched_at/expires_at after an HTTP 304 Not Modified revalidation."""
@@ -491,6 +505,8 @@ class RetrievalCache:
             return
         now = time.time()
         with self._lock:
+            if self._conn is None:
+                return
             try:
                 self._conn.execute(
                     "UPDATE page_cache SET fetched_at = ?, expires_at = ?, last_accessed = ? WHERE url_key = ?",
@@ -499,7 +515,8 @@ class RetrievalCache:
                 self._conn.commit()
                 self._bump("_revalidations_304")
             except sqlite3.Error:
-                pass
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.rollback()
 
     def record_engine_observation(
         self,
@@ -519,6 +536,8 @@ class RetrievalCache:
         now = time.time()
         alpha = 0.2
         with self._lock:
+            if self._conn is None:
+                return
             try:
                 row = self._conn.execute(
                     """
@@ -556,13 +575,16 @@ class RetrievalCache:
                 )
                 self._conn.commit()
             except sqlite3.Error:
-                pass
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.rollback()
 
     def get_engine_weights(self) -> dict[str, float]:
         """Compute bounded adaptive reliability multipliers (0.4 .. 1.4) per engine."""
-        if not self.enabled or self._conn is None:
+        if not self.enabled:
             return {}
         with self._lock:
+            if self._conn is None:
+                return {}
             try:
                 rows = self._conn.execute(
                     "SELECT engine, total_calls, success_calls, error_calls, ema_latency_ms, ema_authority FROM engine_stats"
@@ -597,9 +619,9 @@ class RetrievalCache:
 
     def invalidate_search(self) -> int:
         """Clear cached search results while leaving scraped page cache and engine stats intact."""
-        if self._conn is None:
-            return 0
         with self._lock:
+            if self._conn is None:
+                return 0
             try:
                 cnt = int(self._conn.execute("SELECT COUNT(*) FROM search_cache").fetchone()[0])
                 self._conn.execute("DELETE FROM search_cache")
@@ -607,6 +629,8 @@ class RetrievalCache:
                 self._conn.commit()
                 return cnt
             except sqlite3.Error:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.rollback()
                 return 0
 
     def _evict_if_needed(self, table: str, max_entries: int) -> None:
@@ -629,9 +653,9 @@ class RetrievalCache:
 
     def clear(self) -> dict[str, int]:
         """Clear both search and page cache tables and return removed counts."""
-        if self._conn is None:
-            return {"search_cleared": 0, "pages_cleared": 0}
         with self._lock:
+            if self._conn is None:
+                return {"search_cleared": 0, "pages_cleared": 0}
             try:
                 s_cnt = int(self._conn.execute("SELECT COUNT(*) FROM search_cache").fetchone()[0])
                 p_cnt = int(self._conn.execute("SELECT COUNT(*) FROM page_cache").fetchone()[0])
@@ -642,6 +666,8 @@ class RetrievalCache:
                 self._conn.commit()
                 return {"search_cleared": s_cnt, "pages_cleared": p_cnt}
             except sqlite3.Error:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.rollback()
                 return {"search_cleared": 0, "pages_cleared": 0}
 
     def stats(self) -> dict[str, Any]:

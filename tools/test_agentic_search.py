@@ -1258,5 +1258,55 @@ class TestAgenticSearchRegressionFixes(unittest.TestCase):
         self.assertEqual(out["max_tokens"], 1800)
 
 
+class TestComprehensiveReviewAgenticRegressions(unittest.TestCase):
+    """Regression tests for code-block token bounds, scrape pipeline consistency, and balanced routing."""
+
+    def test_fenced_code_block_respects_max_chars_and_closes_unclosed_fences(self) -> None:
+        extractor = agentic_search.BM25PassageExtractor()
+        huge_code = "```python\n" + ("x = 1\n" * 500) + "```"
+        passages = extractor.split_passages(huge_code, max_chars=200)
+        self.assertEqual(len(passages), 1)
+        self.assertLessEqual(len(passages[0]), 210)
+        self.assertTrue(passages[0].startswith("```python\n"))
+        self.assertTrue(passages[0].endswith("```"))
+
+        unclosed_item = agentic_search.SearchResultItem(
+            title="Code",
+            url="https://example.com/code",
+            domain="example.com",
+            content="snippet",
+            highlights=["```python\nprint(1)"],
+        )
+        md = agentic_search.TokenBudgeter.pack_markdown("code", [unclosed_item], max_tokens=1000)
+        self.assertEqual(md.count("```") % 2, 0)
+
+    def test_scrape_pipeline_empty_content_and_invalid_timeout(self) -> None:
+        received_kwargs: dict[str, Any] = {}
+
+        def fake_scrape(_url: str, **kw: Any) -> dict[str, Any]:
+            received_kwargs.update(kw)
+            return {"content": ""}
+
+        with patch("agentic_search.is_safe_retrieval_url", return_value=True):
+            res = agentic_search.execute_scrape_pipeline(
+                "https://example.com/empty",
+                scrape_func=fake_scrape,
+                timeout=float("nan"),
+            )
+        self.assertNotIn("timeout", received_kwargs)
+        self.assertEqual(res["results_count"], 0)
+        self.assertEqual(res["results"], [])
+
+    def test_execute_deep_search_balanced_maps_to_balanced_mode_and_dedups_kwargs(self) -> None:
+        res = agentic_search.execute_deep_search(
+            query="python asyncio",
+            search_func=lambda **_kw: {"results": []},
+            scrape_func=lambda *_a, **_k: {},
+            search_depth="balanced",
+            count=99,
+        )
+        self.assertEqual(res["mode"], "balanced")
+
+
 if __name__ == "__main__":
     unittest.main()

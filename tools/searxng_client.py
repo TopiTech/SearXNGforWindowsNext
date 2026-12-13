@@ -9,6 +9,7 @@ It requires only the Python standard library so it runs without additional depen
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import math
 import os
@@ -216,14 +217,14 @@ def check_health(base_url: str | None = None, timeout: float | None = None) -> t
                     with urllib.request.urlopen(root_req, timeout=t) as resp:
                         _read_limited(resp, _MAX_HEALTH_BYTES)
                         return True, f"SearXNG サーバー応答あり ({target_base}, status: {resp.status})"
-                except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
                     pass
             return False, f"SearXNG HTTP エラー: {e.code} ({e.reason})"
     except urllib.error.URLError as e:
         return False, _make_offline_error_message(target_base, str(e.reason))
     except TimeoutError:
         return False, f"SearXNG サーバー ({target_base}) への接続がタイムアウトしました ({t}秒)"
-    except (OSError, ValueError) as e:
+    except (OSError, http.client.HTTPException, ValueError) as e:
         return False, f"SearXNG 接続エラー: {e}"
 
 
@@ -355,7 +356,7 @@ def search(
             "error": "SearXNG からの応答を JSON として解析できませんでした。",
         }
 
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
         return {"query": clean_query, "results": [], "error": f"検索処理中にエラーが発生しました: {e}"}
 
 
@@ -492,7 +493,7 @@ def scrape(
             "error": "SearXNG スクレイピング応答を JSON として解析できませんでした。",
         }
 
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
         return {
             "url": clean_url,
             "content": "",
@@ -857,12 +858,18 @@ def _post_local_json(
             return data if isinstance(data, dict) else {"results": data}
     except urllib.error.HTTPError as e:
         with contextlib.closing(e):
-            return {"error": f"HTTP エラー {e.code}: {e.reason}"}
+            err_msg = f"HTTP エラー {e.code}: {e.reason}"
+            with contextlib.suppress(OSError, http.client.HTTPException, json.JSONDecodeError, ValueError):
+                err_body = _read_limited(e, _MAX_ERROR_BYTES).decode("utf-8", errors="replace")
+                parsed_err = json.loads(err_body)
+                if isinstance(parsed_err, dict) and parsed_err.get("error"):
+                    err_msg = f"{err_msg} - {parsed_err['error']}"
+            return {"error": err_msg}
     except urllib.error.URLError as e:
         return {"error": _make_offline_error_message(target_base, str(e.reason))}
     except TimeoutError:
         return {"error": f"リクエストがタイムアウトしました ({t}秒)"}
-    except (OSError, json.JSONDecodeError, ValueError) as e:
+    except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError) as e:
         return {"error": f"通信/解析エラー: {e}"}
 
 

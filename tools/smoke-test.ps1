@@ -1,4 +1,4 @@
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+﻿[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 $OutputEncoding = [System.Text.UTF8Encoding]::new()
 $ErrorActionPreference = "Stop"
 
@@ -355,6 +355,7 @@ try {
     Write-Host "=====================================" -ForegroundColor Green
     Write-Host "[OK] All smoke tests PASSED" -ForegroundColor Green
     Write-Host "=====================================" -ForegroundColor Green
+    exit 0
 }
 catch {
     Write-Host ""

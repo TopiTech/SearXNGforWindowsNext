@@ -62,6 +62,30 @@ def _coerce_bounded_float(raw: Any, *, default: float, minimum: float, maximum: 
     return max(minimum, min(parsed, maximum))
 
 
+_REDOS_NESTED_QUANTIFIER_RE = re.compile(r"\([^()]*[+*?][^()]*\)[+*?{]|\([^()]*\{\d+,?\d*\}[^()]*\)[+*?{]")
+_REDOS_BACKREF_RE = re.compile(r"\\[1-9]")
+
+
+def _is_safe_path_regex(pattern: str) -> bool:
+    """Reject regex constructs prone to catastrophic backtracking (ReDoS)."""
+    if len(pattern) > 200:
+        return False
+    if _REDOS_BACKREF_RE.search(pattern):
+        return False
+    if _REDOS_NESTED_QUANTIFIER_RE.search(pattern):
+        return False
+    # Reject deeply nested groups or excessive quantifiers in a single path pattern
+    depth = 0
+    max_depth = 0
+    for ch in pattern:
+        if ch == "(":
+            depth += 1
+            max_depth = max(max_depth, depth)
+        elif ch == ")" and depth > 0:
+            depth -= 1
+    return max_depth <= 4
+
+
 def _compile_path_patterns(raw_patterns: list[str] | str | None) -> list[re.Pattern[str]]:
     if not raw_patterns:
         return []
@@ -69,11 +93,27 @@ def _compile_path_patterns(raw_patterns: list[str] | str | None) -> list[re.Patt
     compiled: list[re.Pattern[str]] = []
     for pat in items[:20]:
         s = (pat if isinstance(pat, str) else str(pat)).strip()
-        if not s or len(s) > 200:
+        if not s or not _is_safe_path_regex(s):
             continue
         with contextlib.suppress(re.error):
             compiled.append(re.compile(s, re.IGNORECASE))
     return compiled
+
+
+def _is_safe_url_cached(candidate_url: str, host_dns_cache: dict[str, bool] | None = None) -> bool:
+    if not is_safe_retrieval_url(candidate_url, resolve_dns=False):
+        return False
+    if host_dns_cache is None:
+        return is_safe_retrieval_url(candidate_url, resolve_dns=True)
+    dom = extract_domain(candidate_url).lower()
+    if not dom:
+        return False
+    cached = host_dns_cache.get(dom)
+    if cached is not None:
+        return cached
+    ok = is_safe_retrieval_url(candidate_url, resolve_dns=True)
+    host_dns_cache[dom] = ok
+    return ok
 
 
 def _url_matches_filters(
@@ -85,8 +125,9 @@ def _url_matches_filters(
     exclude_paths: list[re.Pattern[str]],
     select_domains: list[str],
     exclude_domains: list[str],
+    host_dns_cache: dict[str, bool] | None = None,
 ) -> bool:
-    if not is_safe_retrieval_url(candidate_url):
+    if not _is_safe_url_cached(candidate_url, host_dns_cache):
         return False
     dom = extract_domain(candidate_url).lower().removeprefix("www.")
     if not dom:
@@ -161,6 +202,7 @@ def map_site(
 
     seed_norm = normalize_url(clean_seed) or clean_seed
     seed_dom = extract_domain(seed_norm)
+    host_dns_cache: dict[str, bool] = {seed_dom.lower(): True} if seed_dom else {}
     sel_paths = _compile_path_patterns(select_paths)
     exc_paths = _compile_path_patterns(exclude_paths)
     sel_doms = normalize_domain_list(select_domains)
@@ -203,6 +245,7 @@ def map_site(
                         exclude_paths=exc_paths,
                         select_domains=sel_doms,
                         exclude_domains=exc_doms,
+                        host_dns_cache=host_dns_cache,
                     )
                 ):
                     discovered[norm_sm] = {"url": norm_sm, "depth": 1, "score": 0.6}
@@ -241,6 +284,7 @@ def map_site(
                 exclude_paths=exc_paths,
                 select_domains=sel_doms,
                 exclude_domains=exc_doms,
+                host_dns_cache=host_dns_cache,
             ):
                 continue
             discovered[norm_link] = {
@@ -293,14 +337,17 @@ def crawl_site(
 ) -> dict[str, Any]:
     """Crawl a site bounded by depth/limit/deadline, returning cleaned Markdown & passages."""
     t0 = time.perf_counter()
+    clean_instructions = instructions.strip() if isinstance(instructions, str) else ""
     eff_limit = _coerce_bounded_int(limit, default=10, minimum=1, maximum=_MAX_CRAWL_PAGES)
     eff_timeout = _coerce_bounded_float(timeout, default=20.0, minimum=2.0, maximum=60.0)
+    eff_chunks_per_source = _coerce_bounded_int(chunks_per_source, default=3, minimum=1, maximum=8)
+    eff_max_length = _coerce_bounded_int(max_length, default=8000, minimum=500, maximum=50000)
     deadline = time.monotonic() + eff_timeout
 
     mapped = map_site(
         url,
         scrape_func=scrape_func,
-        instructions=instructions,
+        instructions=clean_instructions,
         max_depth=max_depth,
         max_breadth=max_breadth,
         limit=eff_limit,
@@ -325,6 +372,7 @@ def crawl_site(
     sel_doms = normalize_domain_list(select_domains)
     exc_doms = normalize_domain_list(exclude_domains)
     seed_dom = extract_domain(mapped.get("base_url") or url)
+    crawl_dns_cache: dict[str, bool] = {seed_dom.lower(): True} if seed_dom else {}
     if sel_paths or exc_paths or sel_doms or exc_doms:
         filtered_targets = [
             u
@@ -337,11 +385,12 @@ def crawl_site(
                 exclude_paths=exc_paths,
                 select_domains=sel_doms,
                 exclude_domains=exc_doms,
+                host_dns_cache=crawl_dns_cache,
             )
         ]
         target_urls = filtered_targets[:eff_limit]
     prefetched: dict[str, dict[str, Any]] = dict(mapped.get("_prefetched_pages") or {})
-    missing_urls = [u for u in target_urls if u not in prefetched and is_safe_retrieval_url(u)]
+    missing_urls = [u for u in target_urls if u not in prefetched and _is_safe_url_cached(u, crawl_dns_cache)]
 
     if missing_urls and time.monotonic() < deadline:
         rem = max(0.5, deadline - time.monotonic())
@@ -351,7 +400,7 @@ def crawl_site(
                 res = call_with_supported_kwargs(
                     scrape_func,
                     target_u,
-                    max_length=max_length,
+                    max_length=eff_max_length,
                     timeout=min(8.0, rem),
                 )
                 return res if isinstance(res, dict) else {"error": "invalid scrape response"}
@@ -396,21 +445,21 @@ def crawl_site(
             if fp != 0:
                 seen_hashes.append(fp)
 
-        focus = instructions.strip() or u
+        focus = clean_instructions or u
         passages = chunker.extract_evidence(
             body,
             query=focus,
             source_id=f"crawl_{len(crawled_results) + 1:02d}",
-            max_passages=max(1, min(chunks_per_source, 8)),
+            max_passages=eff_chunks_per_source,
         )
         sec_flags = SecurityScanner.scan_for_injection(body[:20000])
-        rel_score = reranker.score_texts(focus, [body[:1500]])[0] if instructions.strip() else 0.8
+        rel_score = reranker.score_texts(focus, [body[:1500]])[0] if clean_instructions else 0.8
 
         crawled_results.append(
             {
                 "url": u,
-                "raw_content": body[:max_length],
-                "markdown": str(parsed_html.get("markdown") or body)[:max_length],
+                "raw_content": body[:eff_max_length],
+                "markdown": str(parsed_html.get("markdown") or body)[:eff_max_length],
                 "images": list(parsed_html.get("images") or []),
                 "favicon": str(parsed_html.get("favicon") or ""),
                 "chunks": [p.to_dict() for p in passages],
@@ -419,7 +468,7 @@ def crawl_site(
             }
         )
 
-    if instructions.strip():
+    if clean_instructions:
         crawled_results.sort(key=lambda r: float(r.get("score") or 0.0), reverse=True)
 
     return {
@@ -467,11 +516,12 @@ def find_similar(
     if not clean_url or not is_safe_retrieval_url(clean_url, resolve_dns=True):
         return RetrievalResponse(warnings=["Blocked or invalid URL for findSimilar (SSRF check failed)."])
 
+    eff_timeout = _coerce_bounded_float(timeout, default=15.0, minimum=1.0, maximum=60.0)
     seed_norm = normalize_url(clean_url) or clean_url
     seed_dom = extract_domain(seed_norm)
     seed_scrape_error = ""
     try:
-        seed_scrape = call_with_supported_kwargs(scrape_func, clean_url, max_length=6000, timeout=min(8.0, timeout))
+        seed_scrape = call_with_supported_kwargs(scrape_func, clean_url, max_length=6000, timeout=min(8.0, eff_timeout))
     except Exception as exc:  # noqa: BLE001 - a seed scrape failure must not fail findSimilar
         # The seed page supplies the similarity signature. A scraper backend
         # failure (network error, unexpected exception) must degrade to a
@@ -485,7 +535,7 @@ def find_similar(
 
     seed_query = _extract_seed_signature(seed_body, title=seed_title, url=seed_norm)
 
-    eff_exc = list(exclude_domains or [])
+    eff_exc = normalize_domain_list(exclude_domains)
     if exclude_source_domain and seed_dom and seed_dom not in eff_exc:
         eff_exc.append(seed_dom)
 
@@ -500,7 +550,7 @@ def find_similar(
         start_date=start_published_date,
         end_date=end_published_date,
         category=category,
-        timeout=timeout,
+        timeout=eff_timeout,
     )
 
     # Filter out the seed URL itself & re-rank by semantic similarity to seed document

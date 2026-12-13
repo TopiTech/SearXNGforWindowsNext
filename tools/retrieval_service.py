@@ -22,7 +22,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from callable_compat import call_with_supported_kwargs, run_daemon_tasks
@@ -43,7 +43,7 @@ from retrieval_models import (
     classify_source_type,
     compute_source_quality,
 )
-from semantic_rerank import SemanticReranker, apply_mmr_diversity
+from semantic_rerank import SemanticReranker, apply_mmr_diversity, get_shared_semantic_reranker
 from telemetry import get_telemetry
 from url_normalizer import extract_domain, is_safe_retrieval_url, normalize_domain_list, normalize_url
 
@@ -94,7 +94,13 @@ class RetrievalService:
         self.score_weights = dict(_DEFAULT_WEIGHTS)
         if score_weights:
             for k, v in score_weights.items():
-                if k in self.score_weights and isinstance(v, (int, float)) and math.isfinite(float(v)):
+                if (
+                    k in self.score_weights
+                    and isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v))
+                    and float(v) >= 0.0
+                ):
                     self.score_weights[k] = float(v)
 
         with RetrievalService._init_lock:
@@ -104,31 +110,26 @@ class RetrievalService:
                 RetrievalService._shared_rank_fusion = ReciprocalRankFusion()
                 RetrievalService._shared_lexical_reranker = LexicalReranker()
                 RetrievalService._shared_passage_chunker = HeadingPassageChunker()
-                RetrievalService._shared_cross_encoder = CrossEncoderReranker()
-                RetrievalService._shared_semantic_reranker = SemanticReranker(
-                    cross_encoder=RetrievalService._shared_cross_encoder
-                )
 
         assert RetrievalService._shared_query_processor is not None
         assert RetrievalService._shared_deduplicator is not None
         assert RetrievalService._shared_rank_fusion is not None
         assert RetrievalService._shared_lexical_reranker is not None
         assert RetrievalService._shared_passage_chunker is not None
-        assert RetrievalService._shared_cross_encoder is not None
-        assert RetrievalService._shared_semantic_reranker is not None
 
         self.query_processor = RetrievalService._shared_query_processor
         self.deduplicator = RetrievalService._shared_deduplicator
         self.rank_fusion = RetrievalService._shared_rank_fusion
         self.lexical_reranker = RetrievalService._shared_lexical_reranker
         self.passage_chunker = RetrievalService._shared_passage_chunker
-        self.cross_encoder = cross_encoder or RetrievalService._shared_cross_encoder
+        shared_sem = get_shared_semantic_reranker()
+        self.cross_encoder = cross_encoder or shared_sem.cross_encoder
         if semantic_reranker is not None:
             self.semantic_reranker = semantic_reranker
         elif cross_encoder is not None:
             self.semantic_reranker = SemanticReranker(cross_encoder=cross_encoder)
         else:
-            self.semantic_reranker = RetrievalService._shared_semantic_reranker
+            self.semantic_reranker = shared_sem
 
     def _fetch_query_results(self, **kwargs: Any) -> dict[str, Any]:
         """Fetch raw results using self.search_func, preserving error/partial metadata."""
@@ -234,6 +235,26 @@ class RetrievalService:
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
+    @staticmethod
+    def _format_cached_page(
+        entry: Any,
+        url: str,
+        *,
+        output_format: str,
+        include_images: bool,
+    ) -> dict[str, Any]:
+        body = entry.markdown if (output_format == "markdown" and entry.markdown) else entry.content
+        return {
+            "url": entry.url or url,
+            "content": body,
+            "markdown": entry.markdown or body,
+            "raw_html": entry.raw_html,
+            "title": entry.title,
+            "images": (entry.metadata or {}).get("images", []) if include_images else [],
+            "favicon": (entry.metadata or {}).get("favicon", ""),
+            "_cache_hit": True,
+        }
+
     def _scrape_page_cached(
         self,
         url: str,
@@ -254,32 +275,16 @@ class RetrievalService:
             if cached is not None and not cached.is_stale:
                 telemetry.record_cache("page_hit")
                 telemetry.record_scrape("cache_hit")
-                body = cached.markdown if (output_format == "markdown" and cached.markdown) else cached.content
-                return {
-                    "url": cached.url or url,
-                    "content": body,
-                    "markdown": cached.markdown or body,
-                    "raw_html": cached.raw_html,
-                    "title": cached.title,
-                    "images": (cached.metadata or {}).get("images", []) if include_images else [],
-                    "favicon": (cached.metadata or {}).get("favicon", ""),
-                    "_cache_hit": True,
-                }
+                return self._format_cached_page(cached, url, output_format=output_format, include_images=include_images)
             if cached is not None and cached.is_stale:
                 stale_entry = cached
 
         if livecrawl == "never":
             if stale_entry is not None and (max_age_sec is None):
                 telemetry.record_cache("page_hit")
-                body = stale_entry.markdown or stale_entry.content
-                return {
-                    "url": stale_entry.url or url,
-                    "content": body,
-                    "markdown": stale_entry.markdown or body,
-                    "raw_html": stale_entry.raw_html,
-                    "title": stale_entry.title,
-                    "_cache_hit": True,
-                }
+                return self._format_cached_page(
+                    stale_entry, url, output_format=output_format, include_images=include_images
+                )
             return {"url": url, "content": "", "error": "Cache miss with livecrawl=never"}
 
         telemetry.record_cache("page_miss")
@@ -298,33 +303,17 @@ class RetrievalService:
         if res.get("not_modified") and stale_entry is not None and self.cache is not None:
             self.cache.refresh_page_ttl(url)
             telemetry.record_scrape("cache_hit")
-            body = (
-                stale_entry.markdown if (output_format == "markdown" and stale_entry.markdown) else stale_entry.content
+            return self._format_cached_page(
+                stale_entry, url, output_format=output_format, include_images=include_images
             )
-            return {
-                "url": stale_entry.url or url,
-                "content": body,
-                "markdown": stale_entry.markdown or body,
-                "raw_html": stale_entry.raw_html,
-                "title": stale_entry.title,
-                "images": (stale_entry.metadata or {}).get("images", []) if include_images else [],
-                "favicon": (stale_entry.metadata or {}).get("favicon", ""),
-                "_cache_hit": True,
-            }
 
         err = res.get("error")
         if err:
             if livecrawl == "fallback" and stale_entry is not None:
                 telemetry.record_scrape("cache_hit")
-                body = stale_entry.markdown or stale_entry.content
-                return {
-                    "url": stale_entry.url or url,
-                    "content": body,
-                    "markdown": stale_entry.markdown or body,
-                    "raw_html": stale_entry.raw_html,
-                    "title": stale_entry.title,
-                    "_cache_hit": True,
-                }
+                return self._format_cached_page(
+                    stale_entry, url, output_format=output_format, include_images=include_images
+                )
             telemetry.record_scrape("blocked" if res.get("error_code") == "blocked" else "error")
             return res
 
@@ -1174,6 +1163,13 @@ class RetrievalService:
                 candidate_items,
                 top_k=min(12, len(candidate_items)),
             )
+            for item in candidate_items:
+                ce_raw = item.get("cross_encoder_score")
+                if isinstance(ce_raw, (int, float)) and not isinstance(ce_raw, bool) and math.isfinite(float(ce_raw)):
+                    ce_norm = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(ce_raw)))))
+                    base_sc = float(item.get("score") or 0.0)
+                    item["score"] = round(0.60 * ce_norm + 0.40 * base_sc, 4)
+            candidate_items.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
 
         # Cap results to requested count or budget limit
         if count is None:
@@ -1200,31 +1196,32 @@ class RetrievalService:
             selected_candidates = candidate_items[:final_count]
 
         # 8. Speculative Scraping & SimHash Mirror Collapse
-        if budget.max_pages > 0 and selected_candidates:
-            remaining_s = deadline_at - time.perf_counter()
-            if remaining_s > 0:
-                timed_out = self._fetch_pages_concurrent(
-                    selected_candidates,
-                    max_pages=budget.max_pages,
-                    scrape_length=budget.max_total_chars,
-                    timeout=max(0.05, min(float(budget.scrape_timeout_ms / 1000.0), remaining_s)),
-                    base_url=base_url,
-                    max_concurrency=budget.max_concurrency,
-                    prefetched_by_url=speculative_futures,
-                    livecrawl=norm_livecrawl,
-                    max_age_sec=max_age_sec,
-                    output_format="markdown",
-                    include_images=include_images,
-                )
-                if timed_out > 0:
-                    warnings_list.append(f"{timed_out} page scrape(s) timed out.")
+        try:
+            if budget.max_pages > 0 and selected_candidates:
+                remaining_s = deadline_at - time.perf_counter()
+                if remaining_s > 0:
+                    timed_out = self._fetch_pages_concurrent(
+                        selected_candidates,
+                        max_pages=budget.max_pages,
+                        scrape_length=budget.max_total_chars,
+                        timeout=max(0.05, min(float(budget.scrape_timeout_ms / 1000.0), remaining_s)),
+                        base_url=base_url,
+                        max_concurrency=budget.max_concurrency,
+                        prefetched_by_url=speculative_futures,
+                        livecrawl=norm_livecrawl,
+                        max_age_sec=max_age_sec,
+                        output_format="markdown",
+                        include_images=include_images,
+                    )
+                    if timed_out > 0:
+                        warnings_list.append(f"{timed_out} page scrape(s) timed out.")
+                        is_partial = True
+                else:
+                    warnings_list.append("Request deadline reached before page scraping.")
                     is_partial = True
-            else:
-                warnings_list.append("Request deadline reached before page scraping.")
-                is_partial = True
-        else:
+        finally:
             for sf in speculative_futures.values():
-                if isinstance(sf, Future):
+                if isinstance(sf, Future) and not sf.done():
                     sf.cancel()
 
         if len(selected_candidates) > 1:
@@ -1233,6 +1230,8 @@ class RetrievalService:
         # Post-scrape filtering: start_date / end_date / include_text / exclude_text
         start_dt = parse_iso_datetime(start_date) if start_date else None
         end_dt = parse_iso_datetime(end_date) if end_date else None
+        if end_dt is not None and isinstance(end_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_date.strip()):
+            end_dt = end_dt + timedelta(days=1) - timedelta(microseconds=1)
         inc_raw = [include_text] if isinstance(include_text, str) else list(include_text or [])
         exc_raw = [exclude_text] if isinstance(exclude_text, str) else list(exclude_text or [])
         inc_phrases = [p.strip().lower() for p in inc_raw if isinstance(p, str) and p.strip()]
@@ -1308,6 +1307,10 @@ class RetrievalService:
             for meta_flag in SecurityScanner.scan_for_injection(f"{item_title}\n{snippet}"):
                 if meta_flag not in security_flags:
                     security_flags.append(meta_flag)
+            if include_raw_content and raw_body:
+                for raw_flag in SecurityScanner.scan_for_injection(raw_body[:50000]):
+                    if raw_flag not in security_flags:
+                        security_flags.append(raw_flag)
 
             if len(snippet) > remaining_chars_budget:
                 snippet = snippet[:remaining_chars_budget].rstrip()

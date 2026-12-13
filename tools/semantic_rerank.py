@@ -13,6 +13,7 @@ Combines:
 from __future__ import annotations
 
 import contextlib
+import http.client
 import importlib
 import json
 import logging
@@ -224,14 +225,27 @@ class SemanticReranker:
         if len(rows) != expected:
             return None
         out: list[list[float]] = []
+        expected_dim: int | None = None
         for row in rows:
             vec = row.get("embedding") if isinstance(row, dict) else row
             if not isinstance(vec, list) or not vec:
                 return None
-            try:
-                out.append([float(x) for x in vec])
-            except (TypeError, ValueError):
+            if expected_dim is None:
+                expected_dim = len(vec)
+            elif len(vec) != expected_dim:
                 return None
+            parsed_vec: list[float] = []
+            for x in vec:
+                if isinstance(x, bool):
+                    return None
+                try:
+                    val = float(x)
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                if not math.isfinite(val):
+                    return None
+                parsed_vec.append(val)
+            out.append(parsed_vec)
         return out
 
     def _http_embeddings(self, texts: list[str]) -> list[list[float]] | None:
@@ -252,7 +266,7 @@ class SemanticReranker:
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout_sec) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
-        except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+        except (OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError):
             return None
 
         # The response body is untrusted: a provider error object can carry
@@ -287,13 +301,14 @@ class SemanticReranker:
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout_sec) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
-        except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+        except (OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError):
             return None
 
         results = data.get("results") if isinstance(data, dict) else None
         if not isinstance(results, list):
             return None
         scores = [0.0] * len(texts)
+        matched_any = False
         for row in results:
             if not isinstance(row, dict):
                 continue
@@ -303,7 +318,8 @@ class SemanticReranker:
             sc_ok = isinstance(sc, (int, float)) and not isinstance(sc, bool) and math.isfinite(float(sc))
             if idx_ok and sc_ok and isinstance(idx, int) and isinstance(sc, (int, float)):
                 scores[idx] = float(sc)
-        return scores
+                matched_any = True
+        return scores if matched_any else None
 
     @staticmethod
     def _dense_cosine(a: list[float], b: list[float]) -> float:
@@ -401,13 +417,20 @@ def apply_mmr_diversity(
     """
     if not items or limit <= 0:
         return []
-    if len(items) <= 1 or limit == 1:
+    if len(items) <= 1:
         return list(items[:limit])
 
     lam = max(0.0, min(1.0, float(lambda_param)))
     raw_scores = [float(score_getter(it) or 0.0) for it in items]
     max_s = max(raw_scores) if raw_scores else 1.0
-    norm_scores = [s / max_s if max_s > 0 else 0.0 for s in raw_scores]
+    min_s = min(raw_scores) if raw_scores else 0.0
+    if max_s > 0.0 and min_s >= 0.0:
+        norm_scores = [s / max_s for s in raw_scores]
+    elif max_s > min_s:
+        span = max_s - min_s
+        norm_scores = [(s - min_s) / span for s in raw_scores]
+    else:
+        norm_scores = [0.0 for _ in raw_scores]
     vecs = [_subword_features(str(text_getter(it) or "")[:800]) for it in items]
 
     selected_indices: list[int] = []

@@ -14,6 +14,7 @@ from __future__ import annotations
 import concurrent.futures
 import inspect
 import math
+import queue
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -60,8 +61,14 @@ def run_daemon_tasks(
     if not tasks:
         return [], [], []
 
-    eff_workers = max(1, max_workers if not isinstance(max_workers, bool) else 1)
-    sem = threading.Semaphore(eff_workers)
+    eff_workers = 1
+    if not isinstance(max_workers, bool) and max_workers is not None:
+        try:
+            parsed_workers = float(max_workers)
+            if math.isfinite(parsed_workers):
+                eff_workers = max(1, int(parsed_workers))
+        except (TypeError, ValueError, OverflowError):
+            eff_workers = 1
     wait_timeout: float | None = None
     if timeout is not None and not isinstance(timeout, bool):
         try:
@@ -72,13 +79,28 @@ def run_daemon_tasks(
             wait_timeout = None
     deadline = None if wait_timeout is None else (time.monotonic() + wait_timeout)
 
-    def _runner(fut: Future[V], fn: Callable[[], V]) -> None:
-        with sem:
-            if fut.cancelled():
+    work_queue: queue.SimpleQueue[tuple[Future[V], Callable[[], V]] | None] = queue.SimpleQueue()
+    ordered_futures: list[tuple[K, Future[V]]] = []
+    for key, fn in tasks:
+        fut: Future[V] = Future()
+        ordered_futures.append((key, fut))
+        work_queue.put((fut, fn))
+
+    worker_count = min(eff_workers, len(ordered_futures))
+    for _ in range(worker_count):
+        work_queue.put(None)
+
+    def _worker_loop() -> None:
+        while True:
+            item = work_queue.get()
+            if item is None:
                 return
+            fut, fn = item
+            if fut.cancelled():
+                continue
             if deadline is not None and time.monotonic() >= deadline:
                 fut.cancel()
-                return
+                continue
             try:
                 res = fn()
                 if not fut.cancelled():
@@ -86,28 +108,25 @@ def run_daemon_tasks(
                         fut.set_result(res)
                     except (concurrent.futures.InvalidStateError, RuntimeError):
                         pass
-            except Exception as exc:  # noqa: BLE001 - marshal worker errors through Future
+            except BaseException as exc:  # noqa: BLE001 - marshal all worker failures through Future
                 if not fut.cancelled():
                     try:
                         fut.set_exception(exc)
                     except (concurrent.futures.InvalidStateError, RuntimeError):
                         pass
 
-    ordered_futures: list[tuple[K, Future[V]]] = []
-    for idx, (key, fn) in enumerate(tasks):
-        fut: Future[V] = Future()
+    for idx in range(worker_count):
         worker = threading.Thread(
-            target=_runner,
-            args=(fut, fn),
+            target=_worker_loop,
             name=f"{thread_prefix}-{idx}",
             daemon=True,
         )
         worker.start()
-        ordered_futures.append((key, fut))
 
+    remaining_wait = None if deadline is None else max(0.0, deadline - time.monotonic())
     done, not_done = concurrent.futures.wait(
         [fut for _, fut in ordered_futures],
-        timeout=wait_timeout,
+        timeout=remaining_wait,
     )
 
     completed: list[tuple[K, V]] = []
@@ -122,6 +141,8 @@ def run_daemon_tasks(
                 completed.append((key, fut.result()))
             except Exception as exc:  # noqa: BLE001
                 errors.append((key, exc))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append((key, RuntimeError(f"{type(exc).__name__}: {exc}")))
         elif fut in not_done:
             fut.cancel()
             timed_out.append(key)

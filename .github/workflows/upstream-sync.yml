@@ -16,9 +16,7 @@ on:
     - cron: "15 3 * * 1"
 
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
 
 concurrency:
   group: upstream-sync
@@ -28,6 +26,10 @@ jobs:
   sync:
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
 
     env:
       DEFAULT_REF: master
@@ -147,11 +149,13 @@ jobs:
         if: steps.sync.outcome == 'success'
         id: changes
         shell: pwsh
+        env:
+          FORCE_PR: ${{ github.event.inputs.force_pr }}
         run: |
          $statusLines = @(git status --porcelain)
          $nonVersionChanges = @($statusLines | Where-Object { $_ -and ($_ -notmatch '\bUPSTREAM_VERSION\.txt$') })
          $upstreamCommitChanged = [bool](git diff -- UPSTREAM_VERSION.txt | Select-String -Pattern '^[+-]resolved_commit=' -Quiet)
-         if ($nonVersionChanges.Count -eq 0 -and -not $upstreamCommitChanged) {
+         if ($nonVersionChanges.Count -eq 0 -and -not $upstreamCommitChanged -and $env:FORCE_PR -ne 'true') {
            git checkout -- UPSTREAM_VERSION.txt
            "has_changes=false" >> $env:GITHUB_OUTPUT
          } else {

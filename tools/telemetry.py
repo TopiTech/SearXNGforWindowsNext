@@ -18,10 +18,19 @@ class TelemetryRegistry:
 
     _LATENCY_BUCKETS_MS = (100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0)
 
-    def __init__(self, max_samples: int = 1000) -> None:
+    def __init__(self, max_samples: int = 1000, *, max_endpoints: int = 256, max_series: int = 1024) -> None:
         self._lock = threading.Lock()
-        eff_samples = max_samples if not isinstance(max_samples, bool) else 1000
+        eff_samples = 1000
+        if not isinstance(max_samples, bool) and max_samples is not None:
+            try:
+                parsed_samples = float(max_samples)
+                if math.isfinite(parsed_samples):
+                    eff_samples = int(parsed_samples)
+            except (TypeError, ValueError, OverflowError):
+                eff_samples = 1000
         self._max_samples = max(50, eff_samples)
+        self._max_endpoints = max(16, int(max_endpoints) if not isinstance(max_endpoints, bool) else 256)
+        self._max_series = max(32, int(max_series) if not isinstance(max_series, bool) else 1024)
         self._requests_total: dict[tuple[str, str], int] = {}
         self._errors_total: dict[tuple[str, str], int] = {}
         self._latencies: dict[str, deque[float]] = {}
@@ -36,15 +45,24 @@ class TelemetryRegistry:
         self._cache_events: dict[str, int] = {"search_hit": 0, "search_miss": 0, "page_hit": 0, "page_miss": 0}
 
     def record_request(self, endpoint: str, mode: str, elapsed_ms: float, *, error: bool = False) -> None:
-        ep = (endpoint or "unknown").strip()
-        md = (mode or "default").strip().lower()
-        try:
-            raw_lat = float(elapsed_ms)
-        except (TypeError, ValueError):
+        ep = (str(endpoint).strip() if endpoint is not None else "") or "unknown"
+        md = (str(mode).strip().lower() if mode is not None else "") or "default"
+        if isinstance(elapsed_ms, bool):
             raw_lat = 0.0
+        else:
+            try:
+                raw_lat = float(elapsed_ms)
+            except (TypeError, ValueError, OverflowError):
+                raw_lat = 0.0
         lat = max(0.0, raw_lat) if math.isfinite(raw_lat) else 0.0
         with self._lock:
+            if ep not in self._latencies and len(self._latencies) >= self._max_endpoints:
+                ep = "__other__"
             key = (ep, md)
+            if key not in self._requests_total and len(self._requests_total) >= self._max_series:
+                key = (ep, "__other__")
+                if key not in self._requests_total and len(self._requests_total) >= self._max_series:
+                    key = ("__other__", "__other__")
             self._requests_total[key] = self._requests_total.get(key, 0) + 1
             if error:
                 self._errors_total[key] = self._errors_total.get(key, 0) + 1
@@ -115,8 +133,8 @@ class TelemetryRegistry:
 
     @staticmethod
     def _escape_prom_label(value: str) -> str:
-        """Escape Prometheus 0.0.4 label values (backslash, double-quote, newline)."""
-        return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        """Escape Prometheus 0.0.4 label values (backslash, double-quote, CR/LF)."""
+        return value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
 
     def to_prometheus(self) -> str:
         """Render metrics in Prometheus text exposition format (0.0.4)."""

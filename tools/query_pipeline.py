@@ -207,7 +207,7 @@ class QueryProcessor:
         # Any plausible 4-digit year 2000-2099; the retrieval service compares
         # it against published dates, so hardcoding 2024-2030 would silently
         # stop matching as time passes.
-        year_match = re.search(r"\b(20\d{2})\b", low)
+        year_match = re.search(r"(?<!\d)(20\d{2})(?!\d)", low)
         if year_match:
             return year_match.group(1)
         if any(w in low for w in ("today", "今日", "latest", "最新", "速報")):

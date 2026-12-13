@@ -4852,5 +4852,36 @@ class TestPhase3PatchSafety(unittest.TestCase):
         self.assertIs(getattr(s_ctx.exception, "response", None), r_s)
 
 
+class TestComprehensiveReviewPatchRegressions(unittest.TestCase):
+    """Regression tests for apply-patches.py SSRF, HTML attribute quoting, and disable-missing-engines."""
+
+    def test_index_home_button_uses_data_ai_url_without_unescaped_tojson_quotes(self) -> None:
+        src = "<h1>SearXNG</h1>\n{% include 'simple/simple_search.html' %}\n"
+        patched = apply_patches.patch_simple_index_ai_webui(src, "index.html")
+        self.assertIn("data-ai-url=\"{{ url_for('index') }}ai\"", patched)
+        self.assertNotIn("|tojson }}", patched)
+
+    def test_scrape_patch_blocks_sliding_wildcard_ssrf_and_fails_closed_on_unpinned_host(self) -> None:
+        src = "import warnings\nfrom flask import Flask\n\n@app.route('/search')\ndef search():\n    pass\n"
+        patched = apply_patches.patch_webapp_scrape_route(src, "webapp.py")
+        self.assertIn("import urllib.parse", patched)
+        self.assertIn("Unpinned host resolution blocked during DNS pin", patched)
+        self.assertIn("for w_start in range(i, run_end - 3):", patched)
+
+    def test_disable_missing_engines_inline_inactive_and_top_level_anchor(self) -> None:
+        yaml_doc = (
+            "server:\n"
+            "  engines:\n"
+            "    - name: ghost\n"
+            "engines:\n"
+            "  - inactive: false\n"
+            "    name: ghost\n"
+            "    engine: ghost\n"
+        )
+        out = disable_missing_engines.disable_engine_in_text(yaml_doc, "ghost")
+        self.assertIn("  - inactive: true\n", out)
+        self.assertEqual(out.count("inactive:"), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

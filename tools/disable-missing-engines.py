@@ -213,10 +213,10 @@ def disable_engine_in_text(yaml_content, engine_name):
     engines_start_idx: int | None = None
     engines_indent = 0
     for idx, line in enumerate(lines):
-        eng_match = re.match(r"^([ \t]*)engines\s*:(?:[ \t]*(?:#[^\r\n]*)?)?(?:\r?\n)?$", line)
+        eng_match = re.match(r"^engines\s*:(?:[ \t]*(?:#[^\r\n]*)?)?(?:\r?\n)?$", line)
         if eng_match:
             engines_start_idx = idx + 1
-            engines_indent = len(eng_match.group(1))
+            engines_indent = 0
             break
     if engines_start_idx is None:
         return yaml_content
@@ -294,6 +294,11 @@ def disable_engine_in_text(yaml_content, engine_name):
             continue
 
         inactive_match = re.search(rf"(?m)^{re.escape(child_indent)}inactive:\s*([^\r\n]*)", block)
+        inline_inactive_match = (
+            re.match(rf"^({re.escape(item_indent)}-[ \t]*)inactive:\s*([^\r\n]*)", block)
+            if inactive_match is None
+            else None
+        )
         if inactive_match:
             val = re.split(r"\s+#", inactive_match.group(1), maxsplit=1)[0].strip().lower()
             if val in ("true", "yes", "on", "1"):
@@ -307,6 +312,23 @@ def disable_engine_in_text(yaml_content, engine_name):
             )
             replacement = f"{child_indent}inactive: true{line_end}"
             new_block = block[: inactive_match.start()] + replacement + block[inactive_match.end() + len(line_end) :]
+        elif inline_inactive_match:
+            val = re.split(r"\s+#", inline_inactive_match.group(2), maxsplit=1)[0].strip().lower()
+            if val in ("true", "yes", "on", "1"):
+                return yaml_content
+            line_end = (
+                "\r\n"
+                if block[inline_inactive_match.end() :].startswith("\r\n")
+                else "\n"
+                if block[inline_inactive_match.end() :].startswith("\n")
+                else ""
+            )
+            replacement = f"{inline_inactive_match.group(1)}inactive: true{line_end}"
+            new_block = (
+                block[: inline_inactive_match.start()]
+                + replacement
+                + block[inline_inactive_match.end() + len(line_end) :]
+            )
         else:
             nl = "\r\n" if "\r\n" in block else "\n"
             insert_at = len(block_lines)

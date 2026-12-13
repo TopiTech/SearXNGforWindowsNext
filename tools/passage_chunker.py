@@ -104,7 +104,9 @@ class EvidencePassage:
 class SecurityScanner:
     """Scans untrusted web text for adversarial prompt injection patterns."""
 
-    _ZERO_WIDTH_PAT: ClassVar[re.Pattern[str]] = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+    _ZERO_WIDTH_PAT: ClassVar[re.Pattern[str]] = re.compile(
+        r"[\u00ad\u034f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
+    )
 
     INJECTION_PATTERNS: ClassVar[tuple[re.Pattern, ...]] = (
         re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+(instructions|directives|rules)", re.IGNORECASE),
@@ -292,7 +294,10 @@ class HTMLMetadataExtractor:
                         out[date_field] = iso_v
 
         if out["canonical_url"] and fallback_url:
-            out["canonical_url"] = urllib.parse.urljoin(fallback_url, out["canonical_url"])
+            try:
+                out["canonical_url"] = urllib.parse.urljoin(fallback_url, out["canonical_url"])
+            except ValueError:
+                out["canonical_url"] = fallback_url
         elif not out["canonical_url"] and fallback_url:
             out["canonical_url"] = fallback_url
 

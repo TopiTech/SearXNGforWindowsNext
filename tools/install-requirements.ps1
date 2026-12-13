@@ -65,6 +65,7 @@ try {
     Write-Host "[OK] Installation complete!" -ForegroundColor Green
     Write-Host ""
     Write-Host "Next: Run '.\SearXNG for Windows.bat' to start the server." -ForegroundColor Cyan
+    exit 0
 }
 catch {
     Write-Host ""

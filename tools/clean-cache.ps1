@@ -1,4 +1,4 @@
-# SearXNG for Windows — Multi-Tier Cache & Storage Optimizer
+﻿# SearXNG for Windows — Multi-Tier Cache & Storage Optimizer
 # Safely removes temporary files, caches, unused translation sources, and development assets.
 #
 # Usage:
@@ -29,7 +29,7 @@ $pythonExe = Join-Path $workspaceRoot "python\python.exe"
 # skip it.
 $trackedFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 if (Get-Command "git" -ErrorAction SilentlyContinue) {
-    $trackedRaw = @(& git -C $workspaceRoot ls-files 2>$null)
+    $trackedRaw = @(& git -c core.quotePath=false -C $workspaceRoot ls-files 2>$null)
     if ($LASTEXITCODE -eq 0) {
         foreach ($relPath in $trackedRaw) {
             if ($relPath) {
@@ -98,21 +98,21 @@ function Remove-DirectorySafe {
 Write-Host "[1/5] Cleaning Python bytecode and temporary caches..." -ForegroundColor Yellow
 
 # 1.1 Remove __pycache__ directories
-$pycacheDirs = Get-ChildItem -Path $workspaceRoot -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
+$pycacheDirs = Get-ChildItem -LiteralPath $workspaceRoot -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -notmatch '\\\.git\\' }
 foreach ($dir in $pycacheDirs) {
     Remove-DirectorySafe -DirPath $dir.FullName
 }
 
 # 1.2 Remove stray .pyc and .pyo files
-$pycFiles = Get-ChildItem -Path $workspaceRoot -Recurse -File -Include "*.pyc", "*.pyo" -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -notmatch '\\\.git\\' }
+$pycFiles = Get-ChildItem -LiteralPath $workspaceRoot -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { ($_.Extension -eq '.pyc' -or $_.Extension -eq '.pyo') -and $_.FullName -notmatch '\\\.git\\' }
 foreach ($f in $pycFiles) {
     Remove-FileSafe -FilePath $f.FullName
 }
 
 # 1.3 Remove temporary files (.tmp_*)
-$tmpFiles = Get-ChildItem -Path $workspaceRoot -Recurse -File -Filter ".tmp_*" -ErrorAction SilentlyContinue |
+$tmpFiles = Get-ChildItem -LiteralPath $workspaceRoot -Recurse -File -Filter ".tmp_*" -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -notmatch '\\\.git\\' }
 foreach ($tmp in $tmpFiles) {
     Remove-FileSafe -FilePath $tmp.FullName
@@ -120,7 +120,7 @@ foreach ($tmp in $tmpFiles) {
 
 # 1.4 Remove Ruff cache
 $ruffCache = Join-Path $workspaceRoot ".ruff_cache"
-if (Test-Path $ruffCache) { Remove-DirectorySafe -DirPath $ruffCache }
+if (Test-Path -LiteralPath $ruffCache) { Remove-DirectorySafe -DirPath $ruffCache }
 
 
 # --- Stage 2: Unused Runtime Assets (PO sources & Source Maps) ---
@@ -129,8 +129,8 @@ Write-Host "[2/5] Cleaning unused translation sources (.po) & source maps (.map)
 # 2.1 SearXNG translations: Remove .po files (Python gettext only reads compiled .mo at runtime).
 #     Git-tracked .po sources are preserved by Remove-FileSafe.
 $translationsDir = Join-Path $workspaceRoot "python\Lib\site-packages\searx\translations"
-if (Test-Path $translationsDir) {
-    $poFiles = Get-ChildItem -Path $translationsDir -Recurse -File -Filter "*.po" -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $translationsDir) {
+    $poFiles = Get-ChildItem -LiteralPath $translationsDir -Recurse -File -Filter "*.po" -ErrorAction SilentlyContinue
     foreach ($po in $poFiles) {
         Remove-FileSafe -FilePath $po.FullName
     }
@@ -138,8 +138,8 @@ if (Test-Path $translationsDir) {
 
 # 2.2 Themes static: Remove JS/CSS source maps (*.js.map, *.css.map)
 $staticDir = Join-Path $workspaceRoot "python\Lib\site-packages\searx\static"
-if (Test-Path $staticDir) {
-    $mapFiles = Get-ChildItem -Path $staticDir -Recurse -File -Include "*.map" -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $staticDir) {
+    $mapFiles = Get-ChildItem -LiteralPath $staticDir -Recurse -File -Filter "*.map" -ErrorAction SilentlyContinue
     foreach ($m in $mapFiles) {
         Remove-FileSafe -FilePath $m.FullName
     }
@@ -152,9 +152,9 @@ if ($Deep -or $PruneBabel) {
 
     # 3.1 Prune unneeded Babel locale-data files (keep root + major languages: en, ja, zh, de, fr, es, it, ko, ru, pt)
     $babelLocaleDir = Join-Path $workspaceRoot "python\Lib\site-packages\babel\locale-data"
-    if (Test-Path $babelLocaleDir) {
+    if (Test-Path -LiteralPath $babelLocaleDir) {
         $allowedPrefixes = @('root', 'en', 'ja', 'zh', 'de', 'fr', 'es', 'it', 'ko', 'ru', 'pt')
-        $localeFiles = Get-ChildItem -Path $babelLocaleDir -File -Filter "*.dat" -ErrorAction SilentlyContinue
+        $localeFiles = Get-ChildItem -LiteralPath $babelLocaleDir -File -Filter "*.dat" -ErrorAction SilentlyContinue
         $babelPrunedCount = 0
         foreach ($lf in $localeFiles) {
             $baseName = $lf.BaseName.Split('_')[0].ToLower()

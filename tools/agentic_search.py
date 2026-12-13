@@ -406,7 +406,7 @@ class QueryOptimizer:
     @classmethod
     def classify_intent(cls, query: str) -> str:
         """Classify search intent into 'code', 'academic', 'news', or 'general'."""
-        lower = query.lower()
+        lower = query.lower() if isinstance(query, str) else ""
         words = set(re.findall(r"\b[a-z0-9_+#.-]+\b", lower))
 
         code_matches = len(words & cls.CODE_KEYWORDS)
@@ -449,10 +449,11 @@ class QueryOptimizer:
     @classmethod
     def extract_keywords(cls, query: str) -> list[str]:
         """Extract meaningful keywords removing common stopwords."""
-        tokens = MultilingualTokenizer.tokenize(query)
+        safe_q = query if isinstance(query, str) else ""
+        tokens = MultilingualTokenizer.tokenize(safe_q)
         non_single = [t for t in tokens if len(t) > 1]
         keywords: list[str] = [t for t in non_single if t not in STOP_WORDS]
-        return keywords or non_single or [query.lower()]
+        return keywords or non_single or ([safe_q.lower()] if safe_q.strip() else [])
 
 
 class DomainScorer:
@@ -647,11 +648,22 @@ class BM25PassageExtractor:
             if not b:
                 continue
 
-            # Code block preserves its structure
-            if b.startswith("```") and b.endswith("```"):
+            # Code block preserves its structure while honoring max_chars and balanced fences
+            if b.startswith("```"):
                 if buffer:
                     passages.append(buffer.strip())
                     buffer = ""
+                if not b.endswith("```") or len(b) <= 3:
+                    b = f"{b}\n```"
+                if len(b) > max_chars:
+                    first_nl = b.find("\n")
+                    open_fence = b[:first_nl] if first_nl != -1 else "```"
+                    inner = b[first_nl + 1 :] if first_nl != -1 else b[3:]
+                    if inner.endswith("```"):
+                        inner = inner[:-3].rstrip("\n")
+                    overhead = len(open_fence) + len("\n\n```")
+                    keep_len = max(1, max_chars - overhead)
+                    b = f"{open_fence}\n{inner[:keep_len].rstrip()}\n```"
                 passages.append(b)
                 continue
 
@@ -1013,7 +1025,8 @@ class TokenBudgeter:
             md_lines.append(f"### 🎯 BM25 ハイライト{q_label}\n")
             for idx, h in enumerate(highlights, 1):
                 if h.startswith("```"):
-                    md_lines.append(f"**[{idx}]**\n{h}\n")
+                    safe_h = h if (len(h) > 3 and h.rstrip().endswith("```")) else f"{h.rstrip()}\n```"
+                    md_lines.append(f"**[{idx}]**\n{safe_h}\n")
                 else:
                     quoted = "\n".join(f"> {line}" for line in h.split("\n"))
                     md_lines.append(f"**[{idx}]**\n{quoted}\n")
@@ -1059,9 +1072,10 @@ class TokenBudgeter:
             body_chunks: list[str] = []
             if item.highlights:
                 for h in item.highlights:
-                    # If highlight is a code block, keep it raw, otherwise format as quote
+                    # If highlight is a code block, keep it raw (ensuring closed fence), otherwise format as quote
                     if h.startswith("```"):
-                        body_chunks.append(f"{h}\n")
+                        safe_h = h if (len(h) > 3 and h.rstrip().endswith("```")) else f"{h.rstrip()}\n```"
+                        body_chunks.append(f"{safe_h}\n")
                     else:
                         quoted = "\n".join(f"> {line}" for line in h.split("\n"))
                         body_chunks.append(f"{quoted}\n")
@@ -1163,8 +1177,13 @@ def execute_scrape_pipeline(
         }
 
     scrape_kwargs: dict[str, Any] = {"max_length": max_len}
-    if timeout is not None:
-        scrape_kwargs["timeout"] = timeout
+    if timeout is not None and not isinstance(timeout, bool):
+        try:
+            t_val = float(timeout)
+            if math.isfinite(t_val) and t_val > 0:
+                scrape_kwargs["timeout"] = t_val
+        except (ValueError, TypeError, OverflowError):
+            pass
     if base_url is not None:
         scrape_kwargs["base_url"] = base_url
     try:
@@ -1226,7 +1245,7 @@ def execute_scrape_pipeline(
         score=1.0,
         highlights=highlights or ([content[:600]] if content else []),
         full_content=content,
-        is_scraped=True,
+        is_scraped=bool(content),
     )
 
     return {
@@ -1237,7 +1256,7 @@ def execute_scrape_pipeline(
         "intent": "scrape",
         "content": content,
         "highlights": highlights,
-        "results": [result_item.to_dict()],
+        "results": [result_item.to_dict()] if content else [],
         "results_count": 1 if content else 0,
         "scraped_count": 1 if content else 0,
         "is_truncated": is_truncated,
@@ -1321,23 +1340,57 @@ def execute_unified_search(
 
     # Balanced Retrieval Pipeline
     if norm_mode == "balanced":
-        retrieval_resp = execute_retrieval_search(
-            query=raw_input,
-            search_func=search_func,
-            scrape_func=scrape_func,
-            mode="balanced",
-            count=max_res,
-            categories=categories or "",
-            engines=engines or "",
-            time_range=time_range or "",
-            include_domains=include_domains,
-            exclude_domains=exclude_domains,
-            max_tokens=max_tok,
-            pageno=page_val,
-            base_url=base_url,
-            timeout=eff_timeout,
-            **kwargs,
-        )
+        _bound_keys = {
+            "query",
+            "search_func",
+            "scrape_func",
+            "mode",
+            "count",
+            "categories",
+            "engines",
+            "time_range",
+            "include_domains",
+            "exclude_domains",
+            "max_tokens",
+            "pageno",
+            "base_url",
+            "timeout",
+        }
+        extra_kwargs = {k: v for k, v in kwargs.items() if k not in _bound_keys}
+        try:
+            retrieval_resp = execute_retrieval_search(
+                query=raw_input,
+                search_func=search_func,
+                scrape_func=scrape_func,
+                mode="balanced",
+                count=max_res,
+                categories=categories or "",
+                engines=engines or "",
+                time_range=time_range or "",
+                include_domains=include_domains,
+                exclude_domains=exclude_domains,
+                max_tokens=max_tok,
+                pageno=page_val,
+                base_url=base_url,
+                timeout=eff_timeout,
+                **extra_kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001 - backend failure must not crash unified search
+            err_text = str(exc)
+            return {
+                "mode": "balanced",
+                "search_depth": norm_depth,
+                "query": raw_input,
+                "results": [],
+                "results_count": 0,
+                "scraped_count": 0,
+                "max_tokens": max_tok,
+                "page": page_val,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "error": err_text,
+                "markdown": f"### 検索エラー\n\n{err_text}",
+                "rag_prompt": "",
+            }
         out = retrieval_resp.to_dict()
         out["markdown"] = retrieval_resp.to_markdown()
         out["rag_prompt"] = TokenBudgeter.build_rag_prompt(raw_input, out["markdown"])
@@ -1501,23 +1554,31 @@ def execute_unified_search(
     # Speculative fetching & BM25 highlight extraction (for deep advanced/code modes)
     should_scrape = norm_mode == "deep" and norm_depth in ("advanced", "code") and include_highlights
     if should_scrape:
-        fetcher = SpeculativeFetcher(
-            scrape_func=scrape_func,
-            resolve_dns=bool(kwargs.get("resolve_dns", False)),
-        )
-        extractor = BM25PassageExtractor()
-        fetcher.fetch_pages(
-            top_candidates,
-            max_fetch=max_res,
-            scrape_length=scrape_len,
-            timeout=eff_timeout if eff_timeout is not None else 6.0,
-            base_url=base_url,
-        )
+        scrape_timeout = 6.0
+        if eff_timeout is not None:
+            elapsed_search = time.perf_counter() - t0
+            scrape_timeout = eff_timeout if elapsed_search < 0.05 else (eff_timeout - elapsed_search)
+        if scrape_timeout > 0.1:
+            fetcher = SpeculativeFetcher(
+                scrape_func=scrape_func,
+                resolve_dns=bool(kwargs.get("resolve_dns", False)),
+            )
+            extractor = BM25PassageExtractor()
+            fetcher.fetch_pages(
+                top_candidates,
+                max_fetch=max_res,
+                scrape_length=scrape_len,
+                timeout=scrape_timeout,
+                base_url=base_url,
+            )
 
-        for item in top_candidates:
-            if item.is_scraped and item.full_content:
-                item.highlights = extractor.extract_highlights(item.full_content, clean_q, top_k=2)
-            else:
+            for item in top_candidates:
+                if item.is_scraped and item.full_content:
+                    item.highlights = extractor.extract_highlights(item.full_content, clean_q, top_k=2)
+                else:
+                    item.highlights = [item.content] if item.content else []
+        else:
+            for item in top_candidates:
                 item.highlights = [item.content] if item.content else []
     else:
         for item in top_candidates:
@@ -1578,8 +1639,12 @@ def execute_deep_search(
     depth_norm = (search_depth or "advanced").strip().lower()
     if is_url_input(query):
         mode = "scrape"
+    elif depth_norm in ("fast", "json_lite"):
+        mode = "fast"
+    elif depth_norm in ("balanced", "retrieval"):
+        mode = "balanced"
     else:
-        mode = "fast" if depth_norm in ("fast", "json_lite") else "deep"
+        mode = "deep"
     return execute_unified_search(
         query=query,
         search_func=search_func,

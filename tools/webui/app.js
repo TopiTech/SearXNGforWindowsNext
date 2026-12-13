@@ -431,10 +431,10 @@
             runScrapeMode(q);
           } else {
             setMode(m, true);
-            if (q) {
+            if (q && (m === 'classic' || m === 'deep')) {
               if (m === 'classic') runClassicSearch(q, pg);
               else runUnifiedSearch(q);
-            } else {
+            } else if (!q) {
               cancelPendingRequest();
               activeRequestContainer = null;
               var rList = document.getElementById('results-container');
@@ -532,6 +532,10 @@
       var activeSuggestIndex = -1;
 
       function closeSuggest() {
+        if (suggestDebounceTimer) {
+          clearTimeout(suggestDebounceTimer);
+          suggestDebounceTimer = null;
+        }
         if (suggestAbortController) {
           try { suggestAbortController.abort(); } catch (e) {}
           suggestAbortController = null;
@@ -760,6 +764,11 @@
 
       function setMode(mode) {
         var skipHistory = arguments[1];
+        var prevMode = state.mode;
+        closeSuggest();
+        if (mode !== prevMode && (!skipHistory || mode === 'agent' || mode === 'settings')) {
+          cancelPendingRequest();
+        }
         state.mode = mode;
         state.selectedCardIndex = -1;
         document.querySelectorAll('.nav-tab').forEach(function (t) {
@@ -1368,7 +1377,7 @@
             state.jsonStr = JSON.stringify(res, null, 2);
 
             var badges = document.getElementById('telemetry-badges');
-            if (telBar) telBar.classList.add('visible');
+            if (telBar && state.mode === 'deep') telBar.classList.add('visible');
             if (badges) {
               var partialBadge = norm.partial ? '<span class="pill" style="color:var(--amber);">部分結果</span>' : '';
               badges.innerHTML =
@@ -1381,7 +1390,7 @@
 
             renderSearchResults(norm.items, query);
             updateContextView();
-            updateUrlState(false);
+            if (state.mode === 'deep') updateUrlState(false);
           })
           .catch(function (err) {
             if (err.name === 'AbortError') {
@@ -1988,7 +1997,7 @@
             state.jsonStr = JSON.stringify(res, null, 2);
 
             var badges = document.getElementById('telemetry-badges');
-            if (telBar) telBar.classList.add('visible');
+            if (telBar && state.mode === 'deep') telBar.classList.add('visible');
             if (badges) {
               badges.innerHTML =
                 '<span class="pill pill-emerald">' + icon('check', 'ui-icon-sm') + ' 本文抽出完了 (' + escapeHtml(res.char_count || 0) + ' 文字)</span>' +
@@ -2026,7 +2035,7 @@
             card.appendChild(pre);
             container.appendChild(card);
             updateContextView();
-            updateUrlState(false);
+            if (state.mode === 'deep') updateUrlState(false);
           })
           .catch(function (err) {
             if (err.name === 'AbortError') {
@@ -2202,7 +2211,7 @@
             testBtn.disabled = true;
             testBtn.innerHTML = '<span class="ui-spinner"></span>';
             var t0 = performance.now();
-            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(e.name) + '&mode=classic')
+            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(e.name) + '&mode=classic&no_fallback=1')
               .then(function (res) {
                 var elapsed = Math.round(performance.now() - t0);
                 testBtn.disabled = false;
@@ -2253,10 +2262,10 @@
             });
             state.settingsCategories = res.categories || [];
             if (!safeGetStorage('sxng_pref_safesearch', null) && res.safesearch !== undefined && document.getElementById('pref-safesearch')) {
-              document.getElementById('pref-safesearch').value = String(res.safesearch);
+              setSelectValue('pref-safesearch', String(res.safesearch), '1');
             }
             if (!safeGetStorage('sxng_pref_autocomplete', null) && res.autocomplete && document.getElementById('pref-autocomplete')) {
-              document.getElementById('pref-autocomplete').value = String(res.autocomplete);
+              setSelectValue('pref-autocomplete', String(res.autocomplete), 'duckduckgo');
             }
 
             document.getElementById('stat-active-engines').textContent = res.active_engines + ' / ' + res.total_engines;
@@ -2406,6 +2415,8 @@
       });
 
       addListener('btn-save-settings-engines', 'click', function () {
+        var saveBtn = document.getElementById('btn-save-settings-engines');
+        if (saveBtn && saveBtn.disabled) return;
         var disabled = [];
         var enabled = [];
         state.settingsEngines.forEach(function (e) {
@@ -2424,6 +2435,7 @@
           return;
         }
 
+        if (saveBtn) saveBtn.disabled = true;
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2451,6 +2463,9 @@
           })
           .catch(function () {
             showToast('保存に失敗しました', true);
+          })
+          .finally(function () {
+            if (saveBtn) saveBtn.disabled = false;
           });
       });
 
@@ -2481,12 +2496,15 @@
       loadGeneralPreferences();
 
       addListener('btn-save-general-prefs', 'click', function () {
+        var savePrefsBtn = document.getElementById('btn-save-general-prefs');
+        if (savePrefsBtn && savePrefsBtn.disabled) return;
         var mode = document.getElementById('pref-default-mode') ? document.getElementById('pref-default-mode').value : 'deep';
         var ss = document.getElementById('pref-safesearch') ? document.getElementById('pref-safesearch').value : '1';
         var count = document.getElementById('pref-default-count') ? document.getElementById('pref-default-count').value : '10';
         var tok = document.getElementById('pref-default-tokens') ? document.getElementById('pref-default-tokens').value : '3000';
         var ac = document.getElementById('pref-autocomplete') ? document.getElementById('pref-autocomplete').value : 'duckduckgo';
 
+        if (savePrefsBtn) savePrefsBtn.disabled = true;
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2512,10 +2530,16 @@
           })
           .catch(function () {
             showToast('一般設定の保存に失敗しました', true);
+          })
+          .finally(function () {
+            if (savePrefsBtn) savePrefsBtn.disabled = false;
           });
       });
 
       addListener('btn-reset-general-prefs', 'click', function () {
+        var resetPrefsBtn = document.getElementById('btn-reset-general-prefs');
+        if (resetPrefsBtn && resetPrefsBtn.disabled) return;
+        if (resetPrefsBtn) resetPrefsBtn.disabled = true;
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2545,6 +2569,9 @@
           })
           .catch(function () {
             showToast('初期設定の復元に失敗しました', true);
+          })
+          .finally(function () {
+            if (resetPrefsBtn) resetPrefsBtn.disabled = false;
           });
       });
 
@@ -2818,15 +2845,17 @@
       if (initQ) {
         document.getElementById('q').value = initQ;
         syncInputOptionsVisibility();
-        suppressUrlSync = true;
-        try {
-          if (state.mode === 'classic' && initPage > 1) {
-            runClassicSearch(initQ, initPage);
-          } else {
-            executeCurrentAction();
+        if (state.mode === 'deep' || state.mode === 'classic') {
+          suppressUrlSync = true;
+          try {
+            if (state.mode === 'classic' && initPage > 1) {
+              runClassicSearch(initQ, initPage);
+            } else {
+              executeCurrentAction();
+            }
+          } finally {
+            suppressUrlSync = false;
           }
-        } finally {
-          suppressUrlSync = false;
         }
       }
     })();

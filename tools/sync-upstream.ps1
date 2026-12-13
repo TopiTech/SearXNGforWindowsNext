@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$UpstreamUrl = "https://github.com/searxng/searxng.git",
     [string]$Ref = "master",
     [string]$TempDir = ".upstream-tmp",
@@ -20,6 +20,19 @@ function Initialize-Directory {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) {
         New-Item -ItemType Directory -Path $Path | Out-Null
+    }
+}
+
+function Assert-UpstreamUrl {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) {
+        throw "UpstreamUrl must not be empty."
+    }
+    if ($Url -match '[\r\n\x00-\x1f\x7f]' -or $Url.TrimStart().StartsWith("-")) {
+        throw "Invalid UpstreamUrl: $Url"
+    }
+    if ($Url -notmatch '^(https?|git)://[^\s]+$') {
+        throw "Unsupported UpstreamUrl scheme (expected http://, https://, or git://): $Url"
     }
 }
 
@@ -145,9 +158,10 @@ try {
     }
     Initialize-Directory $tempRoot
 
+    Assert-UpstreamUrl $UpstreamUrl
     Write-Host "Cloning sparse checkout from upstream..." -ForegroundColor Green
     Invoke-GitAction -GitArgs @("init") -WorkingDirectory $tempRoot
-    Invoke-GitAction -GitArgs @("remote", "add", "upstream", $UpstreamUrl) -WorkingDirectory $tempRoot
+    Invoke-GitAction -GitArgs @("remote", "add", "upstream", "--", $UpstreamUrl) -WorkingDirectory $tempRoot
     Invoke-GitAction -GitArgs @("config", "--local", "core.protectNTFS", "false") -WorkingDirectory $tempRoot
     Invoke-GitAction -GitArgs @("sparse-checkout", "init", "--no-cone") -WorkingDirectory $tempRoot
 

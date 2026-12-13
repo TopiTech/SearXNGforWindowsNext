@@ -523,19 +523,33 @@ def _wildcard_prefix_is_blocked(prefix: str) -> bool:
             # Also check any embedded dash-separated IPv4/hex substrings inside mixed labels (e.g., app-127-0-0-1)
             p_idx = 0
             while p_idx < len(parts):
-                matched_dash_span = False
-                for seg_len in range(4, 1, -1):
-                    sub = parts[p_idx : p_idx + seg_len]
-                    if len(sub) == seg_len and all(_WILDCARD_IPV4_PART.fullmatch(p) for p in sub):
-                        ip_v4 = _parse_ipv4_candidate(".".join(sub))
+                if not _WILDCARD_IPV4_PART.fullmatch(parts[p_idx]):
+                    p_idx += 1
+                    continue
+                p_end = p_idx
+                while p_end < len(parts) and _WILDCARD_IPV4_PART.fullmatch(parts[p_end]):
+                    p_end += 1
+                run_len = p_end - p_idx
+                if run_len >= 4:
+                    # Check every sliding 4-part window so prepended public octets cannot hide
+                    # a trailing private/loopback IPv4 (e.g., 8-8-169-254-169-254.nip.io).
+                    for w_start in range(p_idx, p_end - 3):
+                        ip_v4 = _parse_ipv4_candidate(".".join(parts[w_start : w_start + 4]))
                         if ip_v4 is None or _is_ip_blocked(ip_v4):
                             return True
                         matched_any = True
-                        p_idx += seg_len
-                        matched_dash_span = True
-                        break
-                if not matched_dash_span:
-                    p_idx += 1
+                    rem = run_len % 4
+                    if rem in (2, 3):
+                        ip_v4 = _parse_ipv4_candidate(".".join(parts[p_end - rem : p_end]))
+                        if ip_v4 is None or _is_ip_blocked(ip_v4):
+                            return True
+                        matched_any = True
+                elif run_len in (2, 3):
+                    ip_v4 = _parse_ipv4_candidate(".".join(parts[p_idx:p_end]))
+                    if ip_v4 is None or _is_ip_blocked(ip_v4):
+                        return True
+                    matched_any = True
+                p_idx = p_end
             for sub_p in parts:
                 if _WILDCARD_HEX8_PATTERN.fullmatch(sub_p):
                     ip_int = int(sub_p, 16)
@@ -558,23 +572,23 @@ def _wildcard_prefix_is_blocked(prefix: str) -> bool:
             run_end = i
             while run_end < len(labels) and _WILDCARD_IPV4_PART.fullmatch(labels[run_end]):
                 run_end += 1
-            j = i
-            while j < run_end:
-                span_len = run_end - j
-                if span_len >= 4:
-                    ip_v4 = _parse_ipv4_candidate(".".join(labels[j : j + 4]))
+            run_len = run_end - i
+            if run_len >= 4:
+                # Check every sliding 4-label window so prepended public octets cannot mask
+                # a rightmost private/loopback IPv4 (e.g., 8.8.169.254.169.254.nip.io).
+                for w_start in range(i, run_end - 3):
+                    ip_v4 = _parse_ipv4_candidate(".".join(labels[w_start : w_start + 4]))
                     if ip_v4 is None or _is_ip_blocked(ip_v4):
                         return True
                     matched_any = True
-                    j += 4
-                elif span_len in (2, 3):
-                    ip_v4 = _parse_ipv4_candidate(".".join(labels[j:run_end]))
+                rem = run_len % 4
+                if rem in (2, 3):
+                    ip_v4 = _parse_ipv4_candidate(".".join(labels[run_end - rem : run_end]))
                     if ip_v4 is None or _is_ip_blocked(ip_v4):
                         return True
                     matched_any = True
-                    j = run_end
-                else:
-                    tok = labels[j]
+                elif rem == 1:
+                    tok = labels[run_end - 1]
                     if tok.lower().startswith(("0x", "0o", "0b")) or (tok.isascii() and tok.isdigit()):
                         ip_int_val: int | None = None
                         try:
@@ -590,7 +604,28 @@ def _wildcard_prefix_is_blocked(prefix: str) -> bool:
                             if ip_v4 is None or _is_ip_blocked(ip_v4):
                                 return True
                             matched_any = True
-                    j += 1
+            elif run_len in (2, 3):
+                ip_v4 = _parse_ipv4_candidate(".".join(labels[i:run_end]))
+                if ip_v4 is None or _is_ip_blocked(ip_v4):
+                    return True
+                matched_any = True
+            else:
+                tok = labels[i]
+                if tok.lower().startswith(("0x", "0o", "0b")) or (tok.isascii() and tok.isdigit()):
+                    ip_int_val_single: int | None = None
+                    try:
+                        ip_int_val_single = int(tok, 0)
+                    except ValueError:
+                        ip_int_val_single = None
+                    if ip_int_val_single is not None and 0 <= ip_int_val_single <= 0xFFFFFFFF:
+                        if _is_ip_blocked(ipaddress.IPv4Address(ip_int_val_single)):
+                            return True
+                        matched_any = True
+                    else:
+                        ip_v4 = _parse_ipv4_candidate(tok)
+                        if ip_v4 is None or _is_ip_blocked(ip_v4):
+                            return True
+                        matched_any = True
             i = run_end
             continue
 

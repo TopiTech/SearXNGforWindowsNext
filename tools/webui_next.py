@@ -518,7 +518,15 @@ def _scrape_url_direct(
                 location = response.headers.get("location")
                 if not location or not location.strip():
                     raise RuntimeError(f"Redirect without Location header (status {response.status_code})")
-                current_url = urllib.parse.urljoin(safe_url, location.strip())
+                try:
+                    current_url = urllib.parse.urljoin(safe_url, location.strip())
+                except ValueError as exc:
+                    return {
+                        "url": clean_url,
+                        "content": "",
+                        "error": f"リダイレクト先URLが不正です: {exc}",
+                        "error_code": "blocked",
+                    }
         else:
             raise RuntimeError("Too many redirects")
 
@@ -756,6 +764,7 @@ def _search_in_process(
     base_url: str | None = None,
     timeout: float | None = None,
     request_snapshot: dict[str, Any] | None = None,
+    no_fallback: bool = False,
 ) -> dict[str, Any]:
     """Execute SearXNG meta-search in-process when running inside webapp.py, or fallback to HTTP client."""
     clean_query = (query or "").strip()
@@ -800,8 +809,9 @@ def _search_in_process(
         results = data.get("results", [])
 
         # If specialized engine routing returned 0 results, retry once with user's default enabled engines
-        # (Only when engines were explicitly specified without categories, never override a specific user category)
-        if not results and engines.strip() and not categories.strip():
+        # (Only when engines were explicitly specified without categories, never override a specific user category
+        # or explicit no_fallback probes such as the Settings engine ping button)
+        if not results and engines.strip() and not categories.strip() and not no_fallback:
             fallback_form = {"q": clean_query}
             if time_range.strip():
                 fallback_form["time_range"] = time_range.strip()
@@ -895,6 +905,7 @@ def execute_server_deep_search(
     pageno: int = 1,
     base_url: str | None = None,
     timeout: float | None = None,
+    no_fallback: bool = False,
 ) -> dict[str, Any]:
     """Run the unified Search & Scrape pipeline in-process with token & timing telemetry."""
     norm_mode = (
@@ -939,6 +950,7 @@ def execute_server_deep_search(
             base_url=base_url,
             timeout=timeout,
             request_snapshot=req_snapshot,
+            no_fallback=no_fallback,
         )
 
     def _sc_func(
@@ -1006,6 +1018,7 @@ def execute_server_retrieval_search(
     livecrawl: str = "preferred",
     max_age_hours: float | None = None,
     use_cache: bool | None = None,
+    no_fallback: bool = False,
 ) -> dict[str, Any]:
     """Execute high-quality retrieval pipeline in-process, returning GenAI Structured Schema dict."""
     count_int = _parse_int(count, default=5, minimum=1, maximum=50)
@@ -1036,6 +1049,7 @@ def execute_server_retrieval_search(
             base_url=base_url,
             timeout=timeout,
             request_snapshot=req_snapshot,
+            no_fallback=no_fallback,
         )
 
     def _sc_func(
@@ -1454,7 +1468,7 @@ def get_engines_settings_data(
 # (newlines, "- name:" sequences, flow indicators).
 _ENGINE_NAME_RE = re.compile(r"^[A-Za-z0-9_.\- ]{1,64}$")
 
-_SETTINGS_YML_LOCK = threading.Lock()
+_SETTINGS_YML_LOCK = threading.RLock()
 
 
 def _clean_engine_names(raw: Any) -> list[str]:
@@ -1922,30 +1936,34 @@ def save_engines_settings_data(
 
     # 1. Persist engine enablement directly into config/settings.yml when engines were supplied.
     # General-preferences-only POSTs ({safesearch, default_mode, autocomplete}) must not fail YAML sync
-    # with "no engine names provided".
+    # with "no engine names provided". Hold _SETTINGS_YML_LOCK across both YAML write and live in-memory
+    # mutation so concurrent WSGI threads cannot leave settings.yml and se.engines out of sync.
+    en_set = set(clean_en)
+    clean_dis = [name for name in clean_dis if name not in en_set]
     sync_error: str | None = None
-    if has_engine_changes or not has_general_prefs:
-        sync_result = sync_engines_to_settings_file_result(clean_en, clean_dis)
-        synced_yml = sync_result.persisted
-        sync_error = sync_result.error
-    else:
-        synced_yml = True
+    with _SETTINGS_YML_LOCK:
+        if has_engine_changes or not has_general_prefs:
+            sync_result = sync_engines_to_settings_file_result(clean_en, clean_dis)
+            synced_yml = sync_result.persisted
+            sync_error = sync_result.error
+        else:
+            synced_yml = True
 
-    # 2. Live in-memory update for the running process (keep engine state aligned)
-    se = None
-    if webapp_mod is not None:
-        searx_pkg = getattr(webapp_mod, "searx", None)
-        if searx_pkg:
-            se = getattr(searx_pkg, "engines", None)
-    if se is None:
-        se = sys.modules.get("searx.engines")
-    if se and hasattr(se, "engines"):
-        for name in clean_en:
-            if name in se.engines:
-                se.engines[name].disabled = False
-        for name in clean_dis:
-            if name in se.engines:
-                se.engines[name].disabled = True
+        # 2. Live in-memory update for the running process (keep engine state aligned)
+        se = None
+        if webapp_mod is not None:
+            searx_pkg = getattr(webapp_mod, "searx", None)
+            if searx_pkg:
+                se = getattr(searx_pkg, "engines", None)
+        if se is None:
+            se = sys.modules.get("searx.engines")
+        if se and hasattr(se, "engines"):
+            for name in clean_en:
+                if name in se.engines:
+                    se.engines[name].disabled = False
+            for name in clean_dis:
+                if name in se.engines:
+                    se.engines[name].disabled = True
 
     # 3. Update active request preferences if available
     if webapp_mod is not None:
@@ -2382,16 +2400,20 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
 
       scrapeBtn.addEventListener('click', function () {
         var existingBox = art.querySelector('.sxng-ai-scrape-box');
-        if (existingBox) {
+        if (existingBox && existingBox.dataset.failed !== '1') {
           var isHidden = existingBox.style.display === 'none';
           existingBox.style.display = isHidden ? 'block' : 'none';
           scrapeBtn.setAttribute('aria-expanded', isHidden ? 'true' : 'false');
           return;
         }
-        var box = document.createElement('div');
+        var box = existingBox || document.createElement('div');
         box.className = 'sxng-ai-scrape-box';
+        box.dataset.failed = '0';
+        box.style.display = 'block';
         box.innerHTML = '<span>⏳ 本文を抽出中 (trafilatura)...</span>';
-        art.appendChild(box);
+        if (!existingBox) {
+          art.appendChild(box);
+        }
         scrapeBtn.disabled = true;
         scrapeBtn.setAttribute('aria-expanded', 'true');
 
@@ -2414,9 +2436,11 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
           .then(function (res) {
             scrapeBtn.disabled = false;
             if (res.error) {
+              box.dataset.failed = '1';
               box.innerHTML = '<div style="color:#ef4444;">⚠️ ' + escapeHtml(res.error) + '</div>';
               return;
             }
+            box.dataset.failed = '0';
             var tok = res.estimated_tokens || estimateTokens(res.content || '');
             box.innerHTML = '';
             var header = document.createElement('div');
@@ -2449,6 +2473,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
           })
           .catch(function (err) {
             scrapeBtn.disabled = false;
+            box.dataset.failed = '1';
             var label = (err && typeof err.status === 'number') ? '抽出エラー: ' : '通信エラー: ';
             var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
             box.innerHTML = '<div style="color:#ef4444;">⚠️ ' + label + escapeHtml(msg) + '</div>';
@@ -2487,6 +2512,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
       inlineDeepBtn.setAttribute('aria-expanded', 'false');
       inlineDeepBtn.setAttribute('aria-controls', 'sxng-ai-deep-drawer');
       inlineDeepBtn.addEventListener('click', function () {
+        if (deepDrawer.dataset.loading === '1') return;
         if (deepDrawer.classList.contains('open') && deepDrawer.dataset.loaded === '1') {
           deepDrawer.classList.remove('open');
           inlineDeepBtn.setAttribute('aria-expanded', 'false');
@@ -2503,6 +2529,8 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
           return;
         }
 
+        deepDrawer.dataset.loading = '1';
+        inlineDeepBtn.disabled = true;
         deepDrawer.innerHTML = '<div>⚡ <strong>Agentic Deep Search 実行中...</strong> (並列本文抽出 + BM25 ハイライト + ドメイン評価)</div>';
         fetch(_basePrefix + '/deep_search?q=' + encodeURIComponent(q) + '&depth=advanced&max_results=5&max_tokens=3000')
           .then(function (r) {
@@ -2518,6 +2546,8 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
             return r.json();
           })
           .then(function (res) {
+            deepDrawer.dataset.loading = '0';
+            inlineDeepBtn.disabled = false;
             if (res.error) {
               deepDrawer.innerHTML = '<div style="color:#ef4444;">⚠️ ' + escapeHtml(res.error) + '</div>';
               return;
@@ -2552,7 +2582,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
 
             var openWsLink = document.createElement('a');
             openWsLink.className = 'sxng-ai-btn';
-            openWsLink.href = '/ai?q=' + encodeURIComponent(q) + '&mode=deep';
+            openWsLink.href = _basePrefix + '/ai?q=' + encodeURIComponent(q) + '&mode=deep';
             openWsLink.innerHTML = '🚀 AI Workspace で詳細表示';
 
             btnGroup.appendChild(copyDeepBtn);
@@ -2567,6 +2597,8 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
             deepDrawer.appendChild(pre);
           })
           .catch(function (err) {
+            deepDrawer.dataset.loading = '0';
+            inlineDeepBtn.disabled = false;
             var label = (err && typeof err.status === 'number') ? 'Deep Search エラー: ' : 'Deep Search 通信エラー: ';
             var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
             deepDrawer.innerHTML = '<div style="color:#ef4444;">⚠️ ' + label + escapeHtml(msg) + '</div>';
@@ -4433,7 +4465,7 @@ footer.ws-footer {
         <div class="context-tabs" role="tablist" aria-label="Context Output Format">
           <button type="button" class="ctx-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="ctx-output" data-ctx="markdown">Markdown</button>
           <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="prompt">RAG Prompt</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="preview">Preview</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-preview" data-ctx="preview">Preview</button>
           <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="json">JSON</button>
           <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="curl">API / CLI</button>
         </div>
@@ -5057,10 +5089,10 @@ footer.ws-footer {
             runScrapeMode(q);
           } else {
             setMode(m, true);
-            if (q) {
+            if (q && (m === 'classic' || m === 'deep')) {
               if (m === 'classic') runClassicSearch(q, pg);
               else runUnifiedSearch(q);
-            } else {
+            } else if (!q) {
               cancelPendingRequest();
               activeRequestContainer = null;
               var rList = document.getElementById('results-container');
@@ -5158,6 +5190,10 @@ footer.ws-footer {
       var activeSuggestIndex = -1;
 
       function closeSuggest() {
+        if (suggestDebounceTimer) {
+          clearTimeout(suggestDebounceTimer);
+          suggestDebounceTimer = null;
+        }
         if (suggestAbortController) {
           try { suggestAbortController.abort(); } catch (e) {}
           suggestAbortController = null;
@@ -5386,6 +5422,11 @@ footer.ws-footer {
 
       function setMode(mode) {
         var skipHistory = arguments[1];
+        var prevMode = state.mode;
+        closeSuggest();
+        if (mode !== prevMode && (!skipHistory || mode === 'agent' || mode === 'settings')) {
+          cancelPendingRequest();
+        }
         state.mode = mode;
         state.selectedCardIndex = -1;
         document.querySelectorAll('.nav-tab').forEach(function (t) {
@@ -5994,7 +6035,7 @@ footer.ws-footer {
             state.jsonStr = JSON.stringify(res, null, 2);
 
             var badges = document.getElementById('telemetry-badges');
-            if (telBar) telBar.classList.add('visible');
+            if (telBar && state.mode === 'deep') telBar.classList.add('visible');
             if (badges) {
               var partialBadge = norm.partial ? '<span class="pill" style="color:var(--amber);">部分結果</span>' : '';
               badges.innerHTML =
@@ -6007,7 +6048,7 @@ footer.ws-footer {
 
             renderSearchResults(norm.items, query);
             updateContextView();
-            updateUrlState(false);
+            if (state.mode === 'deep') updateUrlState(false);
           })
           .catch(function (err) {
             if (err.name === 'AbortError') {
@@ -6614,7 +6655,7 @@ footer.ws-footer {
             state.jsonStr = JSON.stringify(res, null, 2);
 
             var badges = document.getElementById('telemetry-badges');
-            if (telBar) telBar.classList.add('visible');
+            if (telBar && state.mode === 'deep') telBar.classList.add('visible');
             if (badges) {
               badges.innerHTML =
                 '<span class="pill pill-emerald">' + icon('check', 'ui-icon-sm') + ' 本文抽出完了 (' + escapeHtml(res.char_count || 0) + ' 文字)</span>' +
@@ -6652,7 +6693,7 @@ footer.ws-footer {
             card.appendChild(pre);
             container.appendChild(card);
             updateContextView();
-            updateUrlState(false);
+            if (state.mode === 'deep') updateUrlState(false);
           })
           .catch(function (err) {
             if (err.name === 'AbortError') {
@@ -6828,7 +6869,7 @@ footer.ws-footer {
             testBtn.disabled = true;
             testBtn.innerHTML = '<span class="ui-spinner"></span>';
             var t0 = performance.now();
-            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(e.name) + '&mode=classic')
+            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(e.name) + '&mode=classic&no_fallback=1')
               .then(function (res) {
                 var elapsed = Math.round(performance.now() - t0);
                 testBtn.disabled = false;
@@ -6879,10 +6920,10 @@ footer.ws-footer {
             });
             state.settingsCategories = res.categories || [];
             if (!safeGetStorage('sxng_pref_safesearch', null) && res.safesearch !== undefined && document.getElementById('pref-safesearch')) {
-              document.getElementById('pref-safesearch').value = String(res.safesearch);
+              setSelectValue('pref-safesearch', String(res.safesearch), '1');
             }
             if (!safeGetStorage('sxng_pref_autocomplete', null) && res.autocomplete && document.getElementById('pref-autocomplete')) {
-              document.getElementById('pref-autocomplete').value = String(res.autocomplete);
+              setSelectValue('pref-autocomplete', String(res.autocomplete), 'duckduckgo');
             }
 
             document.getElementById('stat-active-engines').textContent = res.active_engines + ' / ' + res.total_engines;
@@ -7032,6 +7073,8 @@ footer.ws-footer {
       });
 
       addListener('btn-save-settings-engines', 'click', function () {
+        var saveBtn = document.getElementById('btn-save-settings-engines');
+        if (saveBtn && saveBtn.disabled) return;
         var disabled = [];
         var enabled = [];
         state.settingsEngines.forEach(function (e) {
@@ -7050,6 +7093,7 @@ footer.ws-footer {
           return;
         }
 
+        if (saveBtn) saveBtn.disabled = true;
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -7077,6 +7121,9 @@ footer.ws-footer {
           })
           .catch(function () {
             showToast('保存に失敗しました', true);
+          })
+          .finally(function () {
+            if (saveBtn) saveBtn.disabled = false;
           });
       });
 
@@ -7107,12 +7154,15 @@ footer.ws-footer {
       loadGeneralPreferences();
 
       addListener('btn-save-general-prefs', 'click', function () {
+        var savePrefsBtn = document.getElementById('btn-save-general-prefs');
+        if (savePrefsBtn && savePrefsBtn.disabled) return;
         var mode = document.getElementById('pref-default-mode') ? document.getElementById('pref-default-mode').value : 'deep';
         var ss = document.getElementById('pref-safesearch') ? document.getElementById('pref-safesearch').value : '1';
         var count = document.getElementById('pref-default-count') ? document.getElementById('pref-default-count').value : '10';
         var tok = document.getElementById('pref-default-tokens') ? document.getElementById('pref-default-tokens').value : '3000';
         var ac = document.getElementById('pref-autocomplete') ? document.getElementById('pref-autocomplete').value : 'duckduckgo';
 
+        if (savePrefsBtn) savePrefsBtn.disabled = true;
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -7138,10 +7188,16 @@ footer.ws-footer {
           })
           .catch(function () {
             showToast('一般設定の保存に失敗しました', true);
+          })
+          .finally(function () {
+            if (savePrefsBtn) savePrefsBtn.disabled = false;
           });
       });
 
       addListener('btn-reset-general-prefs', 'click', function () {
+        var resetPrefsBtn = document.getElementById('btn-reset-general-prefs');
+        if (resetPrefsBtn && resetPrefsBtn.disabled) return;
+        if (resetPrefsBtn) resetPrefsBtn.disabled = true;
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -7171,6 +7227,9 @@ footer.ws-footer {
           })
           .catch(function () {
             showToast('初期設定の復元に失敗しました', true);
+          })
+          .finally(function () {
+            if (resetPrefsBtn) resetPrefsBtn.disabled = false;
           });
       });
 
@@ -7444,15 +7503,17 @@ footer.ws-footer {
       if (initQ) {
         document.getElementById('q').value = initQ;
         syncInputOptionsVisibility();
-        suppressUrlSync = true;
-        try {
-          if (state.mode === 'classic' && initPage > 1) {
-            runClassicSearch(initQ, initPage);
-          } else {
-            executeCurrentAction();
+        if (state.mode === 'deep' || state.mode === 'classic') {
+          suppressUrlSync = true;
+          try {
+            if (state.mode === 'classic' && initPage > 1) {
+              runClassicSearch(initQ, initPage);
+            } else {
+              executeCurrentAction();
+            }
+          } finally {
+            suppressUrlSync = false;
           }
-        } finally {
-          suppressUrlSync = false;
         }
       }
     })();
@@ -7753,6 +7814,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             "/api/map",
             "/api/settings/engines",
             "/api/cache",
+            "/api/metrics",
+            "/api/metrics/prometheus",
+            "/metrics",
         }
     )
     _LOOPBACK_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -8207,6 +8271,10 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             _first_present(request.values.get("include_highlights"), payload.get("include_highlights")),
             default=True,
         )
+        no_fallback = _parse_bool(
+            _first_present(request.values.get("no_fallback"), payload.get("no_fallback")),
+            default=False,
+        )
 
         inc_domains = _extract_domain_param(payload, "include_domains", "site")
         exc_domains = _extract_domain_param(payload, "exclude_domains", "exclude_site")
@@ -8223,9 +8291,11 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                 time_range=time_range,
                 include_domains=inc_domains or None,
                 exclude_domains=exc_domains or None,
+                max_tokens=max_tokens,
                 pageno=pageno,
                 base_url=base_url,
                 timeout=timeout,
+                no_fallback=no_fallback,
             )
             if out_fmt in ("markdown", "md"):
                 return Response(res.get("markdown", ""), status=200, mimetype="text/markdown")
@@ -8249,6 +8319,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             pageno=pageno,
             base_url=base_url,
             timeout=timeout,
+            no_fallback=no_fallback,
         )
 
         if out_fmt in ("markdown", "md"):
@@ -8392,20 +8463,21 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     def _active_server_cache() -> retrieval_cache.RetrievalCache | None:
         return retrieval_cache.get_server_cache() if (webapp_mod is not None and hasattr(webapp_mod, "app")) else None
 
-    def _json_payload_or_values() -> dict[str, Any]:
-        payload = request.get_json(silent=True) if request.is_json else None
-        if isinstance(payload, dict):
-            return payload
+    def _json_payload_or_values() -> tuple[dict[str, Any], tuple[Any, int] | None]:
+        if request.is_json:
+            return _parse_optional_json_object()
         out_p: dict[str, Any] = {}
         for k in request.values:
             vals = request.values.getlist(k)
             out_p[k] = vals if len(vals) > 1 else vals[0]
-        return out_p
+        return out_p, None
 
     @app.route("/tavily/search", methods=["POST"])
     @app.route("/api/tavily/search", methods=["POST"])
     def tavily_search_route() -> Any:
-        payload = _json_payload_or_values()
+        payload, err_resp = _json_payload_or_values()
+        if err_resp is not None:
+            return err_resp
         data, code = compat_api.handle_tavily_search(
             payload,
             search_func=_build_compat_search_fn(),
@@ -8417,7 +8489,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/tavily/extract", methods=["POST"])
     @app.route("/api/tavily/extract", methods=["POST"])
     def tavily_extract_route() -> Any:
-        payload = _json_payload_or_values()
+        payload, err_resp = _json_payload_or_values()
+        if err_resp is not None:
+            return err_resp
         data, code = compat_api.handle_tavily_extract(
             payload,
             scrape_func=_compat_scrape_fn,
@@ -8429,7 +8503,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/api/tavily/crawl", methods=["POST"])
     @app.route("/api/crawl", methods=["GET", "POST"])
     def tavily_crawl_route() -> Any:
-        payload = _json_payload_or_values()
+        payload, err_resp = _json_payload_or_values()
+        if err_resp is not None:
+            return err_resp
         data, code = compat_api.handle_tavily_crawl(
             payload,
             scrape_func=_compat_scrape_fn,
@@ -8441,7 +8517,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/api/tavily/map", methods=["POST"])
     @app.route("/api/map", methods=["GET", "POST"])
     def tavily_map_route() -> Any:
-        payload = _json_payload_or_values()
+        payload, err_resp = _json_payload_or_values()
+        if err_resp is not None:
+            return err_resp
         data, code = compat_api.handle_tavily_map(
             payload,
             scrape_func=_compat_scrape_fn,
@@ -8452,7 +8530,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/exa/search", methods=["POST"])
     @app.route("/api/exa/search", methods=["POST"])
     def exa_search_route() -> Any:
-        payload = _json_payload_or_values()
+        payload, err_resp = _json_payload_or_values()
+        if err_resp is not None:
+            return err_resp
         data, code = compat_api.handle_exa_search(
             payload,
             search_func=_build_compat_search_fn(),
@@ -8464,7 +8544,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/exa/contents", methods=["POST"])
     @app.route("/api/exa/contents", methods=["POST"])
     def exa_contents_route() -> Any:
-        payload = _json_payload_or_values()
+        payload, err_resp = _json_payload_or_values()
+        if err_resp is not None:
+            return err_resp
         data, code = compat_api.handle_exa_contents(
             payload,
             scrape_func=_compat_scrape_fn,
@@ -8476,7 +8558,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/exa/find-similar", methods=["POST"])
     @app.route("/api/exa/findSimilar", methods=["POST"])
     def exa_find_similar_route() -> Any:
-        payload = _json_payload_or_values()
+        payload, err_resp = _json_payload_or_values()
+        if err_resp is not None:
+            return err_resp
         data, code = compat_api.handle_exa_find_similar(
             payload,
             search_func=_build_compat_search_fn(),
@@ -8489,7 +8573,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/api/exa/answer", methods=["POST"])
     @app.route("/api/answer", methods=["GET", "POST"])
     def answer_route() -> Any:
-        payload = _json_payload_or_values()
+        payload, err_resp = _json_payload_or_values()
+        if err_resp is not None:
+            return err_resp
         data, code = compat_api.handle_answer(
             payload,
             search_func=_build_compat_search_fn(),
@@ -8502,7 +8588,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/api/exa/research", methods=["POST"])
     @app.route("/api/research", methods=["GET", "POST"])
     def research_route() -> Any:
-        payload = _json_payload_or_values()
+        payload, err_resp = _json_payload_or_values()
+        if err_resp is not None:
+            return err_resp
         data, code = compat_api.handle_research(
             payload,
             search_func=_build_compat_search_fn(),
@@ -8544,7 +8632,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     def cache_route() -> Any:
         srv_cache = retrieval_cache.get_server_cache()
         if request.method == "POST":
-            payload = _json_payload_or_values()
+            payload, err_resp = _json_payload_or_values()
+            if err_resp is not None:
+                return err_resp
             if str(payload.get("action") or "").strip().lower() == "clear":
                 cleared = srv_cache.clear()
                 return jsonify({"success": True, **cleared, "stats": srv_cache.stats()}), 200

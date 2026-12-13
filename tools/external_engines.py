@@ -12,12 +12,20 @@ Disabled by default unless the user explicitly configures their own API key.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
+import math
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Any
+
+from callable_compat import run_daemon_tasks
+
+_HTTP_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError)
 
 
 def _http_get_json(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
@@ -46,6 +54,13 @@ def has_official_apis_configured() -> bool:
     )
 
 
+def _sanitize_country_code(country: Any) -> str:
+    raw = str(country).strip() if isinstance(country, str) else ""
+    if len(raw) >= 2 and raw[:2].isascii() and raw[:2].isalpha():
+        return raw[:2]
+    return ""
+
+
 def fetch_official_api_results(
     query: str,
     *,
@@ -55,98 +70,158 @@ def fetch_official_api_results(
     timeout: float = 4.0,
 ) -> list[dict[str, Any]]:
     """Query configured official BYO-key search APIs and normalize to SearXNG result items."""
-    if not query.strip():
+    clean_query = query.strip() if isinstance(query, str) else ""
+    if not clean_query:
         return []
 
-    out: list[dict[str, Any]] = []
-    eff_count = max(1, min(count, 20))
-    eff_timeout = max(1.0, min(float(timeout), 10.0))
+    eff_count = 10
+    if not isinstance(count, bool) and count is not None:
+        try:
+            eff_count = max(1, min(int(count), 20))
+        except (TypeError, ValueError, OverflowError):
+            eff_count = 10
+
+    eff_timeout = 4.0
+    if not isinstance(timeout, bool) and timeout is not None:
+        try:
+            parsed_to = float(timeout)
+            if math.isfinite(parsed_to):
+                eff_timeout = max(1.0, min(parsed_to, 10.0))
+        except (TypeError, ValueError, OverflowError):
+            eff_timeout = 4.0
+
+    clean_country = _sanitize_country_code(country)
+    clean_time_range = time_range.strip().lower() if isinstance(time_range, str) else ""
+    deadline = time.monotonic() + eff_timeout
+
+    provider_tasks: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = []
 
     # 1. Brave Search API
     brave_key = (os.environ.get("BRAVE_SEARCH_API_KEY") or "").strip()
     if brave_key:
-        params: dict[str, Any] = {"q": query, "count": eff_count}
-        fresh_map = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
-        if time_range in fresh_map:
-            params["freshness"] = fresh_map[time_range]
-        if country:
-            params["country"] = country[:2].upper()
-        url = f"https://api.search.brave.com/res/v1/web/search?{urllib.parse.urlencode(params)}"
-        with contextlib.suppress(OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
-            data = _http_get_json(
-                url,
-                headers={"Accept": "application/json", "X-Subscription-Token": brave_key},
-                timeout=eff_timeout,
-            )
-            web_results = ((data.get("web") or {}).get("results") or []) if isinstance(data.get("web"), dict) else []
-            for rank_i, row in enumerate(web_results, start=1):
-                if not isinstance(row, dict) or not row.get("url"):
-                    continue
-                out.append(
-                    {
-                        "url": str(row["url"]),
-                        "title": str(row.get("title") or ""),
-                        "content": str(row.get("description") or ""),
-                        "engine": "brave_api",
-                        "rank": rank_i,
-                        "published_date": row.get("page_age") or row.get("age"),
-                    }
+
+        def _fetch_brave() -> list[dict[str, Any]]:
+            rem = max(0.2, deadline - time.monotonic())
+            params: dict[str, Any] = {"q": clean_query, "count": eff_count}
+            fresh_map = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
+            if clean_time_range in fresh_map:
+                params["freshness"] = fresh_map[clean_time_range]
+            if clean_country:
+                params["country"] = clean_country.upper()
+            url = f"https://api.search.brave.com/res/v1/web/search?{urllib.parse.urlencode(params)}"
+            items_out: list[dict[str, Any]] = []
+            with contextlib.suppress(*_HTTP_ERRORS):
+                data = _http_get_json(
+                    url,
+                    headers={"Accept": "application/json", "X-Subscription-Token": brave_key},
+                    timeout=rem,
                 )
+                web_obj = data.get("web")
+                raw_web_results = web_obj.get("results") if isinstance(web_obj, dict) else None
+                web_results = raw_web_results if isinstance(raw_web_results, list) else []
+                for rank_i, row in enumerate(web_results, start=1):
+                    if not isinstance(row, dict) or not row.get("url"):
+                        continue
+                    items_out.append(
+                        {
+                            "url": str(row["url"]),
+                            "title": str(row.get("title") or ""),
+                            "content": str(row.get("description") or ""),
+                            "engine": "brave_api",
+                            "rank": rank_i,
+                            "published_date": row.get("page_age") or row.get("age"),
+                        }
+                    )
+            return items_out
+
+        provider_tasks.append(("brave_api", _fetch_brave))
 
     # 2. Google Custom Search JSON API
     gcse_key = (os.environ.get("GOOGLE_CSE_API_KEY") or "").strip()
     gcse_cx = (os.environ.get("GOOGLE_CSE_CX") or "").strip()
     if gcse_key and gcse_cx:
-        params = {"key": gcse_key, "cx": gcse_cx, "q": query, "num": min(eff_count, 10)}
-        dr_map = {"day": "d1", "week": "w1", "month": "m1", "year": "y1"}
-        if time_range in dr_map:
-            params["dateRestrict"] = dr_map[time_range]
-        if country:
-            params["gl"] = country[:2].lower()
-        url = f"https://www.googleapis.com/customsearch/v1?{urllib.parse.urlencode(params)}"
-        with contextlib.suppress(OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
-            data = _http_get_json(url, headers={"Accept": "application/json"}, timeout=eff_timeout)
-            for rank_i, row in enumerate(data.get("items") or [], start=1):
-                if not isinstance(row, dict) or not row.get("link"):
-                    continue
-                out.append(
-                    {
-                        "url": str(row["link"]),
-                        "title": str(row.get("title") or ""),
-                        "content": str(row.get("snippet") or ""),
-                        "engine": "google_cse",
-                        "rank": rank_i,
-                    }
-                )
+
+        def _fetch_gcse() -> list[dict[str, Any]]:
+            rem = max(0.2, deadline - time.monotonic())
+            params: dict[str, Any] = {"key": gcse_key, "cx": gcse_cx, "q": clean_query, "num": min(eff_count, 10)}
+            dr_map = {"day": "d1", "week": "w1", "month": "m1", "year": "y1"}
+            if clean_time_range in dr_map:
+                params["dateRestrict"] = dr_map[clean_time_range]
+            if clean_country:
+                params["gl"] = clean_country.lower()
+            url = f"https://www.googleapis.com/customsearch/v1?{urllib.parse.urlencode(params)}"
+            items_out: list[dict[str, Any]] = []
+            with contextlib.suppress(*_HTTP_ERRORS):
+                data = _http_get_json(url, headers={"Accept": "application/json"}, timeout=rem)
+                raw_items = data.get("items")
+                items_list = raw_items if isinstance(raw_items, list) else []
+                for rank_i, row in enumerate(items_list, start=1):
+                    if not isinstance(row, dict) or not row.get("link"):
+                        continue
+                    items_out.append(
+                        {
+                            "url": str(row["link"]),
+                            "title": str(row.get("title") or ""),
+                            "content": str(row.get("snippet") or ""),
+                            "engine": "google_cse",
+                            "rank": rank_i,
+                        }
+                    )
+            return items_out
+
+        provider_tasks.append(("google_cse", _fetch_gcse))
 
     # 3. Serper Official JSON API
     serper_key = (os.environ.get("SERPER_API_KEY") or "").strip()
     if serper_key:
-        payload: dict[str, Any] = {"q": query, "num": eff_count}
-        tbs_map = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
-        if time_range in tbs_map:
-            payload["tbs"] = tbs_map[time_range]
-        if country:
-            payload["gl"] = country[:2].lower()
-        with contextlib.suppress(OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
-            data = _http_post_json(
-                "https://google.serper.dev/search",
-                payload=payload,
-                headers={"Content-Type": "application/json", "X-API-KEY": serper_key},
-                timeout=eff_timeout,
-            )
-            for rank_i, row in enumerate(data.get("organic") or [], start=1):
-                if not isinstance(row, dict) or not row.get("link"):
-                    continue
-                out.append(
-                    {
-                        "url": str(row["link"]),
-                        "title": str(row.get("title") or ""),
-                        "content": str(row.get("snippet") or ""),
-                        "engine": "serper_api",
-                        "rank": rank_i,
-                        "published_date": row.get("date"),
-                    }
-                )
 
+        def _fetch_serper() -> list[dict[str, Any]]:
+            rem = max(0.2, deadline - time.monotonic())
+            payload: dict[str, Any] = {"q": clean_query, "num": eff_count}
+            tbs_map = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
+            if clean_time_range in tbs_map:
+                payload["tbs"] = tbs_map[clean_time_range]
+            if clean_country:
+                payload["gl"] = clean_country.lower()
+            items_out: list[dict[str, Any]] = []
+            with contextlib.suppress(*_HTTP_ERRORS):
+                data = _http_post_json(
+                    "https://google.serper.dev/search",
+                    payload=payload,
+                    headers={"Content-Type": "application/json", "X-API-KEY": serper_key},
+                    timeout=rem,
+                )
+                raw_organic = data.get("organic")
+                organic_list = raw_organic if isinstance(raw_organic, list) else []
+                for rank_i, row in enumerate(organic_list, start=1):
+                    if not isinstance(row, dict) or not row.get("link"):
+                        continue
+                    items_out.append(
+                        {
+                            "url": str(row["link"]),
+                            "title": str(row.get("title") or ""),
+                            "content": str(row.get("snippet") or ""),
+                            "engine": "serper_api",
+                            "rank": rank_i,
+                            "published_date": row.get("date"),
+                        }
+                    )
+            return items_out
+
+        provider_tasks.append(("serper_api", _fetch_serper))
+
+    if not provider_tasks:
+        return []
+    if len(provider_tasks) == 1:
+        return provider_tasks[0][1]()
+
+    completed, _errors, _timed_out = run_daemon_tasks(
+        provider_tasks,
+        max_workers=len(provider_tasks),
+        timeout=eff_timeout,
+        thread_prefix="ext-engine",
+    )
+    out: list[dict[str, Any]] = []
+    for _name, batch in completed:
+        out.extend(batch)
     return out

@@ -3467,5 +3467,70 @@ class TestPhase5UiSubpathAndPrivacyFixes(unittest.TestCase):
         self.assertIn("_basePrefix", webui_next.SIMPLE_EMBED_JS)
 
 
+class TestComprehensiveReviewWebUIRegressions(unittest.TestCase):
+    """Regression tests for WebUI API boundary, metrics Host guard, malformed JSON, MCP, and client errors."""
+
+    def test_metrics_endpoints_reject_untrusted_host(self) -> None:
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        for path in ("/api/metrics", "/api/metrics/prometheus", "/metrics"):
+            resp = client.get(path, headers={"Host": "attacker.example.com"})
+            self.assertEqual(resp.status_code, 403, f"Expected 403 for {path}")
+
+    def test_compat_and_cache_routes_return_400_on_malformed_json(self) -> None:
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        headers = {"Host": "127.0.0.1:8888", "Content-Type": "application/json"}
+        for path in ("/api/cache", "/tavily/search", "/exa/search"):
+            resp = client.post(path, data="{not valid json", headers=headers)
+            self.assertEqual(resp.status_code, 400, f"Expected 400 for malformed JSON on {path}")
+
+    def test_deep_search_forwards_max_tokens_in_balanced_mode(self) -> None:
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        with patch("webui_next.execute_server_retrieval_search", return_value={"results": [], "markdown": ""}) as m:
+            resp = client.get(
+                "/deep_search?q=python&mode=balanced&max_tokens=1500",
+                headers={"Host": "127.0.0.1:8888"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(m.call_args.kwargs["max_tokens"], 1500)
+
+    def test_mcp_http_rejects_missing_host_and_client_extracts_http_error_detail(self) -> None:
+        import email.message
+        import http.client
+        import io
+        import urllib.error
+
+        import mcp_server
+        import searxng_client
+
+        err = mcp_server._validate_mcp_http_headers({}, require_json_ct=False)
+        self.assertIsNotNone(err)
+        assert err is not None
+        self.assertEqual(err[0], 403)
+
+        http_err = urllib.error.HTTPError(
+            "http://127.0.0.1:8888/tavily/search",
+            400,
+            "Bad Request",
+            email.message.Message(),
+            io.BytesIO(b'{"error":"Invalid query syntax"}'),
+        )
+        with patch("urllib.request.urlopen", side_effect=http_err):
+            out = searxng_client._post_local_json("/tavily/search", {"query": ""})
+        self.assertIn("Invalid query syntax", out["error"])
+
+        with patch("urllib.request.urlopen", side_effect=http.client.BadStatusLine("broken")):
+            out2 = searxng_client._post_local_json("/tavily/search", {"query": "ok"})
+        self.assertIn("通信/解析エラー", out2["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -215,9 +215,11 @@ def handle_tavily_search(
     start_date = payload.get("start_date")
     end_date = payload.get("end_date")
     if not start_date and payload.get("days") is not None and not isinstance(payload.get("days"), bool):
-        with contextlib.suppress(ValueError, TypeError):
-            days_val = max(1, min(int(payload["days"]), 3650))
-            start_date = (datetime.now(UTC) - timedelta(days=days_val)).strftime("%Y-%m-%d")
+        with contextlib.suppress(ValueError, TypeError, OverflowError):
+            raw_days = float(payload["days"])
+            if math.isfinite(raw_days):
+                days_val = max(1, min(int(raw_days), 3650))
+                start_date = (datetime.now(UTC) - timedelta(days=days_val)).strftime("%Y-%m-%d")
 
     inc_doms = normalize_domain_list(payload.get("include_domains"))
     exc_doms = normalize_domain_list(payload.get("exclude_domains"))
@@ -552,8 +554,8 @@ def handle_exa_search(
     livecrawl = "preferred"
     max_age_hours: float | None = None
     if isinstance(contents_cfg, dict):
-        if contents_cfg.get("livecrawl"):
-            livecrawl = str(contents_cfg["livecrawl"]).strip().lower()
+        if contents_cfg.get("livecrawl") is not None:
+            livecrawl = _normalize_livecrawl(contents_cfg.get("livecrawl"))
         max_age_hours = _coerce_float(contents_cfg.get("maxAgeHours"), None, 0.0, 8760.0)
 
     svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)

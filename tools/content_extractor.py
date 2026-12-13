@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 from typing import Any
 
-from url_normalizer import _is_ip_blocked, is_safe_retrieval_url
+from url_normalizer import _encode_idna_host, _is_ip_blocked, is_safe_retrieval_url
 
 try:
     import trafilatura
@@ -156,7 +156,11 @@ class _LinearMarkdownHTMLParser(HTMLParser):
         elif tag_l == "a" and self.include_links:
             href = attr_map.get("href", "").strip()
             if href and not href.lower().startswith(("javascript:", "mailto:", "data:", "#")):
-                self._link_href = urllib.parse.urljoin(self.base_url, href) if self.base_url else href
+                try:
+                    self._link_href = urllib.parse.urljoin(self.base_url, href) if self.base_url else href
+                except ValueError:
+                    self._link_href = None
+                    return
                 self._link_text = []
 
     def handle_endtag(self, tag: str) -> None:
@@ -273,8 +277,11 @@ class _AssetAndLinkParser(HTMLParser):
         val = (raw_url or "").strip()
         if not val or val.startswith(("#", "data:", "javascript:", "mailto:", "tel:")):
             return ""
-        joined = urllib.parse.urljoin(self.base_url, val) if self.base_url else val
-        parsed = urllib.parse.urlsplit(joined)
+        try:
+            joined = urllib.parse.urljoin(self.base_url, val) if self.base_url else val
+            parsed = urllib.parse.urlsplit(joined)
+        except ValueError:
+            return ""
         if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
             return ""
         return joined
@@ -517,8 +524,10 @@ def _decode_pdf_literal_string(raw: bytes) -> str:
 def _extract_pdf_text_stdlib(data: bytes, max_chars: int) -> str:
     """Zero-dependency fallback PDF text extractor handling uncompressed and FlateDecode streams."""
     chunks: list[str] = []
+    # Cap scanned raw PDF payload to prevent quadratic scans on huge malformed blobs.
+    bounded_data = data[: 16 * 1024 * 1024]
     # Find stream ... endstream blocks
-    for m in re.finditer(rb"stream\r?\n(.*?)\r?\n?endstream", data, re.DOTALL):
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\n?endstream", bounded_data, re.DOTALL):
         stream_bytes = m.group(1)
         decoded = stream_bytes[:_MAX_PDF_STREAM_BYTES]
         if b"BT" not in stream_bytes:
@@ -531,7 +540,7 @@ def _extract_pdf_text_stdlib(data: bytes, max_chars: int) -> str:
             txt = _decode_pdf_literal_string(str_m.group(1)).strip()
             if txt:
                 chunks.append(txt)
-        for arr_m in re.finditer(rb"\[(.*?)\]\s*TJ", decoded, re.DOTALL):
+        for arr_m in re.finditer(rb"\[([^\[\]]{0,65536})\]\s*TJ", decoded):
             parts = [
                 _decode_pdf_literal_string(sub.group(1))
                 for sub in re.finditer(rb"\(((?:\\.|[^\\()])*)\)", arr_m.group(1))
@@ -611,18 +620,30 @@ def looks_like_spa_shell(raw_html: str, extracted_text: str) -> bool:
 
 
 _PW_DNS_LOCAL = threading.local()
+_PW_PIN_LOCK = threading.Lock()
+_PW_PIN_REFCOUNT = 0
 _PW_ORIG_GETADDRINFO: Callable[..., list[Any]] = vars(socket).setdefault(
     "_sxng_ce_original_getaddrinfo",
     socket.getaddrinfo,
 )
 
 
+def _normalize_pin_host(raw_host: Any) -> str:
+    h_raw = (
+        raw_host.decode("utf-8", errors="replace") if isinstance(raw_host, (bytes, bytearray)) else str(raw_host or "")
+    )
+    h_clean = h_raw.strip("[]").rstrip(".").lower()
+    if not h_clean:
+        return ""
+    idna_host = _encode_idna_host(h_clean)
+    return (idna_host or h_clean).strip("[]").rstrip(".").lower()
+
+
 def _pw_pinned_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
     pin = getattr(_PW_DNS_LOCAL, "pin", None)
     if pin:
-        pin_host = str(pin.get("host") or "").strip("[]").rstrip(".").lower()
-        h_raw = host.decode("utf-8", errors="replace") if isinstance(host, (bytes, bytearray)) else str(host or "")
-        h_clean = h_raw.strip("[]").rstrip(".").lower()
+        pin_host = _normalize_pin_host(pin.get("host"))
+        h_clean = _normalize_pin_host(host)
         if pin_host and h_clean == pin_host:
             req_family = args[0] if args else kwargs.get("family", 0)
             p_raw = port.decode("ascii", errors="replace") if isinstance(port, (bytes, bytearray)) else port
@@ -638,19 +659,27 @@ def _pw_pinned_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> l
                 if out:
                     return out
                 raise socket.gaierror(socket.EAI_NONAME, f"Address family mismatch for pinned host {pin_host}")
+        # Fail closed when a DNS pin is active on this thread to prevent unpinned host resolution.
+        raise socket.gaierror(socket.EAI_NONAME, f"Unpinned host resolution blocked during DNS pin: {h_clean}")
     return _PW_ORIG_GETADDRINFO(host, port, *args, **kwargs)
 
 
 @contextlib.contextmanager
 def _pw_dns_pin(host: str, ips: list[str], port: int) -> Generator[None]:
+    global _PW_PIN_REFCOUNT
     prev_pin = getattr(_PW_DNS_LOCAL, "pin", None)
-    _PW_DNS_LOCAL.pin = {"host": host, "ips": ips, "port": port}
-    prev_gai = socket.getaddrinfo
-    socket.getaddrinfo = _pw_pinned_getaddrinfo
+    _PW_DNS_LOCAL.pin = {"host": _normalize_pin_host(host), "ips": ips, "port": port}
+    with _PW_PIN_LOCK:
+        _PW_PIN_REFCOUNT += 1
+        if _PW_PIN_REFCOUNT == 1:
+            socket.getaddrinfo = _pw_pinned_getaddrinfo
     try:
         yield
     finally:
-        socket.getaddrinfo = prev_gai
+        with _PW_PIN_LOCK:
+            _PW_PIN_REFCOUNT = max(0, _PW_PIN_REFCOUNT - 1)
+            if _PW_PIN_REFCOUNT == 0:
+                socket.getaddrinfo = _PW_ORIG_GETADDRINFO
         if prev_pin is None:
             if hasattr(_PW_DNS_LOCAL, "pin"):
                 delattr(_PW_DNS_LOCAL, "pin")
@@ -694,7 +723,7 @@ def _pinned_fetch_for_playwright(
             if rem <= 0 or not is_safe_retrieval_url(current, resolve_dns=True):
                 return None
             parsed = urllib.parse.urlsplit(current)
-            host = (parsed.hostname or "").strip("[]").rstrip(".").lower()
+            host = _normalize_pin_host(parsed.hostname)
             if not host:
                 return None
             port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
@@ -730,7 +759,14 @@ def _pinned_fetch_for_playwright(
                         if total > max_bytes or time.monotonic() > deadline:
                             return None
                         chunks.append(ch)
-                    return resp.status_code, dict(resp.headers), b"".join(chunks)
+                    # iter_bytes() yields already-decompressed bytes, so drop encoding/framing headers
+                    # that would cause Chromium route.fulfill() to fail with ERR_CONTENT_DECODING_FAILED.
+                    resp_headers = {
+                        k: v
+                        for k, v in resp.headers.items()
+                        if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")
+                    }
+                    return resp.status_code, resp_headers, b"".join(chunks)
             except (httpx_mod.HTTPError, OSError, ValueError):
                 return None
     return None

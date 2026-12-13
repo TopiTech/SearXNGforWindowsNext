@@ -114,6 +114,8 @@ def _write_key(path: str, key: str) -> bool:
         temp_fd, tmp_path = tempfile.mkstemp(prefix=".tmp_key_", dir=config_dir, text=True)
         fd_closed = False
         try:
+            # Lock down the temp file ACL before writing the secret key to close the TOCTOU window.
+            set_file_permissions(tmp_path)
             try:
                 with open(temp_fd, "w", encoding="utf-8", newline="\n") as f:
                     fd_closed = True

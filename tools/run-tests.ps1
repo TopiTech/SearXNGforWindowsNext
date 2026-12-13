@@ -16,6 +16,17 @@ Push-Location $repoRoot
 
 $serverProcess = $null
 $testExitCode = 0
+$savedEnv = @{}
+foreach ($envName in @(
+    "SEARXNG_SECRET",
+    "SEARXNG_CACHE_DB",
+    "PYTHONDONTWRITEBYTECODE",
+    "SEARXNG_SETTINGS_PATH",
+    "SEARXNG_RATE_LIMIT"
+)) {
+    $envItem = Get-Item -Path ("Env:" + $envName) -ErrorAction SilentlyContinue
+    $savedEnv[$envName] = if ($null -ne $envItem) { $envItem.Value } else { $null }
+}
 
 function Stop-PortListeners {
     param([int]$Port = 8888)
@@ -25,7 +36,11 @@ function Stop-PortListeners {
             $pids = $conns.OwningProcess | Select-Object -Unique
             foreach ($p in $pids) {
                 if ($p -gt 0) {
-                    Stop-Process -Id $p -Force -ErrorAction SilentlyContinue
+                    $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -ErrorAction SilentlyContinue
+                    $cmdLine = if ($proc -and $proc.CommandLine) { [string]$proc.CommandLine } else { "" }
+                    if ($cmdLine -match '(?i)(searx\.webapp|granian)' -or ($cmdLine -and $cmdLine.IndexOf($repoRoot, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                        Stop-Process -Id $p -Force -ErrorAction SilentlyContinue
+                    }
                 }
             }
         }
@@ -40,8 +55,10 @@ try {
     Write-Host "========================================" -ForegroundColor Cyan
     Write-Host ""
 
-    # Ensure port 8888 is not held by a previous stale test run
-    Stop-PortListeners -Port 8888
+    # Ensure port 8888 is not held by a previous stale SearXNG test run (skip in -Offline mode)
+    if (-not $Offline) {
+        Stop-PortListeners -Port 8888
+    }
 
     # 1. Install dependencies
     if ($SkipInstall -or $NoMutate) {
@@ -279,10 +296,25 @@ finally {
             Write-Host "  [WARN] Failed to stop background server: $_" -ForegroundColor Yellow
         }
     }
-    # Ensure any lingering listeners on 8888 are terminated
-    Stop-PortListeners -Port 8888
-    if ($NoMutate -and $env:SEARXNG_CACHE_DB -and (Test-Path $env:SEARXNG_CACHE_DB)) {
-        Remove-Item -LiteralPath "$($env:SEARXNG_CACHE_DB)*" -Force -ErrorAction SilentlyContinue
+    # Ensure any lingering SearXNG listeners on 8888 are terminated
+    if (-not $Offline) {
+        Stop-PortListeners -Port 8888
+    }
+    if ($NoMutate -and $env:SEARXNG_CACHE_DB) {
+        foreach ($suffix in @("", "-wal", "-shm", "-journal")) {
+            $candidateDb = "$($env:SEARXNG_CACHE_DB)$suffix"
+            if (Test-Path -LiteralPath $candidateDb) {
+                Remove-Item -LiteralPath $candidateDb -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    foreach ($envName in $savedEnv.Keys) {
+        $prevVal = $savedEnv[$envName]
+        if ($null -eq $prevVal) {
+            Remove-Item -Path ("Env:" + $envName) -ErrorAction SilentlyContinue
+        } else {
+            Set-Item -Path ("Env:" + $envName) -Value $prevVal
+        }
     }
     Pop-Location
     

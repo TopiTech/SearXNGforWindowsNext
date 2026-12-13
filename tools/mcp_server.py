@@ -896,11 +896,12 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
                     "results": (data.get("sources") or []) if isinstance(data, dict) else [],
                 },
             )
-            formatted_text = (
-                json.dumps(_sanitize_json_value(data), ensure_ascii=False, indent=2, allow_nan=False)
-                if out_format == "json_ai"
-                else f"## Research Report: `{query}`\n\n{data.get('report') or data.get('answer') or ''}"
-            )
+            if out_format == "json_ai":
+                formatted_text = json.dumps(_sanitize_json_value(data), ensure_ascii=False, indent=2, allow_nan=False)
+            elif is_error:
+                formatted_text = f"Error: {data.get('error') or 'Research request failed'}"
+            else:
+                formatted_text = f"## Research Report: `{query}`\n\n{data.get('report') or data.get('answer') or ''}"
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -939,13 +940,22 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             import llm_layer
             import retrieval_models
 
+            def _safe_score(raw_sc: Any) -> float:
+                if isinstance(raw_sc, bool) or raw_sc is None:
+                    return 0.0
+                try:
+                    val = float(raw_sc)
+                    return val if math.isfinite(val) else 0.0
+                except (TypeError, ValueError, OverflowError):
+                    return 0.0
+
             r_items = [
                 retrieval_models.RetrievalResultItem(
                     id=str(r.get("id") or f"src_{idx:02d}"),
                     url=str(r.get("url") or ""),
                     title=str(r.get("title") or ""),
                     snippet=str(r.get("snippet") or r.get("content") or ""),
-                    score=float(r.get("score") or 0.0),
+                    score=_safe_score(r.get("score")),
                 )
                 for idx, r in enumerate(data.get("results") or [], start=1)
                 if isinstance(r, dict)
@@ -1275,17 +1285,16 @@ def _validate_mcp_http_headers(headers: Any, *, require_json_ct: bool = False) -
     bind_addr = (os.environ.get("SEARXNG_BIND_ADDRESS") or "").strip().lower().strip("[]")
 
     host_hdr = str(headers.get("Host") or "").strip() if headers else ""
-    host_name = ""
-    host_port: int | None = None
-    if host_hdr:
-        host_name, host_port = _extract_host_port(host_hdr)
-        trusted_hosts = set(_LOOPBACK_HOSTS)
-        if base_host:
-            trusted_hosts.add(base_host)
-        if bind_addr and bind_addr not in ("0.0.0.0", "::"):
-            trusted_hosts.add(bind_addr)
-        if not host_name or host_name not in trusted_hosts:
-            return 403, "Forbidden: Untrusted Host header"
+    if not host_hdr:
+        return 403, "Forbidden: Missing Host header"
+    host_name, host_port = _extract_host_port(host_hdr)
+    trusted_hosts = set(_LOOPBACK_HOSTS)
+    if base_host:
+        trusted_hosts.add(base_host)
+    if bind_addr and bind_addr not in ("0.0.0.0", "::"):
+        trusted_hosts.add(bind_addr)
+    if not host_name or host_name not in trusted_hosts:
+        return 403, "Forbidden: Untrusted Host header"
 
     sec_fetch_site = str(headers.get("Sec-Fetch-Site") or "").strip().lower() if headers else ""
     if sec_fetch_site == "cross-site":
@@ -1334,6 +1343,8 @@ def _create_mcp_http_handler(use_consolidated: bool | None) -> type[Any]:
     from http.server import BaseHTTPRequestHandler
 
     class _MCPHandler(BaseHTTPRequestHandler):
+        timeout = 30.0
+
         def _send_json_error(self, status_code: int, message: str, rpc_code: int = -32600) -> None:
             out_bytes = json.dumps(
                 make_jsonrpc_error(None, rpc_code, message),
@@ -1358,12 +1369,19 @@ def _create_mcp_http_handler(use_consolidated: bool | None) -> type[Any]:
                 return
             qs = urllib.parse.parse_qs(parsed_path.query)
             req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
+            if req_toolset == "legacy":
+                req_consolidated_get: bool | None = False
+            elif req_toolset == "consolidated":
+                req_consolidated_get = True
+            else:
+                req_consolidated_get = use_consolidated
+            effective_consolidated = _use_consolidated_toolset(req_consolidated_get)
             out_bytes = json.dumps(
                 {
                     "transport": "streamable-http",
                     "protocolVersion": PROTOCOL_VERSION,
                     "server": SERVER_NAME,
-                    "toolset": "full" if req_toolset == "legacy" else "consolidated",
+                    "toolset": "consolidated" if effective_consolidated else "full",
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
