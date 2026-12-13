@@ -189,6 +189,12 @@ try {
     # 5. Start SearXNG server in the background
     Write-Host "[5/6] Starting SearXNG server in background..." -ForegroundColor Green
     $env:SEARXNG_SETTINGS_PATH = "$repoRoot\config\settings.yml"
+    # The smoke suite deliberately fires dozens of /scrape and /api/scrape_analyze
+    # requests in a burst (the SSRF matrix).  The WebUI token-bucket limiter would
+    # start answering them with 429 after its 15-request burst, hiding the 400s the
+    # suite asserts.  Disable it for this local test server; the limiter itself is
+    # covered by tools\test_webui.py and tests\e2e\client.py does the same.
+    $env:SEARXNG_RATE_LIMIT = "false"
     
     # Run the server under the embedded python
     $serverProcess = Start-Process -FilePath ".\python\python.exe" `
