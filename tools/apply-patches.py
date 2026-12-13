@@ -903,6 +903,9 @@ def get_json_lite_response(sq: "SearchQuery", rc: "ResultContainer") -> str:
 # --- Patch 3b: webutils.py (normalize Windows paths used in URL lookups) ---
 def patch_webutils_windows_paths(content, path):
     # Pure replace() rewrite: unchanged output == anchors already normalized.
+    # ``setattr`` is required here: ruff B010 asks for a plain attribute
+    # assignment, but the type checker rejects setting an undeclared attribute
+    # on a function object. ``setattr`` with a dynamic target satisfies both.
     setattr(patch_webutils_windows_paths, "_noop_when_unchanged", True)  # noqa: B010
     required = (
         "file_list.append(str(f.relative_to(static_path)).replace(os.sep, '/'))",
@@ -2177,15 +2180,18 @@ def scrape():
 
 # --- Patch 6: engines/__init__.py (restore upstream disabled-engine semantics) ---
 def patch_engines_init(content, path):
-    # Pure replace() rewrite of legacy blocks; unchanged == already restored.
-    setattr(patch_engines_init, "_noop_when_unchanged", True)  # noqa: B010
     """Undo legacy patches that made ``disabled`` act like ``inactive``.
 
     SearXNG keeps disabled engines loaded so users can enable them in
     preferences or invoke them with a bang.  Only ``inactive`` means removed.
     This cleanup is retained so existing installations are repaired on the
     next patch run; pristine upstream files are left unchanged.
+
+    The function reports ``ALREADY_APPLIED`` directly when the content is
+    unchanged, so it must not also set ``_noop_when_unchanged``: that flag only
+    exists for patches whose rewrite returns the input content itself.
     """
+    # Pure replace() rewrite of legacy blocks; unchanged == already restored.
     early_return_block = """
     # Early return for engines that are intentionally disabled or inactive in config.
     if engine_data.get('inactive') is True:
@@ -2266,7 +2272,8 @@ def patch_engines_fast_load(content: str, path: str) -> str:
 # --- Patch 7: search/processors/__init__.py (restore upstream disabled-engine semantics) ---
 def patch_processors_init(content, path):
     # Pure replace() rewrite of the legacy block; unchanged == already restored.
-    setattr(patch_processors_init, "_noop_when_unchanged", True)  # noqa: B010
+    # The function returns "ALREADY_APPLIED" itself for unchanged content, so it
+    # does not need the ``_noop_when_unchanged`` opt-in.
     injected_block = """            if eng_settings.get("disabled", False) is True:
                 logger.debug("Engine '%s' is disabled in config, skipping processor init.", eng_name)
                 continue
@@ -2342,14 +2349,13 @@ def patch_sogou_captcha(content, path):
 
 # --- Patch 10: search/processors/abstract.py (restore configured suspension times) ---
 def patch_abstract_suspend(content, path):
-    # Pure replace() rewrite of the legacy cap; unchanged == already restored.
-    setattr(patch_abstract_suspend, "_noop_when_unchanged", True)  # noqa: B010
     """Undo the legacy global cap that overrode ``suspended_times``.
 
     ``max_ban_time_on_fail`` applies to ordinary engine failures.  Explicit
     SearXNG access-denied and CAPTCHA exceptions carry their own values from
     ``search.suspended_times`` and must retain those configured values.
     """
+    # Pure replace() rewrite of the legacy cap; unchanged == already restored.
     legacy = (
         '            suspended_time = min(suspended_time, get_setting("search.max_ban_time_on_fail"))\n'
         '            if "captcha" in suspend_reason.lower() or "SearxEngineCaptcha" in suspend_reason:\n'

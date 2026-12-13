@@ -2499,9 +2499,13 @@ def _load_ai_workspace_html() -> str:
                 .replace("{{ BODY }}", body_content)
                 .replace("{{ JS }}", js_content)
             )
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             # Keep the server bootable; the embedded snapshot is refreshed by
-            # tools/webui/bundle.py on every build.
+            # tools/webui/bundle.py on every build. A source file saved in a
+            # non-UTF-8 encoding raises UnicodeDecodeError (a ValueError, not an
+            # OSError) and is just as unusable as a locked file: both must fall
+            # back here instead of aborting the import that assigns
+            # AI_WORKSPACE_HTML.
             logger.warning("Failed to load tools/webui sources (%s); using embedded workspace HTML", exc)
 
     return _EMBEDDED_AI_WORKSPACE_HTML

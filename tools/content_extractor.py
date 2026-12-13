@@ -423,11 +423,17 @@ def extract_html_content(
                         md_text = plain_text
                         method = "trafilatura_txt"
 
-    # Linear Markdown fallback when trafilatura yields little or drops fenced code/headings
-    fallback_md = html_to_markdown_fallback(raw_html, base_url=url, include_links=include_links)
-    if fallback_md and (not md_text or (len(fallback_md) > len(md_text) * 1.5 and len(md_text) < 250)):
-        md_text = fallback_md
-        method = "linear_markdown"
+    # Linear Markdown fallback when trafilatura yields little or drops fenced code/headings.
+    # The replacement below can only trigger for a missing or short (< 250 chars)
+    # extraction, so the extra full linear parse of up to 1.5 MB of HTML must not
+    # run after a substantial trafilatura result: it was pure CPU cost on every
+    # successfully extracted page.
+    fallback_md = ""
+    if not md_text or len(md_text) < 250:
+        fallback_md = html_to_markdown_fallback(raw_html, base_url=url, include_links=include_links)
+        if fallback_md and (not md_text or len(fallback_md) > len(md_text) * 1.5):
+            md_text = fallback_md
+            method = "linear_markdown"
 
     if not plain_text and md_text:
         plain_text = markdown_to_plain_text(md_text)

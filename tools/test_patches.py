@@ -4630,5 +4630,52 @@ class TestDisableMissingEnginesLineEndings(unittest.TestCase):
             self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), "CRLF line endings were not preserved")
 
 
+class TestPatchIdempotencyContract(unittest.TestCase):
+    """A patch whose legacy pattern is absent must report success, not failure.
+
+    Two opt-in mechanisms exist: patches return the "ALREADY_APPLIED" sentinel,
+    or they declare ``_noop_when_unchanged`` so an unchanged rewrite of legacy
+    code counts as already in the desired state. Losing either one turns every
+    pristine upstream file into a reported anchor failure.
+    """
+
+    IDEMPOTENT_CASES = (
+        ("patch_webutils_windows_paths", "x = 1\n"),
+        ("patch_preferences_accessibility", "x = 1\n"),
+        ("patch_google_captcha", "def response(resp):\n    return []\n"),
+        ("patch_sogou_captcha", "def response(resp):\n    return []\n"),
+        ("patch_engines_init", "x = 1\n"),
+        ("patch_processors_init", "x = 1\n"),
+        ("patch_abstract_suspend", "x = 1\n"),
+    )
+
+    def test_unchanged_content_is_already_applied(self) -> None:
+        for func_name, content in self.IDEMPOTENT_CASES:
+            with self.subTest(patch=func_name), tempfile.TemporaryDirectory() as tmp_dir:
+                target = os.path.join(tmp_dir, "target.py")
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(content)
+                result = apply_patches.update_file(
+                    target,
+                    func_name,
+                    getattr(apply_patches, func_name),
+                    required=True,
+                    raise_on_failure=False,
+                )
+                self.assertIsInstance(result, apply_patches.PatchResult)
+                self.assertEqual(
+                    result.status,
+                    apply_patches.PatchStatus.ALREADY_APPLIED,
+                    f"{func_name} reported {result.status}: {result.message}",
+                )
+
+    def test_documented_patches_keep_a_real_docstring(self) -> None:
+        """A statement placed before the string literal turns it into dead code."""
+        for func_name in ("patch_engines_init", "patch_abstract_suspend"):
+            with self.subTest(patch=func_name):
+                doc = getattr(apply_patches, func_name).__doc__ or ""
+                self.assertTrue(doc.strip(), f"{func_name} lost its docstring")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

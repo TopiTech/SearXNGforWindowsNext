@@ -7,6 +7,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -224,6 +225,36 @@ class TestRetrievalCacheAndTelemetry(unittest.TestCase):
         info = SearchExecutionInfo.from_dict({"elapsed_ms": float("nan"), "partial": False})
         self.assertEqual(info.elapsed_ms, 0.0)
 
+    def test_telemetry_prometheus_histogram_buckets_are_cumulative(self) -> None:
+        """Prometheus ``le`` buckets are cumulative.
+
+        An observation counts in every bucket whose bound is >= its value. The
+        registry used to count each observation in exactly one disjoint bucket,
+        which made ``histogram_quantile`` and any rate() over ``_bucket`` values
+        compute nonsense.
+        """
+        reg = telemetry.TelemetryRegistry()
+        reg.record_request("/api/retrieval", "fast", 50.0)
+        reg.record_request("/api/retrieval", "fast", 400.0)
+        reg.record_request("/api/retrieval", "fast", 8000.0)
+
+        counts: dict[str, int] = {}
+        for line in reg.to_prometheus().splitlines():
+            match = re.fullmatch(
+                r'searxng_genai_request_duration_ms_bucket\{endpoint="/api/retrieval",le="([^"]+)"\} (\d+)',
+                line,
+            )
+            if match:
+                counts[match.group(1)] = int(match.group(2))
+
+        self.assertEqual(counts["100"], 1)  # 50ms only
+        self.assertEqual(counts["250"], 1)
+        self.assertEqual(counts["500"], 2)  # 50ms + 400ms
+        self.assertEqual(counts["10000"], 3)  # all three observations
+        self.assertEqual(counts["+Inf"], 3)
+        ordered = [counts[bound] for bound in ("100", "250", "500", "1000", "2000", "5000", "10000", "20000")]
+        self.assertEqual(ordered, sorted(ordered), "cumulative buckets must be non-decreasing")
+
 
 class TestContentExtractorAndSemanticRerank(unittest.TestCase):
     """Test Markdown, PDF, ISO date normalization, SimHash, and semantic/MMR reranking."""
@@ -283,6 +314,41 @@ class TestContentExtractorAndSemanticRerank(unittest.TestCase):
         extracted = content_extractor.extract_html_content(html, url="https://example.org/")
         self.assertEqual(extracted["title"], "FastAPI & Lifespan Events")
         self.assertEqual(content_extractor.extract_html_content("")["title"], "")
+
+    def test_html_fallback_skipped_after_substantial_trafilatura_result(self) -> None:
+        """A successful extraction must not pay for a second full HTML parse.
+
+        The linear fallback can only replace a missing or short (< 250 chars)
+        trafilatura result, so parsing up to 1.5 MB of HTML again after a
+        substantial result was wasted CPU on every scraped page.
+        """
+        html = "<html><body><p>" + ("word " * 200) + "</p></body></html>"
+        long_md = "x" * 400
+        fake_trafilatura = MagicMock()
+        fake_trafilatura.extract.return_value = long_md
+
+        with (
+            patch.object(content_extractor, "_HAS_TRAFILATURA", True),
+            patch.object(content_extractor, "trafilatura", fake_trafilatura),
+            patch.object(
+                content_extractor,
+                "html_to_markdown_fallback",
+                side_effect=AssertionError("linear fallback must not run"),
+            ),
+        ):
+            extracted = content_extractor.extract_html_content(html, url="https://example.org/")
+        self.assertEqual(extracted["markdown"], long_md)
+        self.assertEqual(extracted["extraction_method"], "trafilatura_markdown")
+
+        # A too-short trafilatura result still falls back to the linear parser.
+        fake_trafilatura.extract.return_value = "short"
+        with (
+            patch.object(content_extractor, "_HAS_TRAFILATURA", True),
+            patch.object(content_extractor, "trafilatura", fake_trafilatura),
+        ):
+            short_extracted = content_extractor.extract_html_content(html, url="https://example.org/")
+        self.assertEqual(short_extracted["extraction_method"], "linear_markdown")
+        self.assertGreater(len(short_extracted["markdown"]), len("short"))
 
     def test_pdf_extraction_stdlib_flate(self) -> None:
         stream_content = zlib.compress(b"BT /F1 12 Tf 72 720 Td (SearXNG GenAI PDF Retrieval) Tj ET")
@@ -407,6 +473,67 @@ class TestRetrievalServiceAndRouting(unittest.TestCase):
         serialized = json.dumps(resp.to_dict(), ensure_ascii=False).encode("utf-8")
         self.assertLessEqual(len(serialized), 2500)
         self.assertTrue(resp.partial)
+
+    def test_max_response_bytes_trims_only_the_minimum_trailing_results(self) -> None:
+        """Over-budget responses drop the fewest trailing results, in order."""
+        items = [
+            RetrievalResultItem(
+                id=f"src_{i:02d}",
+                title=f"Doc {i}",
+                url=f"https://example.org/{i}",
+                snippet="Y" * 100,
+            )
+            for i in range(1, 41)
+        ]
+        limit = 6000
+        resp = RetrievalResponse(results=list(items))
+        retrieval_service.RetrievalService._enforce_max_response_bytes(resp, limit)
+
+        serialized = json.dumps(resp.to_dict(), ensure_ascii=False).encode("utf-8")
+        self.assertLessEqual(len(serialized), limit)
+        self.assertTrue(resp.partial)
+        self.assertGreaterEqual(len(resp.results), 1)
+        self.assertEqual(
+            [r.id for r in resp.results],
+            [f"src_{i:02d}" for i in range(1, len(resp.results) + 1)],
+            "trimming must keep a leading prefix, not an arbitrary subset",
+        )
+        self.assertLess(len(resp.results), len(items))
+
+        # Minimality: one more result (with the same truncation warning) must not fit.
+        bigger = RetrievalResponse(
+            results=list(items[: len(resp.results) + 1]),
+            warnings=["Response truncated to enforce max_response_bytes budget."],
+            partial=True,
+        )
+        bigger_json = json.dumps(bigger.to_dict(), ensure_ascii=False).encode("utf-8")
+        self.assertGreater(len(bigger_json), limit)
+
+    def test_max_response_bytes_reports_raw_content_drop(self) -> None:
+        """A multi-step trim must still report the raw_content drop.
+
+        The warning used to be appended only on the early-return path, so a
+        response that also needed snippet/result trimming silently omitted
+        raw_content without telling the client.
+        """
+        items = [
+            RetrievalResultItem(
+                id=f"src_{i:02d}",
+                title=f"D{i}",
+                url=f"https://example.org/{i}",
+                snippet="Z" * 900,
+                raw_content="Q" * 3000,
+            )
+            for i in range(1, 6)
+        ]
+        resp = RetrievalResponse(results=items, include_raw_content=True)
+        retrieval_service.RetrievalService._enforce_max_response_bytes(resp, 4000)
+
+        self.assertFalse(resp.include_raw_content)
+        self.assertTrue(resp.partial)
+        self.assertIn("raw_content omitted to satisfy max_response_bytes budget.", resp.warnings)
+        serialized = json.dumps(resp.to_dict(), ensure_ascii=False).encode("utf-8")
+        self.assertLessEqual(len(serialized), 4000)
 
     def test_deep_mode_round2_gap_search_and_date_filter(self) -> None:
         calls: list[str] = []

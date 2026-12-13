@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import types
 import unittest
 import urllib.parse
@@ -3097,6 +3098,48 @@ class TestCleanCachePreservesTrackedFiles(unittest.TestCase):
             self.assertTrue(os.path.exists(tracked_map), "tracked source map was deleted")
             self.assertFalse(os.path.exists(untracked_po), "untracked cache .po should be removed")
             self.assertFalse(os.path.exists(pycache), "__pycache__ should be removed")
+
+
+class TestAIWorkspaceSourceLoading(unittest.TestCase):
+    """AI_WORKSPACE_HTML is built at import time and must never raise."""
+
+    def test_source_decode_error_falls_back_to_embedded_snapshot(self) -> None:
+        """A non-UTF-8 source file must not abort the import that serves /ai.
+
+        ``open(..., encoding='utf-8').read()`` raises UnicodeDecodeError (a
+        ValueError, not an OSError) for a corrupted or re-encoded file. That
+        failure mode has the same consequence as a locked file and must take the
+        same embedded-snapshot fallback instead of crashing webapp startup.
+        """
+        webui_dir = os.path.join(SCRIPT_DIR, "webui")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            copy_dir = os.path.join(tmp_dir, "webui")
+            shutil.copytree(webui_dir, copy_dir)
+            with open(os.path.join(copy_dir, "app.js"), "wb") as f:
+                f.write(b"/* \xff\xfe not utf-8 */\n")
+            with patch.object(webui_next, "TOOLS_DIR", tmp_dir):
+                html = webui_next._load_ai_workspace_html()
+        self.assertEqual(html, webui_next._EMBEDDED_AI_WORKSPACE_HTML)
+
+    def test_embedded_snapshot_matches_webui_sources(self) -> None:
+        """The fallback copy must stay identical to the tools/webui sources."""
+        webui_dir = os.path.join(SCRIPT_DIR, "webui")
+
+        def _read(name: str) -> str:
+            with open(os.path.join(webui_dir, name), encoding="utf-8") as f:
+                return f.read()
+
+        composed = (
+            _read("template.html")
+            .replace("{{ CSS }}", _read("styles.css"))
+            .replace("{{ BODY }}", _read("body.html"))
+            .replace("{{ JS }}", _read("app.js"))
+        )
+        self.assertEqual(
+            composed,
+            webui_next._EMBEDDED_AI_WORKSPACE_HTML,
+            "embedded snapshot is stale; run python tools/webui/bundle.py",
+        )
 
 
 if __name__ == "__main__":

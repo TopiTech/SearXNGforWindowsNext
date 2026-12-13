@@ -13,6 +13,7 @@ Budget/Byte/Token Enforcement -> GenAI Structured Response (json_ai / evidence_j
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import json
 import logging
 import math
@@ -587,11 +588,11 @@ class RetrievalService:
                     **kwargs,
                 )
                 if not fut.cancelled():
-                    with contextlib_suppress_state():
+                    with contextlib.suppress(concurrent.futures.InvalidStateError, RuntimeError):
                         fut.set_result(res)
             except Exception as exc:  # noqa: BLE001
                 if not fut.cancelled():
-                    with contextlib_suppress_state():
+                    with contextlib.suppress(concurrent.futures.InvalidStateError, RuntimeError):
                         fut.set_exception(exc)
 
         out_futures: dict[str, Any] = {}
@@ -687,44 +688,105 @@ class RetrievalService:
         return 0.3
 
     @staticmethod
+    def _trim_results_for_budget(resp: RetrievalResponse, max_bytes: int) -> list[RetrievalResultItem] | None:
+        """Return the longest leading slice of ``resp.results`` that fits ``max_bytes``.
+
+        Dropping one result per iteration re-serialized the whole payload on
+        every step, so an oversized response cost O(n) full JSON dumps. Each
+        entry is already serialized inside ``resp.to_dict()``, so measuring its
+        bytes once gives the exact cost of any kept prefix: the fixed
+        non-result bytes plus the sum of the kept entries. The estimate is an
+        upper bound (it still counts the separators of dropped entries), so an
+        extra entry is confirmed with one real dump before it is discarded.
+        """
+        payload = resp.to_dict()
+        raw_items = payload.get("results")
+        if not isinstance(raw_items, list) or len(raw_items) <= 1:
+            return None
+
+        def _dumps_bytes(value: Any) -> int:
+            return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+
+        sizes = [_dumps_bytes(item) for item in raw_items]
+        overhead = _dumps_bytes(payload) - sum(sizes)
+        budget = max_bytes - overhead
+        if budget <= 0:
+            return None
+
+        keep = 0
+        used = 0
+        for size in sizes:
+            if used + size > budget:
+                break
+            used += size
+            keep += 1
+        if keep < 1:
+            return None
+
+        if keep < len(sizes):
+            trial = dict(payload)
+            trial["results"] = list(raw_items[: keep + 1])
+            if _dumps_bytes(trial) <= max_bytes:
+                keep += 1
+        return resp.results[:keep]
+
+    @staticmethod
     def _enforce_max_response_bytes(resp: RetrievalResponse, max_bytes: int) -> None:
-        """Trim serialized payload safely if it exceeds ``max_response_bytes``."""
-        if max_bytes <= 0:
-            return
+        """Trim serialized payload safely if it exceeds ``max_response_bytes``.
+
+        Each trimming step records its warning before the next size check: a
+        warning appended after the final check is part of the payload and could
+        push the response back over the budget, and a step that trimmed without
+        reporting left the client unable to tell that content had been dropped.
+        """
 
         def _payload_bytes() -> int:
             return len(json.dumps(resp.to_dict(), ensure_ascii=False, default=str).encode("utf-8"))
 
-        if _payload_bytes() <= max_bytes:
+        def _add_warning(message: str) -> None:
+            if message not in resp.warnings:
+                resp.warnings.append(message)
+
+        if max_bytes <= 0 or _payload_bytes() <= max_bytes:
             return
 
         # Step 1: Drop raw_content from serialized output first
         if resp.include_raw_content:
             resp.include_raw_content = False
+            resp.partial = True
+            _add_warning("raw_content omitted to satisfy max_response_bytes budget.")
             if _payload_bytes() <= max_bytes:
-                resp.partial = True
-                resp.warnings.append("raw_content omitted to satisfy max_response_bytes budget.")
                 return
 
         # Step 2: Trim evidence passages from lowest-ranked items upward
-        for item in reversed(resp.results):
-            while item.evidence and _payload_bytes() > max_bytes:
-                item.evidence.pop()
-            if _payload_bytes() <= max_bytes:
+        if any(item.evidence for item in resp.results):
+            popped_evidence = False
+            for item in reversed(resp.results):
+                while item.evidence and _payload_bytes() > max_bytes:
+                    item.evidence.pop()
+                    popped_evidence = True
+                if _payload_bytes() <= max_bytes:
+                    break
+            if popped_evidence:
                 resp.partial = True
-                resp.warnings.append("Evidence passages trimmed to satisfy max_response_bytes budget.")
+                _add_warning("Evidence passages trimmed to satisfy max_response_bytes budget.")
+            if _payload_bytes() <= max_bytes:
                 return
 
         # Step 3: Trim snippets and trailing results
         for item in reversed(resp.results):
             if len(item.snippet) > 120 and _payload_bytes() > max_bytes:
                 item.snippet = item.snippet[:120].rstrip() + "..."
+        resp.partial = True
+        _add_warning("Response truncated to enforce max_response_bytes budget.")
+        if len(resp.results) > 1 and _payload_bytes() > max_bytes:
+            trimmed_results = RetrievalService._trim_results_for_budget(resp, max_bytes)
+            if trimmed_results is not None:
+                resp.results = trimmed_results
+        # Safety net: the estimate above can only under-drop, never over-drop,
+        # but the hard limit is enforced here regardless.
         while len(resp.results) > 1 and _payload_bytes() > max_bytes:
             resp.results.pop()
-
-        resp.partial = True
-        if "Response truncated to enforce max_response_bytes budget." not in resp.warnings:
-            resp.warnings.append("Response truncated to enforce max_response_bytes budget.")
 
     def search(
         self,
@@ -1353,12 +1415,6 @@ class RetrievalService:
         self._enforce_max_response_bytes(response, budget.max_response_bytes)
         telemetry.record_request("/api/retrieval", norm_mode, response.elapsed_ms, error=response.partial)
         return response
-
-
-def contextlib_suppress_state() -> Any:
-    import contextlib
-
-    return contextlib.suppress(concurrent.futures.InvalidStateError, RuntimeError)
 
 
 _RETRIEVAL_SERVICE_SINGLETON: RetrievalService | None = None

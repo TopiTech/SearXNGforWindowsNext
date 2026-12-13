@@ -25,6 +25,10 @@ class TelemetryRegistry:
         self._requests_total: dict[tuple[str, str], int] = {}
         self._errors_total: dict[tuple[str, str], int] = {}
         self._latencies: dict[str, deque[float]] = {}
+        # Per-endpoint histogram bucket counters in Prometheus semantics: bucket
+        # ``i`` counts every observation <= ``_LATENCY_BUCKETS_MS[i]`` so the
+        # values are cumulative and non-decreasing. The last slot is the +Inf
+        # bucket and therefore equals the total observation count.
         self._latency_buckets: dict[str, list[int]] = {}
         self._latency_sum: dict[str, float] = {}
         self._latency_count: dict[str, int] = {}
@@ -53,6 +57,11 @@ class TelemetryRegistry:
             if buckets is None:
                 buckets = [0] * (len(self._LATENCY_BUCKETS_MS) + 1)
                 self._latency_buckets[ep] = buckets
+            # Prometheus ``le`` buckets are cumulative: an observation counts
+            # in every bucket whose upper bound is >= its value (plus +Inf).
+            # Counting it only in the first matching bucket exported a
+            # histogram whose buckets were pairwise-disjoint, which breaks
+            # ``histogram_quantile`` and any rate() over ``_bucket`` values.
             for idx, bound in enumerate(self._LATENCY_BUCKETS_MS):
                 if lat <= bound:
                     buckets[idx] += 1
