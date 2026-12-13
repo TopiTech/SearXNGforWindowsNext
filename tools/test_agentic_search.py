@@ -1179,6 +1179,50 @@ class TestAgenticSearchRegressionFixes(unittest.TestCase):
         # Later queued items should fail with timeout once wall-clock budget expires
         self.assertTrue(any(it.scrape_error == "Scrape timed out" for it in res))
 
+    def test_get_routing_excludes_google_and_deep_mode_omits_unrequested_engines(self) -> None:
+        """Default routing must not force Google or bypass disabled engines via `engines=`."""
+        _, eng_general = agentic_search.QueryOptimizer.get_routing("general")
+        _, eng_news = agentic_search.QueryOptimizer.get_routing("news")
+        self.assertNotIn("google", [e.strip() for e in eng_general.split(",")])
+        self.assertNotIn("google", [e.strip() for e in eng_news.split(",")])
+
+        recorded_calls: list[dict[str, Any]] = []
+
+        def spy_search(**kwargs: Any) -> dict[str, Any]:
+            recorded_calls.append(kwargs)
+            return {"results": []}
+
+        for query, expected_cats in (
+            ("antigravity", "general"),
+            ("latest release news today", "news,general"),
+            ("attention paper arxiv", "science,general"),
+            ("python asyncio traceback", "it,general"),
+        ):
+            recorded_calls.clear()
+            agentic_search.execute_unified_search(
+                query=query,
+                search_func=spy_search,
+                scrape_func=lambda *a, **k: {},
+                mode="auto",
+                search_depth="advanced",
+            )
+            self.assertEqual(len(recorded_calls), 1)
+            self.assertEqual(recorded_calls[0].get("engines"), "")
+            self.assertEqual(recorded_calls[0].get("categories"), expected_cats)
+
+        # Explicit caller-specified engines must still be forwarded without forcing extra categories
+        recorded_calls.clear()
+        agentic_search.execute_unified_search(
+            query="antigravity",
+            search_func=spy_search,
+            scrape_func=lambda *a, **k: {},
+            mode="deep",
+            engines="google",
+        )
+        self.assertEqual(len(recorded_calls), 1)
+        self.assertEqual(recorded_calls[0].get("engines"), "google")
+        self.assertEqual(recorded_calls[0].get("categories"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

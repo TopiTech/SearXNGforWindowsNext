@@ -7212,10 +7212,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                 candidate_pref = effective_backend or cfg_ac
                 preferred = candidate_pref if candidate_pref and candidate_pref in backends_dict else "duckduckgo"
                 fallback_backends = [preferred]
-                if "duckduckgo" not in fallback_backends:
-                    fallback_backends.append("duckduckgo")
-                if "google" not in fallback_backends:
-                    fallback_backends.append("google")
+                for fb in ("duckduckgo", "brave"):
+                    if fb not in fallback_backends and fb in backends_dict:
+                        fallback_backends.append(fb)
 
                 for backend in fallback_backends:
                     with contextlib.suppress(Exception):

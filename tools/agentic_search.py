@@ -443,8 +443,8 @@ class QueryOptimizer:
         elif intent == "academic":
             return "science,general", "bing,brave,arxiv,google scholar"
         elif intent == "news":
-            return "news,general", "bing,brave,google"
-        return "general", "bing,brave,google"
+            return "news,general", "bing,brave,duckduckgo"
+        return "general", "bing,brave,duckduckgo"
 
     @classmethod
     def extract_keywords(cls, query: str) -> list[str]:
@@ -1336,7 +1336,7 @@ def execute_unified_search(
     final_exc = sorted(set(parse_domain_list(exclude_domains) + explicit_exc))
 
     intent = "code" if norm_depth == "code" else QueryOptimizer.classify_intent(clean_q)
-    routed_cats, routed_engs = QueryOptimizer.get_routing(intent)
+    routed_cats, _ = QueryOptimizer.get_routing(intent)
 
     cat_str = (categories or "").strip()
     eng_str = (engines or "").strip()
@@ -1348,8 +1348,18 @@ def execute_unified_search(
         target_engs = eng_str
         fetch_count = max_res if not (final_inc or final_exc) else max(max_res * 2, 10)
     else:
-        target_cats = cat_str or routed_cats
-        target_engs = eng_str or ("" if cat_str else routed_engs)
+        # Leave `engines` empty unless explicitly requested by the caller:
+        # passing `engines=` to SearXNG bypasses `disabled_engines` /
+        # `settings.yml` (`disabled: true`) and forces disabled engines to run.
+        if eng_str:
+            target_cats = cat_str
+            target_engs = eng_str
+        elif cat_str:
+            target_cats = cat_str
+            target_engs = ""
+        else:
+            target_cats = "it,general" if intent == "code" else routed_cats
+            target_engs = ""
         fetch_count = max(max_res * 3, 15)
 
     search_kwargs: dict[str, Any] = {

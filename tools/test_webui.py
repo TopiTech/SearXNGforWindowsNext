@@ -2683,6 +2683,108 @@ console.log(JSON.stringify(normalizeSearchResponse(retrievalSample, 'balanced', 
         self.assertEqual(norm_out["items"][0]["content"], "Fallback snippet")
         self.assertEqual(norm_out["items"][0]["highlights"], ["[Install] Run pip install"])
 
+    def test_deep_search_never_forces_disabled_google_and_autocompleter_avoids_google_fallback(self) -> None:
+        """Deep Search without explicit `engines` must respect disabled engines and autocomplete avoids Google."""
+        recorded_forms: list[dict[str, str]] = []
+
+        def fake_get_sq(prefs: Any, form: dict[str, str]) -> tuple[Any, Any, list[Any], list[Any], str]:
+            recorded_forms.append(dict(form))
+            disabled = set(prefs.engines.get_disabled()) if hasattr(prefs, "engines") else set()
+            selected: list[Any] = []
+            if "engines" in form:
+                for eng in [x.strip() for x in form["engines"].split(",") if x.strip()]:
+                    selected.append(types.SimpleNamespace(name=eng, category="general"))
+            else:
+                for eng in ("bing", "brave", "google", "duckduckgo"):
+                    if (eng, "general") not in disabled:
+                        selected.append(types.SimpleNamespace(name=eng, category="general"))
+            return types.SimpleNamespace(engineref_list=selected), None, [], [], "all"
+
+        class DummyPrefs:
+            class _Engines:
+                @staticmethod
+                def get_disabled() -> list[tuple[str, str]]:
+                    return [("google", "general")]
+
+            engines = _Engines()
+
+        class DummySearch:
+            def __init__(self, sq: Any, req: Any, plugins: Any) -> None:
+                self.sq = sq
+
+            def search(self) -> dict[str, Any]:
+                return {"results": []}
+
+        fake_webapp = types.SimpleNamespace(
+            sxng_request=types.SimpleNamespace(preferences=DummyPrefs(), user_plugins=[]),
+            get_search_query_from_webapp=fake_get_sq,
+            searx=types.SimpleNamespace(search=types.SimpleNamespace(SearchWithPlugins=DummySearch)),
+            webutils=types.SimpleNamespace(
+                get_json_lite_response=lambda sq, rc: json.dumps(
+                    {
+                        "results": [
+                            {
+                                "title": "Result",
+                                "url": "https://example.com",
+                                "content": "Snippet",
+                                "source": "mock",
+                            }
+                        ]
+                        if any(e.name == "google" for e in sq.engineref_list)
+                        else [],
+                        "engines_selected": [e.name for e in sq.engineref_list],
+                    }
+                )
+            ),
+        )
+
+        # Track what engines get_search_query_from_webapp selected during default Deep Search
+        selected_engines_runs: list[list[str]] = []
+        orig_get_lite = fake_webapp.webutils.get_json_lite_response
+
+        def spy_lite(sq: Any, rc: Any) -> str:
+            selected_engines_runs.append([e.name for e in sq.engineref_list])
+            return orig_get_lite(sq, rc)
+
+        fake_webapp.webutils.get_json_lite_response = spy_lite
+
+        webui_next.execute_server_deep_search("antigravity", webapp_mod=fake_webapp)
+        self.assertEqual(len(recorded_forms), 1)
+        self.assertNotIn("engines", recorded_forms[0])
+        self.assertEqual(selected_engines_runs, [["bing", "brave", "duckduckgo"]])
+
+        # Explicit engine test (e.g. Settings UI Ping button) must still honor explicit engines=google
+        recorded_forms.clear()
+        selected_engines_runs.clear()
+        webui_next.execute_server_deep_search("test", webapp_mod=fake_webapp, mode="classic", engines="google")
+        self.assertEqual(recorded_forms[0].get("engines"), "google")
+        self.assertEqual(selected_engines_runs, [["google"]])
+
+        # Autocompleter fallback must not call Google when DuckDuckGo/Brave are configured
+        app = Flask(__name__)
+
+        @app.route("/autocompleter")
+        def autocompleter() -> tuple[str, int, dict[str, str]]:
+            return "[]", 200, {"Content-Type": "application/json"}
+
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+        called_backends: list[str] = []
+
+        def fake_search_ac(backend: str, q: str, loc: str) -> list[str]:
+            called_backends.append(backend)
+            return []
+
+        fake_ac = types.SimpleNamespace(
+            backends={"duckduckgo": object(), "brave": object(), "google": object()},
+            search_autocomplete=fake_search_ac,
+        )
+        with patch.dict(sys.modules, {"searx.autocomplete": fake_ac}):
+            resp = client.get("/autocompleter?q=antigravity", headers={"X-Requested-With": "XMLHttpRequest"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn("google", called_backends)
+        self.assertEqual(called_backends, ["duckduckgo", "brave"])
+
 
 if __name__ == "__main__":
     unittest.main()
