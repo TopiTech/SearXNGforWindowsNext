@@ -1892,6 +1892,27 @@ class TestWebUIRefinedBehaviors(unittest.TestCase):
             self.assertIn("検索エンジン", raw_text)
             self.assertNotIn(r"\u691c", raw_text)
 
+    def test_ai_info_does_not_reflect_untrusted_host(self) -> None:
+        """Generated MCP configs must never embed an attacker-controlled Host header."""
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        resp = client.get("/api/ai_info", headers={"Host": "attacker.example.com"})
+        self.assertEqual(resp.status_code, 200)
+        cfg = json.loads(resp.get_json()["snippets"]["opencode_json"])
+        self.assertEqual(
+            cfg["mcp"]["searxng"]["environment"]["SEARXNG_BASE_URL"],
+            "http://127.0.0.1:8888",
+        )
+
+        trusted = client.get("/api/ai_info", headers={"Host": "127.0.0.1:8888"})
+        trusted_cfg = json.loads(trusted.get_json()["snippets"]["opencode_json"])
+        self.assertEqual(
+            trusted_cfg["mcp"]["searxng"]["environment"]["SEARXNG_BASE_URL"],
+            "http://127.0.0.1:8888",
+        )
+
 
 class TestSyncEnginesSettingsFile(unittest.TestCase):
     """Test sync_engines_to_settings_file atomic write, retry backoff, and EXDEV fallback."""
@@ -2804,6 +2825,147 @@ console.log(JSON.stringify(normalizeSearchResponse(retrievalSample, 'balanced', 
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn("google", called_backends)
         self.assertEqual(called_backends, ["duckduckgo", "brave"])
+
+
+class TestEngineSettingsEnablementNormalization(unittest.TestCase):
+    """The Settings dashboard must understand SearXNG's composite engine keys."""
+
+    @staticmethod
+    def _engine(name: str, disabled: bool = False) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            name=name,
+            disabled=disabled,
+            categories=["general"],
+            shortcut="",
+            about="",
+            safesearch=False,
+            time_range_support=False,
+        )
+
+    def _webapp(self, engines: dict[str, Any], disabled_choices: list[Any]) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            searx=types.SimpleNamespace(engines=types.SimpleNamespace(engines=engines)),
+            sxng_request=types.SimpleNamespace(
+                preferences=types.SimpleNamespace(
+                    engines=types.SimpleNamespace(get_disabled=lambda: list(disabled_choices))
+                )
+            ),
+        )
+
+    def test_preferences_tuple_engine_keys_matched_by_base_name(self) -> None:
+        """EnginesSetting.get_disabled() returns (engine, category) tuples."""
+        engines = {"google": self._engine("google"), "duckduckgo": self._engine("duckduckgo")}
+        data = webui_next.get_engines_settings_data(webapp_mod=self._webapp(engines, [("google", "general")]))
+        by_name = {e["name"]: e for e in data["engines"]}
+        self.assertFalse(by_name["google"]["enabled"])
+        self.assertTrue(by_name["duckduckgo"]["enabled"])
+        self.assertEqual(data["active_engines"], 1)
+
+    def test_cookie_composite_engine_keys_matched_by_base_name(self) -> None:
+        """Upstream cookies store 'engine__category'; enabled must still win over disabled."""
+        engines = {"google": self._engine("google"), "duckduckgo": self._engine("duckduckgo")}
+        data = webui_next.get_engines_settings_data(
+            webapp_mod=self._webapp(engines, []),
+            request_cookies={
+                "disabled_engines": "google__general,duckduckgo",
+                "enabled_engines": "duckduckgo__general",
+            },
+        )
+        by_name = {e["name"]: e for e in data["engines"]}
+        self.assertFalse(by_name["google"]["enabled"])
+        self.assertTrue(by_name["duckduckgo"]["enabled"])
+
+
+class TestStateChangeGuardOriginPorts(unittest.TestCase):
+    """Malformed Origin/Referer ports must be rejected as 403, never raise a 500."""
+
+    def test_invalid_origin_ports_are_rejected(self) -> None:
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        with patch("webui_next.save_engines_settings_data") as mock_save:
+            for origin in (
+                "http://localhost:abc",
+                "http://127.0.0.1:999999999999999999999",
+                "https://127.0.0.1:-1",
+            ):
+                with self.subTest(origin=origin):
+                    resp = client.post(
+                        "/api/settings/engines",
+                        json={"enabled_engines": ["google"]},
+                        headers={"Origin": origin},
+                    )
+                    self.assertEqual(resp.status_code, 403)
+            mock_save.assert_not_called()
+
+
+class TestCleanCachePreservesTrackedFiles(unittest.TestCase):
+    """clean-cache.ps1 is documented as safe: it must never delete git-tracked files."""
+
+    def test_tracked_translations_and_source_maps_survive_cleanup(self) -> None:
+        import subprocess
+        import tempfile
+
+        pwsh_bin = shutil.which("pwsh") or shutil.which("powershell")
+        git_bin = shutil.which("git")
+        if pwsh_bin is None or git_bin is None:
+            self.skipTest("pwsh and git are required to execute the cleanup script")
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tools_dir = os.path.join(tmp, "tools")
+            os.makedirs(tools_dir)
+            shutil.copy(os.path.join(SCRIPT_DIR, "clean-cache.ps1"), tools_dir)
+
+            searx_dir = os.path.join(tmp, "python", "Lib", "site-packages", "searx")
+            tracked_po = os.path.join(searx_dir, "translations", "en", "LC_MESSAGES", "messages.po")
+            tracked_map = os.path.join(searx_dir, "static", "app.js.map")
+            untracked_po = os.path.join(searx_dir, "translations", "ja", "LC_MESSAGES", "messages.po")
+            pycache = os.path.join(tmp, "python", "__pycache__")
+            for path, body in (
+                (tracked_po, "msgid 'tracked'\n"),
+                (tracked_map, "{}\n"),
+                (untracked_po, "msgid 'untracked'\n"),
+            ):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+            os.makedirs(pycache, exist_ok=True)
+            with open(os.path.join(pycache, "cached.pyc"), "wb") as fh:
+                fh.write(b"bytecode")
+
+            def git(*git_args: str) -> None:
+                subprocess.run([git_bin, *git_args], cwd=tmp, check=True, capture_output=True)
+
+            git("init", "-q")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            git("add", os.path.relpath(tracked_po, tmp), os.path.relpath(tracked_map, tmp))
+            git("commit", "-qm", "init")
+
+            proc = subprocess.run(
+                [
+                    pwsh_bin,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    os.path.join(tools_dir, "clean-cache.ps1"),
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(os.path.exists(tracked_po), "tracked .po translation source was deleted")
+            self.assertTrue(os.path.exists(tracked_map), "tracked source map was deleted")
+            self.assertFalse(os.path.exists(untracked_po), "untracked cache .po should be removed")
+            self.assertFalse(os.path.exists(pycache), "__pycache__ should be removed")
 
 
 if __name__ == "__main__":

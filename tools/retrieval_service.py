@@ -1158,9 +1158,6 @@ class RetrievalService:
 
         # Build RetrievalResultItems (enforcing total passage and character budgets)
         final_result_items: list[RetrievalResultItem] = []
-        total_passages_budget = max(
-            budget.max_total_passages, per_page_passages * min(len(selected_candidates), max(1, budget.max_pages))
-        )
         if max_tokens is not None and isinstance(max_tokens, int) and max_tokens > 0:
             total_passages_budget = max(budget.max_total_passages, per_page_passages * len(selected_candidates))
         else:

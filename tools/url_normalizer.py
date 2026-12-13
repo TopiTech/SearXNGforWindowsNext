@@ -387,6 +387,20 @@ def contains_forbidden_url_chars(value: str) -> bool:
     return bool(FORBIDDEN_URL_CHARS_PATTERN.search(value or ""))
 
 
+def split_url_argument(value: str) -> list[str]:
+    """Split a comma-separated URL string without breaking a comma inside a URL.
+
+    Clients send either one URL or several comma-separated URLs as a single
+    string. Splitting on every comma truncates legitimate URLs whose path or
+    query contains one (``https://host/a,b``), so only split before a part
+    that starts a new http(s) URL.
+    """
+    text = (value or "").strip()
+    if not text:
+        return []
+    return [part.strip() for part in re.split(r",\s*(?=https?://)", text, flags=re.IGNORECASE) if part.strip()]
+
+
 RESERVED_TLDS: tuple[str, ...] = (
     ".localhost",
     ".local",

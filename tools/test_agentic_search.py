@@ -619,10 +619,10 @@ class TestExecuteDeepSearch(unittest.TestCase):
         self.assertIn("Blocked unsafe", result[4].scrape_error)
 
     def test_execute_unified_search_handles_unexpected_backend_errors(self) -> None:
-        # Non-tuple exceptions (e.g. KeyboardInterrupt-style failures from a
-        # backend) must become error dicts, never propagate out of the HTTP
-        # pipeline. MemoryError/KeyboardInterrupt derive from BaseException,
-        # not Exception, so the pipeline needs a BaseException fallback.
+        # Exceptions from a backend (MemoryError is an Exception too) must
+        # become error dicts, never propagate out of the HTTP pipeline.
+        # KeyboardInterrupt/SystemExit are BaseException-only and intentionally
+        # propagate (covered by test_execute_unified_search_propagates_keyboard_interrupt).
         def boom_search(query: str, **kwargs):
             raise MemoryError("backend exploded")
 

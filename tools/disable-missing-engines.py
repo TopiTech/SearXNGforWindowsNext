@@ -337,7 +337,9 @@ def process_file(settings_path, engines_dir):
     if not os.path.exists(engines_dir):
         raise FileNotFoundError(f"Engines directory not found: {engines_dir}")
 
-    with open(settings_path, "r", encoding="utf-8-sig") as f:
+    # newline="" keeps the file's original line endings (the rewrite preserves
+    # them per engine block, and the docstring promises formatting retention).
+    with open(settings_path, "r", encoding="utf-8-sig", newline="") as f:
         yaml_content = f.read()
 
     engines = extract_engines(yaml_content)
@@ -371,7 +373,7 @@ def process_file(settings_path, engines_dir):
 
     if modified_content != yaml_content:
         # Write back updated content while preserving all formatting and comments
-        _atomic_write(settings_path, modified_content, encoding="utf-8", newline="\n")
+        _atomic_write(settings_path, modified_content, encoding="utf-8", newline="")
         print(f"settings.yml updated successfully (comments preserved): {settings_path}")
         return True
 

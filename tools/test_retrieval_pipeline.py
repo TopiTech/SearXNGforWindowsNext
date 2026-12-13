@@ -193,6 +193,19 @@ class TestURLNormalizer(unittest.TestCase):
         self.assertEqual(normalize_domain_list(""), [])
         self.assertEqual(normalize_domain_list(["", "   "]), [])
 
+    def test_split_url_argument_preserves_commas_inside_urls(self) -> None:
+        """A comma inside one URL must not truncate it into two URLs."""
+        from url_normalizer import split_url_argument
+
+        self.assertEqual(split_url_argument("https://a.example/x,y"), ["https://a.example/x,y"])
+        self.assertEqual(
+            split_url_argument("https://a.example, https://b.example"),
+            ["https://a.example", "https://b.example"],
+        )
+        self.assertEqual(split_url_argument("plain,https://b.example"), ["plain", "https://b.example"])
+        self.assertEqual(split_url_argument("  "), [])
+        self.assertEqual(split_url_argument("https://a.example"), ["https://a.example"])
+
     def test_ipv4_and_ipv6_urls(self) -> None:
         self.assertEqual(normalize_url("http://93.184.216.34:80/"), "http://93.184.216.34/")
         self.assertEqual(
@@ -2022,6 +2035,30 @@ class TestUnit127RegressionFixes(unittest.TestCase):
         total_chars = sum(len(item.snippet) + sum(len(ev.text) for ev in item.evidence) for item in resp.results)
         self.assertLessEqual(total_chars, 600)
 
+    def test_benchmark_empty_suite_fails_cleanly(self) -> None:
+        """An absent/empty suite must return an error code, not divide by zero."""
+        repo_root = os.path.dirname(SCRIPT_DIR)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from tests.evaluation import run_benchmark
+
+        with (
+            patch.object(run_benchmark, "_load_suite", return_value=([], {}, {})),
+            patch.object(sys, "argv", ["run_benchmark.py", "--mode", "fast"]),
+        ):
+            self.assertEqual(run_benchmark.main(), 1)
+
+    def test_mcp_routing_metric_is_tied_to_declared_tools(self) -> None:
+        """The routing accuracy must reference tools that actually exist in the server."""
+        repo_root = os.path.dirname(SCRIPT_DIR)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from tests.evaluation import run_benchmark
+
+        res = run_benchmark.evaluate_mcp_tool_routing()
+        self.assertEqual(res["missing_tools"], [])
+        self.assertEqual(res["accuracy"], 1.0)
+
     def test_benchmark_metrics_and_json_output(self) -> None:
         import json
         import subprocess
@@ -2132,6 +2169,34 @@ class TestReviewBatch1UrlDomainAndSsrfFixes(unittest.TestCase):
         timed_out = svc._fetch_pages_concurrent(items, max_pages=4, scrape_length=500, timeout=0.20, max_concurrency=1)
         self.assertGreaterEqual(timed_out, 1)
         self.assertTrue(all(t <= 0.21 for t in seen_timeouts))
+
+
+class TestScrapedMirrorDedupEngineMerging(unittest.TestCase):
+    """deduplicate_scraped_mirrors must merge engines regardless of container type."""
+
+    def test_mixed_list_and_tuple_engines_are_merged(self) -> None:
+        from deduplication import deduplicate_scraped_mirrors
+
+        body = "Identical scraped page body for mirror detection. " * 20
+        items = [
+            {"url": "https://mirror.example/one", "raw_content": body, "engines": ["google"]},
+            {"url": "https://mirror.example/two", "raw_content": body, "engines": ("bing",)},
+        ]
+        kept = deduplicate_scraped_mirrors(items)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["engines"], ["bing", "google"])
+        self.assertEqual(kept[0]["duplicate_urls"], ["https://mirror.example/two"])
+
+    def test_string_engines_are_not_split_into_characters(self) -> None:
+        from deduplication import deduplicate_scraped_mirrors
+
+        body = "Identical scraped page body for mirror detection. " * 20
+        items = [
+            {"url": "https://mirror.example/one", "raw_content": body, "engines": "google"},
+            {"url": "https://mirror.example/two", "raw_content": body, "engines": "bing"},
+        ]
+        kept = deduplicate_scraped_mirrors(items)
+        self.assertEqual(kept[0]["engines"], ["bing", "google"])
 
 
 if __name__ == "__main__":

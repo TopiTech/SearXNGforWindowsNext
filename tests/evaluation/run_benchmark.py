@@ -347,6 +347,8 @@ def evaluate_mcp_tool_routing() -> dict[str, Any]:
         ("Discover competitors similar to https://exa.ai", "find_similar"),
     ]
     tool_defs = mcp_server.CONSOLIDATED_TOOLS_DEFINITIONS
+    tool_names = {str(t.get("name") or "") for t in tool_defs}
+    missing_tools = sorted({expected for _, expected in scenarios} - tool_names)
     correct = 0
     for prompt, expected_tool in scenarios:
         p_low = prompt.lower()
@@ -359,13 +361,14 @@ def evaluate_mcp_tool_routing() -> dict[str, Any]:
             chosen = "web_extract"
         else:
             chosen = "web_search"
-        if chosen == expected_tool:
+        if chosen == expected_tool and expected_tool in tool_names:
             correct += 1
 
     return {
         "consolidated_tool_count": len(tool_defs),
         "scenarios": len(scenarios),
         "correct": correct,
+        "missing_tools": missing_tools,
         "accuracy": round(correct / len(scenarios), 4),
     }
 
@@ -499,6 +502,9 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
 
     queries, expected, fixtures = _load_suite(args.suite)
+    if not queries:
+        print(f"No benchmark queries found for suite {args.suite!r} in {EVAL_DIR}", file=sys.stderr)
+        return 1
     # Use temp merged evaluator when expanded or all
     evaluator = OfflineRetrievalEvaluator(
         os.path.join(EVAL_DIR, "offline_fixtures.json"),
@@ -643,6 +649,8 @@ def main() -> int:
         if "mcp_routing" in summary_data:
             mr = summary_data["mcp_routing"]
             print(f" MCP Tool Routing Accuracy: {mr['correct']}/{mr['scenarios']} ({mr['accuracy'] * 100:.1f}%)")
+            if mr.get("missing_tools"):
+                print(f" MCP routing references missing tools: {', '.join(mr['missing_tools'])}")
         print("=" * 80)
     else:
         print(json.dumps(summary_data, indent=2, ensure_ascii=False))

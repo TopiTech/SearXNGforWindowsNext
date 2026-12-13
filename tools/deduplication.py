@@ -475,6 +475,15 @@ def deduplicate_results(
     return deduplicator.deduplicate(items, query=query)
 
 
+def _engine_name_list(value: Any) -> list[str]:
+    """Normalize an ``engines`` field (list/tuple/set/str/None) to a list of names."""
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [str(e).strip() for e in value if e is not None and str(e).strip()]
+    return []
+
+
 def deduplicate_scraped_mirrors(
     items: list[dict[str, Any]],
     *,
@@ -526,7 +535,7 @@ def deduplicate_scraped_mirrors(
             matched_primary["duplicate_urls"] = dups
 
             merged_engines = sorted(
-                {str(e).strip() for e in (matched_primary.get("engines") or []) + (item.get("engines") or []) if e}
+                set(_engine_name_list(matched_primary.get("engines")) + _engine_name_list(item.get("engines")))
             )
             if merged_engines:
                 matched_primary["engines"] = merged_engines

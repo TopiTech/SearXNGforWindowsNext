@@ -4575,5 +4575,59 @@ class TestReviewBatch3PatchFixes(unittest.TestCase):
         self.assertEqual(parse_ra(_FakeResp("42")), 42)
 
 
+class TestPatchCleanupLoopProgress(unittest.TestCase):
+    """Stale-block cleanup must terminate even when the marker cannot be matched."""
+
+    def test_strip_repeated_blocks_stops_when_pattern_makes_no_progress(self) -> None:
+        content = "# --- GenAI Scrape Helpers ---\nbody\n"
+        # The cleanup pattern requires a preceding newline; the marker sits at
+        # byte 0 so every substitution returns the input unchanged.
+        out = apply_patches._strip_repeated_blocks(content, r"(?s)\n# --- GenAI Scrape Helpers ---.*")
+        self.assertEqual(out, content)
+
+    def test_strip_repeated_blocks_removes_all_matching_blocks(self) -> None:
+        block = "\n# --- Marker ---\npayload\n"
+        content = block + "middle" + block
+        out = apply_patches._strip_repeated_blocks(content, r"(?s)\n# --- Marker ---\n.*?\n(?=middle|\Z)")
+        self.assertEqual(out, "middle")
+
+    def test_scrape_route_patch_terminates_with_marker_at_file_start(self) -> None:
+        """Regression: an unmatched marker at byte 0 used to spin forever."""
+        content = "# --- GenAI Scrape Helpers ---\nimport os\nimport warnings\nfrom flask import Flask\n"
+        res = apply_patches.patch_webapp_scrape_route(content, "webapp.py")
+        self.assertIn("def scrape():", res)
+        self.assertIn("@app.route('/scrape'", res)
+        import ast
+
+        ast.parse(res)
+
+    def test_webui_integration_patch_terminates_with_marker_at_file_start(self) -> None:
+        content = "# --- GenAI Next WebUI Integration ---\nimport os\n@app.route('/search')\ndef search():\n    pass\n"
+        res = apply_patches.patch_webapp_ai_webui(content, "webapp.py")
+        self.assertIn("_webui_next.register_next_webui(app, sys.modules.get(__name__))", res)
+
+
+class TestDisableMissingEnginesLineEndings(unittest.TestCase):
+    """process_file must preserve the file's original line endings."""
+
+    def test_process_file_preserves_crlf(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings_file = os.path.join(tmpdir, "settings.yml")
+            engines_dir = os.path.join(tmpdir, "engines")
+            os.makedirs(engines_dir, exist_ok=True)
+            with open(settings_file, "w", encoding="utf-8", newline="") as f:
+                f.write("engines:\r\n  - name: ghost\r\n    engine: ghost\r\n")
+
+            changed = disable_missing_engines.process_file(settings_file, engines_dir)
+            self.assertTrue(changed)
+
+            with open(settings_file, "rb") as f:
+                raw = f.read()
+            self.assertIn(b"inactive: true", raw)
+            self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), "CRLF line endings were not preserved")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -44,7 +44,7 @@ Please include reproduction steps, potential impact, and system configuration de
 | Risk | Severity | Mitigation | Notes |
 |------|----------|-----------|-------|
 | **No Authentication** | MEDIUM | Add reverse proxy with auth (OAuth2, OIDC, Basic Auth) | All endpoints publicly accessible on localhost |
-| **No Rate Limiting** | MEDIUM | Implement nginx/HAProxy rate limiting | Upstream engines have their own limits |
+| **No Rate Limiting** | MEDIUM | Reverse proxy rate limiting recommended | The WebUI has an in-process token bucket for its expensive API routes; upstream routes and `/scrape` still rely on the proxy |
 | **No TLS/HTTPS** | LOW | Add reverse proxy with TLS | Safe for localhost; needed for network exposure |
 | **SSL verification** | LOW | Env `SEARXNG_SCRAPE_VERIFY_SSL` (default `true`) — set `false` only for localhost without CA | httpx verifies certs by default, trafilatura primary |
 | **No CORS Controls** | MEDIUM | Configure CORS headers in reverse proxy | Not an issue for localhost use |
@@ -265,12 +265,12 @@ server {
 
 ### If Upstream Patch Fails
 
-**Symptom:** `apply-windows-patches.ps1` returns ERROR
+**Symptom:** `apply-patches.py` (or `apply-windows-patches.ps1`) returns ERROR
 
 **Response:**
 1. **Check:** UPSTREAM_VERSION.txt for commit hash
 2. **Review:** Upstream code for structural changes
-3. **Update:** Regex anchors in apply-windows-patches.ps1
+3. **Update:** Patch anchors in `tools/apply-patches.py`
 4. **Test:** Run smoke-test.ps1 to verify patches work
 
 ### If Requirements.txt Conflicts

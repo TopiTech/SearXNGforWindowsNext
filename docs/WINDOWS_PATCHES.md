@@ -36,7 +36,7 @@ All modifications to upstream files are codified as **idempotent, atomic Python 
 
 | Severity | Description | Examples |
 |---|---|---|
-| **CRITICAL** | Required for server startup on Windows | `valkeydb_pwd` (replaces Unix `pwd`), `metrics_null` |
+| **CRITICAL** | Required for server startup on Windows | `valkeydb_pwd` (replaces Unix `pwd`), `webapp_ai_webui` (registers the unified AI-First WebUI) |
 | **FEATURE** | GenAI retrieval features & AI-First UI | `webapp_ai_webui` (dedicated `/` UI), `/scrape`, `json_lite`, `json_ai` |
 | **OPTIONAL** | Engine optimizations & default tuning | Default engine timeouts, retry headers, Windows file paths |
 
@@ -46,14 +46,14 @@ All modifications to upstream files are codified as **idempotent, atomic Python 
 
 ```powershell
 # Check patch status without modifying files
-python tools/apply-patches.py --check
+.\python\python.exe tools\apply-patches.py --check
 
 # Apply all patches with automated backup
-python tools/apply-patches.py
+.\python\python.exe tools\apply-patches.py
 
 # Revert patches using backups
-python tools/apply-patches.py --revert
+.\python\python.exe tools\apply-patches.py --revert
 
 # Run test suite for patch idempotency and regression
-python tools/test_patches.py
+.\python\python.exe tools\test_patches.py
 ```

@@ -403,6 +403,25 @@ def _is_noop_patch(patch_func, content):
     return getattr(patch_func, "_noop_when_unchanged", False)
 
 
+def _strip_repeated_blocks(content: str, pattern: str, replacement: str = "") -> str:
+    """Apply a cleanup regex until the content stops changing.
+
+    The patch routines remove stale injected blocks with ``re.sub`` before
+    re-inserting them. Looping while a marker substring is still present is
+    unsafe: if the marker exists in a shape the cleanup regex cannot match
+    (for example at byte 0 where the pattern requires a preceding newline),
+    the substitution returns the input unchanged and the loop spins forever,
+    hanging ``apply-patches.py`` and the upstream sync job. Stop as soon as
+    an iteration makes no progress; the caller's anchor handling then deals
+    with whatever text is left.
+    """
+    while True:
+        new_content, count = re.subn(pattern, replacement, content, count=1)
+        if count == 0 or new_content == content:
+            return new_content
+        content = new_content
+
+
 def update_file(
     file_path: str,
     description: str,
@@ -1323,31 +1342,19 @@ def patch_webapp_scrape_route(content, path):
                     raise RuntimeError(f"Patch failed for {path}: Could not find import anchor for {mod}.")
 
     # 2. Clean ALL previous helper blocks and scrape routes completely (idempotency & duplicate removal)
-    while "# --- GenAI Scrape Helpers ---" in content and "# --- End GenAI Scrape ---" in content:
-        content, replaced = re.subn(
-            r"(?s)\n?# --- GenAI Scrape Helpers ---.*?\n# --- End GenAI Scrape ---\n?",
-            "\n",
-            content,
-            count=1,
-        )
-        if replaced == 0:
-            break
-
-    while "# --- GenAI Scrape Helpers ---" in content:
-        content = re.sub(
-            r"(?s)\n# --- GenAI Scrape Helpers ---.*?(?=\n@app\.route|\n# --- GenAI Scrape Helpers ---|\Z)",
-            "",
-            content,
-            count=1,
-        )
-
-    while "@app.route('/scrape'" in content or '@app.route("/scrape"' in content:
-        content = re.sub(
-            r'(?s)\n@app\.route\(\s*[\'"]/scrape[\'"].*?(?=\n# --- GenAI Next WebUI Integration ---|\n# --- End GenAI Scrape ---|\n@app\.route|\Z)',
-            "",
-            content,
-            count=1,
-        )
+    content = _strip_repeated_blocks(
+        content,
+        r"(?s)\n?# --- GenAI Scrape Helpers ---.*?\n# --- End GenAI Scrape ---\n?",
+        "\n",
+    )
+    content = _strip_repeated_blocks(
+        content,
+        r"(?s)\n# --- GenAI Scrape Helpers ---.*?(?=\n@app\.route|\n# --- GenAI Scrape Helpers ---|\Z)",
+    )
+    content = _strip_repeated_blocks(
+        content,
+        r'(?s)\n@app\.route\(\s*[\'"]/scrape[\'"].*?(?=\n# --- GenAI Next WebUI Integration ---|\n# --- End GenAI Scrape ---|\n@app\.route|\Z)',
+    )
 
     # 3. Inject global client holder and pinned_dns context manager before scrape route
     # Also define the new route
@@ -2646,13 +2653,10 @@ def patch_webapp_ai_webui(content, path):
         return "ALREADY_APPLIED"
 
     # Remove any previous integration block for idempotency without eating scrape helpers
-    while "# --- GenAI Next WebUI Integration ---" in content:
-        content = re.sub(
-            r"(?s)\n+# --- GenAI Next WebUI Integration ---.*?(?=\n# --- GenAI Scrape Helpers ---|\n@app\.route|\ndef run\s*\(|\Z)",
-            "",
-            content,
-            count=1,
-        )
+    content = _strip_repeated_blocks(
+        content,
+        r"(?s)\n+# --- GenAI Next WebUI Integration ---.*?(?=\n# --- GenAI Scrape Helpers ---|\n@app\.route|\ndef run\s*\(|\Z)",
+    )
 
     integration_code = """
 

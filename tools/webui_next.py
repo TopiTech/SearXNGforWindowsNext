@@ -1108,6 +1108,20 @@ def get_ai_info(webapp_mod: Any = None, host_url: str = "http://127.0.0.1:8888")
     }
 
 
+def _engine_name_from_choice(entry: Any) -> str:
+    """Reduce a SearXNG engine preference value to its base engine name.
+
+    ``Preferences`` and the ``disabled_engines``/``enabled_engines`` cookies
+    identify an engine as ``("engine", "category")`` tuples or
+    ``"engine__category"`` strings. The settings dashboard keys engines by
+    their plain name, so comparing the raw composite value never matches and
+    every engine would be reported enabled.
+    """
+    if isinstance(entry, (tuple, list)):
+        entry = entry[0] if entry else ""
+    return str(entry or "").strip().split("__", 1)[0].strip()
+
+
 def get_engines_settings_data(
     webapp_mod: Any = None,
     request_cookies: dict[str, str] | None = None,
@@ -1122,10 +1136,10 @@ def get_engines_settings_data(
     cookies = request_cookies or {}
     cookie_disabled = (cookies.get("disabled_engines") or "").strip()
     if cookie_disabled:
-        disabled_set.update(c.strip() for c in cookie_disabled.split(",") if c.strip())
+        disabled_set.update(name for name in (_engine_name_from_choice(c) for c in cookie_disabled.split(",")) if name)
     cookie_enabled = (cookies.get("enabled_engines") or "").strip()
     if cookie_enabled:
-        enabled_set.update(c.strip() for c in cookie_enabled.split(",") if c.strip())
+        enabled_set.update(name for name in (_engine_name_from_choice(c) for c in cookie_enabled.split(",")) if name)
 
     if webapp_mod is not None and not cookie_disabled and not cookie_enabled:
         with contextlib.suppress(Exception):
@@ -1133,7 +1147,9 @@ def get_engines_settings_data(
             prefs = getattr(sxng_req, "preferences", None) if sxng_req else None
             if prefs and hasattr(prefs, "engines"):
                 with contextlib.suppress(Exception):
-                    disabled_set.update(prefs.engines.get_disabled())
+                    disabled_set.update(
+                        name for name in (_engine_name_from_choice(e) for e in prefs.engines.get_disabled()) if name
+                    )
 
     disabled_set -= enabled_set
 
@@ -7606,7 +7622,13 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         o_name = (parsed.hostname or "").lower()
         if not o_name:
             return False
-        o_port = parsed.port or (443 if scheme == "https" else 80)
+        try:
+            o_port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            # urlsplit() accepts a malformed port lazily and .port raises on
+            # access. An untrusted Origin/Referer header must be rejected, not
+            # turned into an unhandled 500 in the CSRF guard.
+            return False
 
         req_name, req_port = _split_host_port(request.host or "")
         if req_name in _LOOPBACK_HOST_NAMES:
@@ -7747,6 +7769,11 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     def ai_info_route() -> Any:
         """Return instance AI capabilities and ready-to-copy MCP/CLI configs."""
         host_url = request.host_url.rstrip("/") if getattr(request, "host_url", None) else "http://127.0.0.1:8888"
+        # The generated snippets embed this URL as SEARXNG_BASE_URL for MCP/CLI
+        # clients. Never copy an untrusted Host header (DNS rebinding, spoofed
+        # proxy headers) into credentials/config the user will paste elsewhere.
+        if not _request_host_trusted():
+            host_url = "http://127.0.0.1:8888"
         return jsonify(get_ai_info(webapp_mod=webapp_mod, host_url=host_url))
 
     @app.route("/api/settings/engines", methods=["GET", "POST"])

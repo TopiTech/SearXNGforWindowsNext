@@ -24,6 +24,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import searxng_client
+from url_normalizer import split_url_argument
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "searxng-for-windows"
@@ -919,7 +920,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         if isinstance(raw_urls, list):
             url_list = [str(u).strip() for u in raw_urls if u and str(u).strip()]
         elif isinstance(raw_urls, str) and raw_urls.strip():
-            url_list = [u.strip() for u in raw_urls.split(",") if u.strip()]
+            url_list = split_url_argument(raw_urls)
         elif single_u:
             url_list = [single_u]
         else:

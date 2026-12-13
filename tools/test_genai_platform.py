@@ -94,6 +94,48 @@ class TestRetrievalCacheAndTelemetry(unittest.TestCase):
             finally:
                 cache.close()
 
+    def test_corrupt_cache_db_falls_back_to_memory(self) -> None:
+        """A corrupt cache file must degrade to an in-memory cache, never raise on startup."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "corrupt.db")
+            with open(db_path, "wb") as f:
+                f.write(b"this is not a sqlite database" * 100)
+
+            cache = retrieval_cache.RetrievalCache(db_path=db_path, search_ttl_sec=60.0, scrape_ttl_sec=60.0)
+            try:
+                self.assertEqual(cache.db_path, ":memory:")
+                key = cache.build_search_key("fallback")
+                cache.put_search(key, "fallback", {"results": [{"url": "https://example.com"}]})
+                hit = cache.get_search(key)
+                self.assertIsNotNone(hit)
+                assert hit is not None
+                self.assertEqual(hit["results"][0]["url"], "https://example.com")
+            finally:
+                cache.close()
+
+    def test_cache_counters_are_thread_safe(self) -> None:
+        """Concurrent misses must not lose telemetry counts (read-modify-write race)."""
+        import threading
+
+        cache = retrieval_cache.RetrievalCache(db_path=":memory:", enabled=True)
+        try:
+            per_thread = 200
+            workers = 8
+
+            def worker(worker_id: int) -> None:
+                for idx in range(per_thread):
+                    cache.get_search(f"missing-{worker_id}-{idx}")
+
+            threads = [threading.Thread(target=worker, args=(n,)) for n in range(workers)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(cache.stats()["search_misses"], per_thread * workers)
+        finally:
+            cache.close()
+
     def test_telemetry_prometheus_and_snapshot(self) -> None:
         reg = telemetry.TelemetryRegistry()
         reg.record_request("/tavily/search", "deep", 420.5, error=False)
@@ -610,6 +652,16 @@ class TestCompatAPIsAndMCPHttp(unittest.TestCase):
             )
         self.assertEqual(mcp_call.status_code, 200)
         self.assertIn("structuredContent", mcp_call.get_json()["result"])
+
+    def test_livecrawl_value_is_clamped_before_telemetry(self) -> None:
+        """Unknown livecrawl strings must not create unbounded telemetry labels."""
+        import compat_api
+
+        self.assertEqual(compat_api._normalize_livecrawl("bogus-value"), "preferred")
+        self.assertEqual(compat_api._normalize_livecrawl(None), "preferred")
+        self.assertEqual(compat_api._normalize_livecrawl("  "), "preferred")
+        self.assertEqual(compat_api._normalize_livecrawl("ALWAYS"), "always")
+        self.assertEqual(compat_api._normalize_livecrawl(" never "), "never")
 
     def test_cli_new_subcommands(self) -> None:
         with patch(

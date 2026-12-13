@@ -119,6 +119,16 @@ class RetrievalCache:
         if self.enabled:
             self._init_db()
 
+    def _bump(self, attr: str, amount: int = 1) -> None:
+        """Increment a telemetry counter atomically.
+
+        The cache documents itself as thread-safe, but ``x += 1`` on a plain
+        int attribute is a read-modify-write race: concurrent requests can
+        lose counts. Take the (reentrant) lock so counters stay exact.
+        """
+        with self._lock:
+            setattr(self, attr, getattr(self, attr) + amount)
+
     def _init_db(self) -> None:
         with self._lock:
             if self._conn is not None:
@@ -143,8 +153,7 @@ class RetrievalCache:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
 
-            conn.executescript(
-                """
+            schema = """
                 CREATE TABLE IF NOT EXISTS search_cache (
                     cache_key TEXT PRIMARY KEY,
                     query TEXT NOT NULL,
@@ -184,8 +193,19 @@ class RetrievalCache:
                     updated_at REAL NOT NULL
                 );
                 """
-            )
-            conn.commit()
+            try:
+                conn.executescript(schema)
+                conn.commit()
+            except sqlite3.Error:
+                # A corrupt or concurrently-deleted cache file is an
+                # optimization failure, not a request failure: never let it
+                # take the API down. Retry with a private in-memory database.
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+                conn = sqlite3.connect(":memory:", check_same_thread=False, timeout=5.0)
+                self.db_path = ":memory:"
+                conn.executescript(schema)
+                conn.commit()
             self._conn = conn
 
     @staticmethod
@@ -218,10 +238,10 @@ class RetrievalCache:
     def get_search(self, cache_key: str, *, max_age_sec: float | None = None) -> dict[str, Any] | None:
         """Retrieve cached search results if fresh; returns None on miss or expiry."""
         if not self.enabled or self.search_ttl_sec <= 0 or self._conn is None:
-            self._misses_search += 1
+            self._bump("_misses_search")
             return None
         if max_age_sec is not None and max_age_sec <= 0:
-            self._misses_search += 1
+            self._bump("_misses_search")
             return None
 
         now = time.time()
@@ -232,11 +252,11 @@ class RetrievalCache:
                     (cache_key,),
                 ).fetchone()
             except sqlite3.Error:
-                self._misses_search += 1
+                self._bump("_misses_search")
                 return None
 
             if not row:
-                self._misses_search += 1
+                self._bump("_misses_search")
                 return None
 
             payload_json, created_at, expires_at = row
@@ -245,7 +265,7 @@ class RetrievalCache:
                 effective_exp = min(expires_at, float(created_at) + max_age_sec)
 
             if now > effective_exp:
-                self._misses_search += 1
+                self._bump("_misses_search")
                 return None
 
             with contextlib.suppress(sqlite3.Error):
@@ -254,7 +274,7 @@ class RetrievalCache:
                     (now, cache_key),
                 )
                 self._conn.commit()
-            self._hits_search += 1
+            self._bump("_hits_search")
             try:
                 data = json.loads(payload_json)
                 if isinstance(data, dict):
@@ -312,12 +332,12 @@ class RetrievalCache:
         so callers can attach ``If-None-Match`` / ``If-Modified-Since`` or use fallback.
         """
         if not self.enabled or self._conn is None:
-            self._misses_page += 1
+            self._bump("_misses_page")
             return None
 
         url_key = normalize_url(url) or url.strip()
         if not url_key:
-            self._misses_page += 1
+            self._bump("_misses_page")
             return None
 
         now = time.time()
@@ -332,11 +352,11 @@ class RetrievalCache:
                     (url_key,),
                 ).fetchone()
             except sqlite3.Error:
-                self._misses_page += 1
+                self._bump("_misses_page")
                 return None
 
             if not row:
-                self._misses_page += 1
+                self._bump("_misses_page")
                 return None
 
             (
@@ -359,7 +379,7 @@ class RetrievalCache:
 
             is_stale = now > effective_exp
             if is_stale and not allow_stale:
-                self._misses_page += 1
+                self._bump("_misses_page")
                 return None
 
             meta: dict[str, Any] = {}
@@ -376,7 +396,7 @@ class RetrievalCache:
                         (now, url_key),
                     )
                     self._conn.commit()
-                self._hits_page += 1
+                self._bump("_hits_page")
 
             return CachedPage(
                 url=orig_url,
@@ -468,7 +488,7 @@ class RetrievalCache:
                     (now, now + ttl, now, url_key),
                 )
                 self._conn.commit()
-                self._revalidations_304 += 1
+                self._bump("_revalidations_304")
             except sqlite3.Error:
                 pass
 

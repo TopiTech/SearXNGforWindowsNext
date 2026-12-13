@@ -29,7 +29,7 @@ from retrieval_models import RetrievalResponse
 from retrieval_service import RetrievalService
 from semantic_rerank import SemanticReranker
 from telemetry import get_telemetry
-from url_normalizer import is_safe_retrieval_url, normalize_domain_list
+from url_normalizer import is_safe_retrieval_url, normalize_domain_list, split_url_argument
 
 _TAVILY_TIME_MAP: dict[str, str] = {
     "d": "day",
@@ -41,6 +41,21 @@ _TAVILY_TIME_MAP: dict[str, str] = {
     "y": "year",
     "year": "year",
 }
+
+# Accepted livecrawl values; the value is used as a telemetry label and as a
+# cache-control switch, so unknown client input must not become a new label.
+_VALID_LIVECRAWL: frozenset[str] = frozenset({"always", "preferred", "fallback", "never"})
+
+
+def _normalize_livecrawl(value: Any) -> str:
+    """Clamp a client-supplied livecrawl value to the supported set.
+
+    Unknown values historically behaved like ``preferred`` in the cache layer;
+    mapping them explicitly keeps that behaviour while preventing unbounded
+    metric label cardinality (memory growth) from arbitrary request strings.
+    """
+    val = str(value or "preferred").strip().lower()
+    return val if val in _VALID_LIVECRAWL else "preferred"
 
 
 def get_configured_api_keys() -> list[str]:
@@ -276,7 +291,7 @@ def handle_tavily_extract(
     req_id = uuid.uuid4().hex
     raw_urls = payload.get("urls") or payload.get("url")
     if isinstance(raw_urls, str):
-        url_list = [u.strip() for u in raw_urls.split(",") if u.strip()] if "," in raw_urls else [raw_urls.strip()]
+        url_list = split_url_argument(raw_urls)
     elif isinstance(raw_urls, list):
         url_list = [str(u).strip() for u in raw_urls if u and str(u).strip()]
     else:
@@ -578,7 +593,7 @@ def handle_exa_contents(
         return {"error": "Missing required field 'urls' or 'ids'", "results": [], "requestId": req_id}, 400
 
     url_list = url_list[:20]
-    livecrawl = str(payload.get("livecrawl") or "preferred").strip().lower()
+    livecrawl = _normalize_livecrawl(payload.get("livecrawl"))
     max_age_h = _coerce_float(payload.get("maxAgeHours"), None, 0.0, 8760.0)
     max_age_sec = max_age_h * 3600.0 if max_age_h is not None else None
 

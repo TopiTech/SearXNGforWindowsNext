@@ -2,7 +2,7 @@
 # Safely removes temporary files, caches, unused translation sources, and development assets.
 #
 # Usage:
-#   .\tools\clean-cache.ps1                  # Level 1: Safe cleanup (__pycache__, .po, .map, .tmp)
+#   .\tools\clean-cache.ps1                  # Level 1: Safe cleanup (__pycache__, untracked .po, .map, .tmp)
 #   .\tools\clean-cache.ps1 -Deep            # Level 2: Deep cleanup (+ Babel locale pruning, pip cache)
 #   .\tools\clean-cache.ps1 -GitGc           # Level 3: Compact .git objects database
 #   .\tools\clean-cache.ps1 -UninstallDev    # Level 4: Remove development packages (pyrefly)
@@ -20,6 +20,25 @@ $ErrorActionPreference = "Continue"
 
 $workspaceRoot = Split-Path -Parent $PSScriptRoot
 $pythonExe = Join-Path $workspaceRoot "python\python.exe"
+
+# Never delete files tracked by git.  The whitelisted upstream tree under
+# python/Lib/site-packages/searx/ is version-controlled, including its .po
+# translation sources and static *.map files.  Treating "unused at runtime"
+# as "safe to delete" left dozens of deleted tracked files in the working
+# tree.  The tracked set is resolved once so every Remove-FileSafe call can
+# skip it.
+$trackedFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+if (Get-Command "git" -ErrorAction SilentlyContinue) {
+    $trackedRaw = @(& git -C $workspaceRoot ls-files 2>$null)
+    if ($LASTEXITCODE -eq 0) {
+        foreach ($relPath in $trackedRaw) {
+            if ($relPath) {
+                $trackedFiles.Add([System.IO.Path]::GetFullPath((Join-Path $workspaceRoot $relPath))) | Out-Null
+            }
+        }
+    }
+}
+$skippedTrackedCount = 0
 
 Write-Host "SearXNG for Windows — Cache & Storage Optimizer" -ForegroundColor Cyan
 Write-Host "================================================" -ForegroundColor Cyan
@@ -39,6 +58,12 @@ function Remove-FileSafe {
         try {
             $item = Get-Item -LiteralPath $FilePath -Force -ErrorAction Stop
             if ($item -and -not $item.PSIsContainer) {
+                $fullPath = [System.IO.Path]::GetFullPath($FilePath)
+                if ($script:trackedFiles.Contains($fullPath)) {
+                    # Version-controlled file: never delete it from the working tree.
+                    $script:skippedTrackedCount++
+                    return $false
+                }
                 $len = $item.Length
                 Remove-Item -LiteralPath $FilePath -Force -ErrorAction Stop
                 $script:freedBytes += $len
@@ -101,7 +126,8 @@ if (Test-Path $ruffCache) { Remove-DirectorySafe -DirPath $ruffCache }
 # --- Stage 2: Unused Runtime Assets (PO sources & Source Maps) ---
 Write-Host "[2/5] Cleaning unused translation sources (.po) & source maps (.map)..." -ForegroundColor Yellow
 
-# 2.1 SearXNG translations: Remove .po files (Python gettext only reads compiled .mo at runtime)
+# 2.1 SearXNG translations: Remove .po files (Python gettext only reads compiled .mo at runtime).
+#     Git-tracked .po sources are preserved by Remove-FileSafe.
 $translationsDir = Join-Path $workspaceRoot "python\Lib\site-packages\searx\translations"
 if (Test-Path $translationsDir) {
     $poFiles = Get-ChildItem -Path $translationsDir -Recurse -File -Filter "*.po" -ErrorAction SilentlyContinue
@@ -202,6 +228,7 @@ Write-Host "Cache & Storage Optimization Complete!" -ForegroundColor Green
 Write-Host "================================================" -ForegroundColor Green
 Write-Host "Cleaned directories : $cleanedDirsCount" -ForegroundColor Green
 Write-Host "Cleaned files       : $cleanedFilesCount" -ForegroundColor Green
+Write-Host "Preserved (tracked) : $skippedTrackedCount" -ForegroundColor Gray
 Write-Host "Freed disk space    : $freedMB MB" -ForegroundColor Green
 Write-Host ""
 Write-Host "Runtime will automatically regenerate required bytecode on-demand." -ForegroundColor Cyan

@@ -75,10 +75,10 @@ curl -G "http://127.0.0.1:8888/deep_search" --data-urlencode "q=SearXNG" --data-
 ```
 
 ### 4. キャッシュのクリーンアップと容量最適化 (軽量化)
-蓄積した Python バイトコード（`__pycache__`）、不要な翻訳ソース（`.po`）、ソースマップ（`*.map`）を一括消去し、約 25〜50MB+ のディスク容量を解放できます。
+蓄積した Python バイトコード（`__pycache__`）、実行時に不要な未追跡の翻訳ソース（`.po`）、ソースマップ（`*.map`）、一時ファイルを一括消去できます。**Git で管理されているファイル（`python/Lib/site-packages/searx/` 配下の `.po` / `*.map` など）は削除されず、そのまま保持されます。**
 
 ```powershell
-# 標準クリーンアップ (安全: バイトコード, .po, .map, .tmp を削除)
+# 標準クリーンアップ (安全: 未追跡のバイトコード, .po, .map, .tmp のみ削除)
 PowerShell -File .\tools\clean-cache.ps1
 
 # ディープクリーンアップ (Babel の未使用言語パック約25MB & pipキャッシュを削除)

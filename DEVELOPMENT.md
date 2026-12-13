@@ -41,7 +41,7 @@ workspace/
      and emits `set SEARXNG_SECRET=<key>` on stdout; the launcher captures
      this into the local environment
    - Sets `SEARXNG_SETTINGS_PATH` and `SEARXNG_SECRET` environment variables
-   - Launches `python\Lib\site-packages\searx\webapp.py`
+   - Starts the server with Granian (`python -m granian --interface wsgi searx.webapp:application`)
 
 2. **webapp.py** → Flask server
    - Binds to `http://127.0.0.1:8888` (localhost only)
@@ -63,7 +63,7 @@ The `webapp_ai_webui` patch is elevated to `CRITICAL` severity to guarantee that
 
 | # | File | Patch Spec | Severity | Purpose |
 |---|------|------------|:---:|---------|
-| 1 | `valkeydb.py` | `valkeydb_compat` | CRITICAL | Windows `pwd` module fallback & Valkey DB initialization |
+| 1 | `valkeydb.py` | `valkeydb_pwd` | CRITICAL | Windows `pwd` module fallback & Valkey DB initialization |
 | 2 | `webutils.py` | `webutils_windows_paths` | CRITICAL | Normalize Windows paths to forward slashes for static/template lookups |
 | 3 | `webapp.py` | `webapp_json_handler` | CRITICAL | Register `json_lite` handler & enforce `WindowsSelectorEventLoopPolicy` |
 | 4 | `settings_defaults.py` | `settings_defaults_json_lite` | FEATURE | Register `json_lite` format in `OUTPUT_FORMATS` |
@@ -128,9 +128,10 @@ sync-upstream.ps1
   │    ├─ Patch 24: preferences_validation (preferences.py) [CRITICAL] ✓
   │    ├─ Patch 25: webadapter_categories (webadapter.py) [CRITICAL] ✓
   │    ├─ Patch 26: webapp_preferences_validation (webapp.py) [CRITICAL] ✓
-  │    └─ Patch 27: settings_loader_quotes (settings_loader.py) [CRITICAL] ✓
+  │    ├─ Patch 27: settings_loader_quotes (settings_loader.py) [CRITICAL] ✓
+│    └─ Patch 28: autocomplete_timeout (autocomplete.py) [CRITICAL] ✓
   └─ Post-Sync Verification (tools/test_patches.py)
-       └─ Validates root AI Studio, legacy redirects, API passthrough, and Settings API
+       └─ Validates patch idempotency, SSRF boundaries, and WebUI/settings route integration
 ```
 
 ### Idempotency Strategy
@@ -146,10 +147,9 @@ Each patch:
 
 Example (engines/__init__.py):
 ```python
-# Idempotency check: look for the complete scrape-route marker
-if "v15-bulletproof-scrape-fix" in content:
-    print("ALREADY_APPLIED")
-    sys.exit(0)
+# Idempotency check: if the legacy block is already gone, there is nothing to do.
+if legacy_block not in content:
+    return "ALREADY_APPLIED"
 ```
 
 ### Maintenance: Detecting Upstream Changes
@@ -364,7 +364,7 @@ Smoke tests validate:
 
 ### Patch Customization (If Upstream Changes)
 
-If `apply-windows-patches.ps1` fails with `ERROR: anchor not found`:
+If `apply-patches.py` fails with `ERROR: anchor/injection point not found`:
 
 1. **Identify which patch failed** (e.g., "webapp.py (json_lite handler)")
 2. **Find the new anchor point** in the updated source file:
@@ -377,7 +377,7 @@ If `apply-windows-patches.ps1` fails with `ERROR: anchor not found`:
                print(f'{i}: {line}', end='')
    "
    ```
-3. **Update the regex** in `apply-windows-patches.ps1`:
+3. **Update the patch function/regex** in `tools/apply-patches.py`:
    ```powershell
    # Old:
    r"(?m)^(    if output_format == 'json':\n\n        response = webutils\.get_json_response)"

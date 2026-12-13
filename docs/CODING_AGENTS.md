@@ -107,7 +107,7 @@ claude mcp add searxng -- "C:/path/to/SearXNGforWindowsNext/python/python.exe" "
 }
 ```
 
-Cursor の設定画面で `searxng` の横に緑色のランプ（Tools: 3）が表示されれば準備完了です。
+Cursor の設定画面で `searxng` の横に緑色のランプが表示されれば準備完了です。
 
 ---
 
@@ -222,7 +222,7 @@ LLM のツール選択ミスを防ぐため、4つの明確なツールに整理
 |---|---|---|---|
 | `query` | `string` | *(必須)* | 検索キーワード、自然言語の質問、または URL。 |
 | `search_depth` | `string` | `"advanced"` | 検索深度。`"advanced"` (並列スクレイプ+BM25ハイライト), `"code"` (公式ドキュメント・GitHub優先), `"basic"` (スニペット+ドメイン評価), `"fast"` (`json_lite` 高速スニペット)。 |
-| `max_results` | `integer` | `5` | 取得対象の上位件数 (1〜20件)。 |
+| `max_results` | `integer` | `5` | 取得対象の上位件数 (1〜50件)。 |
 | `include_highlights` | `boolean` | `true` | 本文から最もクエリに関連する段落（ハイライト）を抽出するかどうか。 |
 | `include_domains` | `array[string]` | `null` | 検索対象を限定するドメインのリスト（例: `["docs.python.org", "github.com"]`）。 |
 | `exclude_domains` | `array[string]` | `null` | 除外するドメインのリスト（コピペサイト、不要なドメイン等）。 |
@@ -235,7 +235,7 @@ LLM のツール選択ミスを防ぐため、4つの明確なツールに整理
 | パラメータ | 型 | 既定値 | 説明 |
 |---|---|---|---|
 | `query` | `string` | *(必須)* | 検索キーワード、質問、または URL (`https://...`)。 |
-| `count` | `integer` | `5` | 取得件数 (1〜20件)。コンテキスト効率のため 5件 推奨。 |
+| `count` | `integer` | `5` | 取得件数 (1〜50件)。コンテキスト効率のため 5件 推奨。 |
 | `mode` | `string` | `"auto"` | `"auto"` (URL自動判別 / 既定は高速検索), `"fast"` (`json_lite`), `"deep"` (BM25深層検索), `"scrape"` (URL抽出)。 |
 | `search_depth` | `string` | `null` | `"advanced"`, `"code"`, `"basic"`, `"fast"` のいずれかを指定すると統合パイプラインで実行。 |
 | `categories` | `string` | `""` | カテゴリ指定（例: `"it"`, `"general"`, `"science"`）。 |
