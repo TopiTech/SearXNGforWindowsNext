@@ -1,5 +1,5 @@
 upstream_url=https://github.com/searxng/searxng.git
 ref_requested=master
-resolved_commit=24d2ed53d4df3d2693700beae5c2db3a610e67e3
-resolved_commit_date=2026-12-12T13:28:52+01:00
-synced_at=2026-12-13T09:09:39.3998728+00:00
+resolved_commit=7338ddb4683a620c534c4803b7c29dc091949131
+resolved_commit_date=2026-12-20T17:03:55+01:00
+synced_at=2026-12-21T10:31:42.3841011+00:00
