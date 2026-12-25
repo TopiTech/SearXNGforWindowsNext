@@ -57,6 +57,7 @@ import searxng_client
 import telemetry
 import url_normalizer
 
+
 logger = logging.getLogger(__name__)
 
 
