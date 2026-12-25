@@ -573,7 +573,7 @@ def _parse_bounded_int(raw: Any, default: int, minimum: int, maximum: int | None
         return default
     try:
         val = int(raw)
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         return default
     if maximum is not None:
         return max(minimum, min(val, maximum))
@@ -946,7 +946,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
                 try:
                     val = float(raw_sc)
                     return val if math.isfinite(val) else 0.0
-                except (TypeError, ValueError, OverflowError):
+                except TypeError, ValueError, OverflowError:
                     return 0.0
 
             r_items = [

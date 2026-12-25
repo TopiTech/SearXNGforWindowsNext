@@ -9,11 +9,15 @@ It requires only the Python standard library so it runs without additional depen
 from __future__ import annotations
 
 import contextlib
+import datetime
+import email.utils
 import http.client
 import json
 import math
 import os
+import random
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +25,9 @@ from typing import Any
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8888"
 DEFAULT_TIMEOUT = 15.0
+_TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+_MAX_TRANSIENT_RETRIES = 2
+_MAX_RETRY_AFTER_SEC = 3.0
 _MAX_HEALTH_BYTES = 64 * 1024
 _MAX_ERROR_BYTES = 64 * 1024
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024
@@ -65,7 +72,7 @@ def get_base_url() -> str:
                 parsed_port = int(port_raw)
                 if 1 <= parsed_port <= 65535:
                     port_num = parsed_port
-            except (ValueError, OverflowError):
+            except ValueError, OverflowError:
                 pass
         host = _normalize_bind_host(bind_raw)
         return f"http://{host}:{port_num}"
@@ -106,7 +113,7 @@ def _coerce_timeout(raw: Any) -> float | None:
         return None
     try:
         value = float(raw)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return None
     if not math.isfinite(value) or value <= 0:
         return None
@@ -160,6 +167,56 @@ def _resolve_timeout(timeout: float | None) -> float:
         return explicit
     configured = _coerce_timeout(os.environ.get("SEARXNG_TIMEOUT", "").strip())
     return configured if configured is not None else DEFAULT_TIMEOUT
+
+
+def _parse_retry_after_seconds(headers: Any) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) into non-negative float."""
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if s.isascii() and s.isdigit():
+        if len(s) > 6:
+            return 900.0
+        return float(int(s))
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.UTC)
+            return max(0.0, (dt - datetime.datetime.now(datetime.UTC)).total_seconds())
+    except TypeError, ValueError, OverflowError:
+        pass
+    return None
+
+
+def _urlopen_with_retry(req: urllib.request.Request, timeout: float, max_bytes: int) -> bytes:
+    """Execute urllib request with bounded backoff retry on transient 429/502/503/504."""
+    deadline = time.monotonic() + max(0.1, timeout)
+    for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"Request timed out after {timeout}s")
+        try:
+            with urllib.request.urlopen(req, timeout=max(0.05, rem)) as resp:
+                return _read_limited(resp, max_bytes)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _TRANSIENT_HTTP_CODES or attempt >= _MAX_TRANSIENT_RETRIES:
+                raise
+            rem_after = deadline - time.monotonic()
+            ra = _parse_retry_after_seconds(exc.headers)
+            if ra is not None and (ra > _MAX_RETRY_AFTER_SEC or ra > rem_after * 0.5):
+                raise
+            delay = ra if ra is not None else min(1.5, 0.3 * (2**attempt))
+            delay += random.uniform(0.05, 0.25)
+            if rem_after <= delay + 0.2:
+                raise
+            with contextlib.closing(exc):
+                pass
+            time.sleep(delay)
+    raise RuntimeError("Unreachable retry loop termination")
 
 
 def get_timeout() -> float:
@@ -217,7 +274,7 @@ def check_health(base_url: str | None = None, timeout: float | None = None) -> t
                     with urllib.request.urlopen(root_req, timeout=t) as resp:
                         _read_limited(resp, _MAX_HEALTH_BYTES)
                         return True, f"SearXNG サーバー応答あり ({target_base}, status: {resp.status})"
-                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+                except urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError:
                     pass
             return False, f"SearXNG HTTP エラー: {e.code} ({e.reason})"
     except urllib.error.URLError as e:
@@ -271,7 +328,7 @@ def search(
     # Cap count within safe boundaries (1 to 50)
     try:
         count = 5 if isinstance(count, bool) else int(count)
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         count = 5
     count = max(1, min(count, 50))
 
@@ -291,7 +348,7 @@ def search(
 
     try:
         page_val = 1 if isinstance(pageno, bool) else int(pageno)
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         page_val = 1
     if page_val > 1:
         params["pageno"] = str(page_val)
@@ -303,9 +360,8 @@ def search(
             search_url,
             headers=_build_api_headers(),
         )
-        with urllib.request.urlopen(req, timeout=t) as resp:
-            raw_bytes = _read_limited(resp, _MAX_RESPONSE_BYTES)
-            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        raw_bytes = _urlopen_with_retry(req, timeout=t, max_bytes=_MAX_RESPONSE_BYTES)
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
 
         raw_results = data.get("results", []) if isinstance(data, dict) else []
         results = [r for r in raw_results if isinstance(r, dict)] if isinstance(raw_results, list) else []
@@ -316,13 +372,16 @@ def search(
         answers = answers_val if isinstance(answers_val, list) else []
         infoboxes_val = data.get("infoboxes", []) if isinstance(data, dict) else []
         infoboxes = infoboxes_val if isinstance(infoboxes_val, list) else []
-
-        return {
+        out_payload: dict[str, Any] = {
             "query": clean_query,
             "results": results,
             "answers": answers,
             "infoboxes": infoboxes,
         }
+        unresp_val = data.get("unresponsive_engines") if isinstance(data, dict) else None
+        if isinstance(unresp_val, list) and unresp_val:
+            out_payload["unresponsive_engines"] = unresp_val
+        return out_payload
 
     except urllib.error.HTTPError as e:
         with contextlib.closing(e):
@@ -331,7 +390,7 @@ def search(
                 err_body = _read_limited(e, _MAX_ERROR_BYTES).decode("utf-8", errors="replace")
                 if "No query" in err_body:
                     err_msg = "検索クエリが認識されませんでした。"
-            except (OSError, UnicodeDecodeError, ValueError):
+            except OSError, UnicodeDecodeError, ValueError:
                 pass
             return {"query": clean_query, "results": [], "error": err_msg}
 
@@ -421,7 +480,7 @@ def scrape(
     t = _resolve_timeout(timeout)
     try:
         max_length = 4000 if isinstance(max_length, bool) else int(max_length)
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         max_length = 4000
     if max_length <= 0:
         max_length = 4000
@@ -434,9 +493,8 @@ def scrape(
             scrape_url,
             headers=_build_api_headers(),
         )
-        with urllib.request.urlopen(req, timeout=t) as resp:
-            raw_bytes = _read_limited(resp, _MAX_RESPONSE_BYTES)
-            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        raw_bytes = _urlopen_with_retry(req, timeout=t, max_bytes=_MAX_RESPONSE_BYTES)
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
 
         raw_content = data.get("content", "") if isinstance(data, dict) else ""
         content = str(raw_content) if raw_content is not None else ""
@@ -577,7 +635,7 @@ def format_scrape_markdown(scrape_data: dict[str, Any]) -> str:
     raw_orig_len = scrape_data.get("original_length")
     try:
         orig_len = int(raw_orig_len) if raw_orig_len is not None else len(content)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         orig_len = len(content)
 
     lines: list[str] = [f"## 抽出本文: {url}\n"]

@@ -116,7 +116,7 @@ class PatchTransaction:
                         loaded = json.load(mf)
                         if isinstance(loaded, dict):
                             manifest = loaded
-                except (OSError, json.JSONDecodeError):
+                except OSError, json.JSONDecodeError:
                     pass
             for path, content in self.originals.items():
                 safe_rel = _safe_relpath(path, REPO_ROOT).replace(":", "_").replace("/", "_").replace("\\", "_")
@@ -360,7 +360,7 @@ def _atomic_write(file_path: str, data: str, encoding: str = "utf-8", newline: s
                 f.flush()
                 try:
                     os.fsync(f.fileno())
-                except (AttributeError, OSError):
+                except AttributeError, OSError:
                     pass
         finally:
             if not fd_closed:
@@ -751,6 +751,7 @@ def patch_webutils(content, path):
         and ("hasattr(pub, 'isoformat')" in content or "sq, rc" in content)
         and ("ensure_ascii=False" in content or "def get_themes" not in content)
         and "d.get('title') or ''" in content
+        and ("unresponsive_engines" in content or "def get_themes" not in content)
     ):
         return "ALREADY_APPLIED"
     # Also support mock canonical form in existing unit tests
@@ -882,6 +883,15 @@ def get_json_lite_response(sq: "SearchQuery", rc: "ResultContainer") -> str:
                 'urls': urls,
             }
         data['infoboxes'] = [_get_box(i) for i in rc.infoboxes]
+    _unresp = getattr(rc, 'unresponsive_engines', None)
+    if _unresp:
+        try:
+            data['unresponsive_engines'] = [
+                [str(u[0]), str(u[1])] if isinstance(u, (tuple, list)) and len(u) >= 2 else [str(u), 'error']
+                for u in sorted(_unresp, key=lambda x: str(x[0]) if isinstance(x, (tuple, list)) and x else str(x))
+            ]
+        except Exception:
+            pass
     return json.dumps(data, cls=JSONEncoder, ensure_ascii=False, default=str)
 '''
 
@@ -1177,6 +1187,10 @@ def patch_webapp_json_handler(content, path):
         "output_format == 'json_lite'" in content,
         bool(re.search(r"^import ipaddress", content, re.MULTILINE)),
         "WindowsSelectorEventLoopPolicy" in content,
+        (
+            "asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())" not in content
+            or "catch_warnings" in content
+        ),
         "cont_disp = 'attachment;Filename=searx_-_{0}.csv'.format(search_query.query)" not in content,
     ]
     if all(checks):
@@ -1215,8 +1229,11 @@ def patch_webapp_json_handler(content, path):
         loop_policy = (
             "\nif sys.platform == 'win32':\n"
             "    import asyncio\n"
+            "    import warnings as _warnings\n"
             "    try:\n"
-            "        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())\n"
+            "        with _warnings.catch_warnings():\n"
+            "            _warnings.simplefilter('ignore', DeprecationWarning)\n"
+            "            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())\n"
             "    except Exception:\n"
             "        pass\n"
         )
@@ -1227,6 +1244,26 @@ def patch_webapp_json_handler(content, path):
             content, count = re.subn(r"(import ipaddress\n)", r"\1" + loop_policy, content, count=1)
         if count == 0:
             logger.warning("Could not inject WindowsSelectorEventLoopPolicy, anchor not found.")
+    elif (
+        "asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())" in content
+        and "catch_warnings" not in content
+    ):
+        content = content.replace(
+            "    import asyncio\n"
+            "    try:\n"
+            "        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())\n"
+            "    except Exception:\n"
+            "        pass\n",
+            "    import asyncio\n"
+            "    import warnings as _warnings\n"
+            "    try:\n"
+            "        with _warnings.catch_warnings():\n"
+            "            _warnings.simplefilter('ignore', DeprecationWarning)\n"
+            "            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())\n"
+            "    except Exception:\n"
+            "        pass\n",
+            1,
+        )
 
     # 3. Inject json_lite handler before json handler (stable anchor point with fallbacks)
     if "output_format == 'json_lite'" not in content:
@@ -1325,6 +1362,7 @@ def patch_webapp_scrape_route(content, path):
         "_hop_timeout",
         "isascii",
         "return True  # fail-closed on DNS resolution failure",
+        "v24-retry429-scrape-fix",
     ]
     if all(anchor in content for anchor in required_anchors) and (
         "def pinned_dns(" not in content or "prev_pin = getattr(_thread_local_dns, 'pin', None)" in content
@@ -1348,25 +1386,24 @@ def patch_webapp_scrape_route(content, path):
 
     # 2. Add imports at module level using line-anchored word-boundary checks
     for mod in ("re", "html", "httpx", "idna", "math", "time", "urllib", "urllib.parse"):
-        if not re.search(rf"(?m)^import\s+{re.escape(mod)}(?:\s|$|#|,)", content):
-            content, count = re.subn(r"(import warnings\n)", f"import {mod}\n" + r"\1", content, count=1)
+        if not re.search(rf"(?m)^(?:lazy\s+)?import\s+{re.escape(mod)}(?:\s|$|#|,)", content):
+            imp_stmt = f"lazy import {mod}\n" if mod == "httpx" else f"import {mod}\n"
+            content, count = re.subn(r"(import warnings\n)", imp_stmt + r"\1", content, count=1)
             if count == 0:
-                content, count = re.subn(
-                    r"(from flask import\b|import flask\b)", f"import {mod}\n" + r"\1", content, count=1
-                )
+                content, count = re.subn(r"(from flask import\b|import flask\b)", imp_stmt + r"\1", content, count=1)
             if count == 0:
                 raise RuntimeError(f"Patch failed for {path}: Could not find import anchor for {mod}.")
-    if not re.search(r"(?m)^import\s+trafilatura(?:\s|$|#|,)", content):
+    if not re.search(r"(?m)^(?:lazy\s+)?import\s+trafilatura(?:\s|$|#|,)", content):
         content, count = re.subn(
             r"(import flask\b|from flask import\b)",
-            r"import trafilatura\nimport socket\nimport contextlib\nimport threading\n\1",
+            r"lazy import trafilatura\nimport socket\nimport contextlib\nimport threading\n\1",
             content,
             count=1,
         )
         if count == 0:
             content, count = re.subn(
                 r"(import warnings\n)",
-                r"import trafilatura\nimport socket\nimport contextlib\nimport threading\n\1",
+                r"lazy import trafilatura\nimport socket\nimport contextlib\nimport threading\n\1",
                 content,
                 count=1,
             )
@@ -1375,8 +1412,8 @@ def patch_webapp_scrape_route(content, path):
     else:
         # ensure socket, contextlib, and threading exist
         for mod in ("socket", "contextlib", "threading"):
-            if not re.search(rf"(?m)^import\s+{re.escape(mod)}(?:\s|$|#|,)", content):
-                content, count = re.subn(r"(import trafilatura\n)", r"\1" + f"import {mod}\n", content)
+            if not re.search(rf"(?m)^(?:lazy\s+)?import\s+{re.escape(mod)}(?:\s|$|#|,)", content):
+                content, count = re.subn(r"((?:lazy\s+)?import trafilatura\n)", r"\1" + f"import {mod}\n", content)
                 if count == 0:
                     content, count = re.subn(
                         r"(from flask import\b|import flask\b)", f"import {mod}\n" + r"\1", content, count=1
@@ -2127,6 +2164,7 @@ def scrape():
             _redirect_budget = 15.0
         _redirect_deadline = time.monotonic() + _redirect_budget
         current_url = request_url
+        _retried_429 = False
         for _ in range(5):
             if time.monotonic() >= _redirect_deadline:
                 raise httpx.TimeoutException('Scrape redirect deadline exceeded')
@@ -2136,7 +2174,11 @@ def scrape():
                 raise _ScrapeBlockedError(f'Blocked invalid scheme during redirect: {cur_parsed.scheme}')
 
             safe_ips, original_host, port, safe_url = _get_safe_ip_url(current_url)
-            headers = {'User-Agent': ua}
+            headers = {
+                'User-Agent': ua,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
+            }
 
             remaining_dur = _redirect_deadline - time.monotonic()
             if remaining_dur <= 0:
@@ -2150,24 +2192,41 @@ def scrape():
             )
 
             # Use thread-safe DNS Pinning context manager
+            # v24-retry429-scrape-fix
+            _retry_wait = None
             with pinned_dns(original_host, safe_ips, port):
                 # current_url was rebuilt with the normalized host, so the
                 # transport always looks up the exact pinned host. TLS verify
                 # still uses the host name, while the socket connects to the
                 # validated safe IP.
                 with active_client.stream('GET', safe_url, headers=headers, timeout=_hop_timeout) as response:
-                    if response.status_code not in (301, 302, 303, 307, 308):
-                        response.raise_for_status()
-                        remaining_dur = max(0.1, _redirect_deadline - time.monotonic())
-                        return _read_scrape_response(response, max_duration=remaining_dur)
+                    if response.status_code in (429, 503) and not _retried_429:
+                        _ra_raw = (response.headers.get('retry-after') or '').strip()
+                        _ra_sec = None
+                        if _ra_raw.isascii() and _ra_raw.isdigit() and len(_ra_raw) <= 6:
+                            _ra_sec = float(_ra_raw)
+                        elif not _ra_raw:
+                            _ra_sec = 0.6
+                        _rem_after = _redirect_deadline - time.monotonic()
+                        if _ra_sec is not None and _ra_sec <= 2.5 and _rem_after > (_ra_sec + 1.0):
+                            _retry_wait = max(0.25, _ra_sec)
+                    if _retry_wait is None:
+                        if response.status_code not in (301, 302, 303, 307, 308):
+                            response.raise_for_status()
+                            remaining_dur = max(0.1, _redirect_deadline - time.monotonic())
+                            return _read_scrape_response(response, max_duration=remaining_dur)
 
-                    location = response.headers.get('location')
-                    if not location or not location.strip():
-                        raise RuntimeError(f'Redirect without Location header (status {response.status_code})')
-                    try:
-                        current_url = urllib.parse.urljoin(safe_url, location.strip())
-                    except ValueError as exc:
-                        raise _ScrapeBlockedError(f'Invalid redirect URL: {exc}') from exc
+                        location = response.headers.get('location')
+                        if not location or not location.strip():
+                            raise RuntimeError(f'Redirect without Location header (status {response.status_code})')
+                        try:
+                            current_url = urllib.parse.urljoin(safe_url, location.strip())
+                        except ValueError as exc:
+                            raise _ScrapeBlockedError(f'Invalid redirect URL: {exc}') from exc
+            if _retry_wait is not None:
+                _retried_429 = True
+                time.sleep(_retry_wait)
+                continue
         else:
             raise RuntimeError('Too many redirects')
 
@@ -2472,6 +2531,8 @@ def patch_online_captcha(content, path):
         and ("hdr.isascii()" in content or "return max(5, min(v, 900))" not in content)
         and "e.suspended_time = min(e.suspended_time, retry_after)" not in content
         and "utcnow" not in content
+        and ("_ENGINE_SEMAPHORES" in content or "class OnlineProcessor" not in content)
+        and ("_progressive_429_suspend" in content or "class OnlineProcessor" not in content)
     ):
         return "ALREADY_APPLIED"
 
@@ -2552,6 +2613,64 @@ def patch_online_captcha(content, path):
             "e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)",
         )
 
+    # Inject progressive 429 suspension + per-engine concurrency gate on real OnlineProcessor
+    if "class OnlineProcessor" in content and "_ENGINE_SEMAPHORES" not in content:
+        gate_helpers = (
+            "\n\nimport random as _sxng_random\n"
+            "import threading as _sxng_threading\n"
+            "import time as _sxng_time\n"
+            "\n"
+            "_ENGINE_SEMAPHORES: dict[str, _sxng_threading.BoundedSemaphore] = {}\n"
+            "_ENGINE_SEM_LOCK = _sxng_threading.Lock()\n"
+            "_ENGINE_LAST_REQ: dict[str, float] = {}\n"
+            "\n"
+            "\n"
+            "def _get_engine_semaphore(engine_name: str) -> _sxng_threading.BoundedSemaphore:\n"
+            "    with _ENGINE_SEM_LOCK:\n"
+            "        sem = _ENGINE_SEMAPHORES.get(engine_name)\n"
+            "        if sem is None:\n"
+            "            sem = _sxng_threading.BoundedSemaphore(2)\n"
+            "            _ENGINE_SEMAPHORES[engine_name] = sem\n"
+            "        return sem\n"
+            "\n"
+            "\n"
+            "def _jitter_suspend_seconds(base: int) -> int:\n"
+            "    return max(5, min(900, int(base * (1.0 + _sxng_random.uniform(0.0, 0.15)))))\n"
+            "\n"
+            "\n"
+            "def _progressive_429_suspend(configured: int | None, continuous_errors: int) -> int:\n"
+            "    base = int(configured) if configured is not None else 600\n"
+            "    if continuous_errors <= 0:\n"
+            "        return _jitter_suspend_seconds(min(base, 60))\n"
+            "    if continuous_errors == 1:\n"
+            "        return _jitter_suspend_seconds(min(base, 180))\n"
+            "    return _jitter_suspend_seconds(base)\n"
+        )
+        m_cls = re.search(r"(?m)^(class OnlineProcessor\b)", content)
+        if m_cls:
+            content = content[: m_cls.start()] + gate_helpers.lstrip("\n") + "\n\n" + content[m_cls.start() :]
+
+        # Wrap OnlineProcessor._search_basic body with per-engine semaphore + light stagger
+        old_basic_call = "            search_results = self._search_basic(query, params)\n"
+        new_basic_call = (
+            "            _eng_sem = _get_engine_semaphore(self.engine.name)\n"
+            "            _acquired = _eng_sem.acquire(timeout=max(0.1, min(2.0, timeout_limit)))\n"
+            "            try:\n"
+            "                if _acquired:\n"
+            "                    _now_t = _sxng_time.monotonic()\n"
+            "                    with _ENGINE_SEM_LOCK:\n"
+            "                        _prev_t = _ENGINE_LAST_REQ.get(self.engine.name, 0.0)\n"
+            "                        _ENGINE_LAST_REQ[self.engine.name] = _now_t\n"
+            "                    if (_now_t - _prev_t) < 0.12:\n"
+            "                        _sxng_time.sleep(_sxng_random.uniform(0.08, 0.16))\n"
+            "                search_results = self._search_basic(query, params)\n"
+            "            finally:\n"
+            "                if _acquired:\n"
+            "                    _eng_sem.release()\n"
+        )
+        if old_basic_call in content:
+            content = content.replace(old_basic_call, new_basic_call, 1)
+
     old_combined = (
         "        except (\n"
         "            SearxEngineCaptchaException,\n"
@@ -2612,6 +2731,48 @@ def patch_online_captcha(content, path):
             )
             if pattern.search(content):
                 content = pattern.sub(new_split, content, count=1)
+
+    # Upgrade 429 & 403 handlers on real OnlineProcessor to use jittered Retry-After & progressive 429 suspension
+    if "_progressive_429_suspend" in content:
+        old_429_handler = (
+            "        except SearxEngineTooManyRequestsException as e:\n"
+            "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
+            "            if retry_after is not None:\n"
+            "                e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)\n"
+            "            self.handle_exception(result_container, e, suspend=True)\n"
+            "            self.logger.debug(e.message)\n"
+        )
+        new_429_handler = (
+            "        except SearxEngineTooManyRequestsException as e:\n"
+            "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
+            "            if retry_after is not None:\n"
+            "                _jit = _jitter_suspend_seconds(retry_after)\n"
+            "                e.suspended_time = _jit if e.suspended_time is None else min(e.suspended_time, _jit)\n"
+            "            else:\n"
+            "                _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n"
+            "                e.suspended_time = _progressive_429_suspend(e.suspended_time, _cont)\n"
+            "            self.handle_exception(result_container, e, suspend=True)\n"
+            "            self.logger.warning('429 %s suspended for %ss: %s', self.engine.name, e.suspended_time, e.message)\n"
+        )
+        if old_429_handler in content:
+            content = content.replace(old_429_handler, new_429_handler, 1)
+
+        old_403_handler = (
+            "        except SearxEngineAccessDeniedException as e:\n"
+            "            self.handle_exception(result_container, e, suspend=True)\n"
+            "            self.logger.debug(e.message)\n"
+        )
+        new_403_handler = (
+            "        except SearxEngineAccessDeniedException as e:\n"
+            "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
+            "            if retry_after is not None:\n"
+            "                _jit = _jitter_suspend_seconds(retry_after)\n"
+            "                e.suspended_time = _jit if e.suspended_time is None else min(e.suspended_time, _jit)\n"
+            "            self.handle_exception(result_container, e, suspend=True)\n"
+            "            self.logger.debug(e.message)\n"
+        )
+        if old_403_handler in content:
+            content = content.replace(old_403_handler, new_403_handler, 1)
 
     if content == original:
         return "ALREADY_APPLIED" if helper_present else content
@@ -2743,7 +2904,7 @@ def patch_webapp_ai_webui(content, path):
     has_def_run = bool(re.search(r"(?m)^\s*def run\s*\(", content))
     already_at_run = bool(
         re.search(
-            r"(?m)# --- GenAI Next WebUI Integration ---[\s\S]{1,600}?^\s*def run\s*\(",
+            r"(?m)# --- GenAI Next WebUI Integration ---[\s\S]{1,1200}?^\s*def run\s*\(",
             content,
         )
     )
@@ -3099,6 +3260,319 @@ def patch_limiter_windows_path(content: str, path: str) -> str:
     return content.replace(anchor, replacement, 1)
 
 
+# --- Patch 19: webapp.py (Python 3.15 PEP 810 lazy imports & post-init gc.freeze) ---
+def patch_webapp_lightweight_runtime(content: str, path: str) -> str:
+    """Defer heavy optional imports via Python 3.15 PEP 810 and freeze startup objects."""
+    marker = "# --- Lightweight Runtime (PEP 810 + GC freeze) ---"
+    eager_patterns = (
+        (r"(?m)^import httpx\s*$", "lazy import httpx"),
+        (r"(?m)^import trafilatura\s*$", "lazy import trafilatura"),
+        (r"(?m)^from pygments import highlight\s*$", "lazy from pygments import highlight"),
+        (
+            r"(?m)^from pygments\.lexers import get_lexer_by_name\s*$",
+            "lazy from pygments.lexers import get_lexer_by_name",
+        ),
+        (
+            r"(?m)^from pygments\.formatters import HtmlFormatter([^\n]*)$",
+            r"lazy from pygments.formatters import HtmlFormatter\1",
+        ),
+        (r"(?m)^from searx import infopage\s*$", "lazy from searx import infopage"),
+        (r"(?m)^from searx\.data import ENGINE_DESCRIPTIONS\s*$", "lazy from searx.data import ENGINE_DESCRIPTIONS"),
+    )
+    updated = content
+    for pat, repl in eager_patterns:
+        updated = re.sub(pat, repl, updated)
+
+    if marker not in updated:
+        freeze_block = (
+            "\n\n"
+            f"{marker}\n"
+            "if os.environ.get('SEARXNG_GC_FREEZE', '1') != '0':\n"
+            "    try:\n"
+            "        import gc as _gc\n"
+            "        _gc.collect()\n"
+            "        if hasattr(_gc, 'freeze'):\n"
+            "            _gc.freeze()\n"
+            "    except Exception:\n"
+            "        pass\n"
+        )
+        m_run = re.search(r"(?m)^def run\s*\(", updated)
+        if m_run:
+            updated = updated[: m_run.start()] + freeze_block.lstrip("\n") + "\n" + updated[m_run.start() :]
+        else:
+            updated = updated.rstrip() + freeze_block
+
+    return "ALREADY_APPLIED" if updated == content else updated
+
+
+# --- Patch 20: network/network.py (429/503 smart retry, TLS fingerprint rotation & rate pacing) ---
+def patch_network_resilience(content: str, path: str) -> str:
+    """Add bounded 429/503 retry with curl_cffi browser profile rotation and cooldown pacing."""
+    marker = "# --- SXNG Network 429 Resilience ---"
+    if marker in content:
+        return "ALREADY_APPLIED"
+
+    helper_block = f"""
+
+{marker}
+import random as _sxng_net_random
+import time as _sxng_net_time
+
+_IMPERSONATE_CANDIDATES = (
+    "chrome",
+    "chrome146",
+    "chrome142",
+    "chrome136",
+    "firefox147",
+    "firefox144",
+    "safari184",
+    "edge101",
+)
+
+
+def _get_impersonate_pool() -> tuple[str, ...]:
+    try:
+        from curl_cffi.requests import BrowserType
+        avail = {{b.value for b in BrowserType}}
+        pool = tuple(p for p in _IMPERSONATE_CANDIDATES if p == "chrome" or p in avail)
+        return pool or ("chrome",)
+    except Exception:
+        return ("chrome",)
+
+
+_IMPERSONATE_POOL: tuple[str, ...] = _get_impersonate_pool()
+
+
+def _parse_short_retry_after(response: t.Any) -> float | None:
+    try:
+        hdr = response.headers.get("Retry-After") or response.headers.get("retry-after")
+        if not hdr:
+            return None
+        s = str(hdr).strip()
+        if s.isascii() and s.isdigit():
+            if len(s) > 6:
+                return 900.0
+            return float(int(s))
+        import datetime
+        import email.utils
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return max(0.0, (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+    except Exception:
+        pass
+    return None
+
+
+def _is_hard_challenge_response(response: t.Any) -> bool:
+    try:
+        txt = (response.text or "")[:8192]
+        if '<span class="cf-error-code">1020</span>' in txt or '"https://www.google.com/recaptcha/' in txt:
+            return True
+        if "__cf_chl_jschl_tk__=" in txt or "__cf_chl_captcha_tk__=" in txt:
+            return True
+    except Exception:
+        pass
+    return False
+"""
+
+    updated = content
+    # Inject slots for per-network cooldown pacing
+    if "'_cooldown_until'" not in updated:
+        updated = updated.replace(
+            "        '_logger',\n    )",
+            "        '_logger',\n        '_cooldown_until',\n        '_last_request_at',\n    )",
+            1,
+        )
+    if "self._cooldown_until" not in updated:
+        updated = updated.replace(
+            "        self._clients = {}\n",
+            "        self._clients = {}\n        self._cooldown_until = 0.0\n        self._last_request_at = 0.0\n",
+            1,
+        )
+
+    # Inject helper block before Network class
+    cls_anchor = "@t.final\nclass Network:"
+    if cls_anchor in updated:
+        updated = updated.replace(cls_anchor, helper_block + "\n\n" + cls_anchor, 1)
+    else:
+        m_cls = re.search(r"(?m)^(class Network\b)", updated)
+        if not m_cls:
+            return content
+        updated = updated[: m_cls.start()] + helper_block + "\n\n" + updated[m_cls.start() :]
+
+    # Enhance call_client with light cooldown pacing and single smart 429/503 retry + profile rotation
+    old_call = (
+        "        while retries >= 0:  # pragma: no cover\n"
+        "            client = await self.get_client(**kwargs_clients)\n"
+        "            try:\n"
+        "                method = method.upper()\n"
+        "                if stream:\n"
+        "                    return client.stream(method, url, **kwargs)\n"
+        "\n"
+        "                response = await client.request(method, url, **kwargs)\n"
+        "                if sxng_debug:\n"
+        "                    await self.log_response(response)\n"
+        "                if self.is_valid_response(response) or retries <= 0:\n"
+        "                    return self.patch_response(response, do_raise_for_httperror)\n"
+        "                await client.aclose()\n"
+    )
+    new_call = (
+        "        _did_429_retry = False\n"
+        "        while retries >= 0:  # pragma: no cover\n"
+        "            _now_m = _sxng_net_time.monotonic()\n"
+        "            if _now_m < getattr(self, '_cooldown_until', 0.0):\n"
+        "                _gap = _now_m - getattr(self, '_last_request_at', 0.0)\n"
+        "                if _gap < 0.35:\n"
+        "                    await asyncio.sleep(_sxng_net_random.uniform(0.25, 0.55))\n"
+        "            self._last_request_at = _sxng_net_time.monotonic()\n"
+        "            client = await self.get_client(**kwargs_clients)\n"
+        "            try:\n"
+        "                method = method.upper()\n"
+        "                if stream:\n"
+        "                    return client.stream(method, url, **kwargs)\n"
+        "\n"
+        "                response = await client.request(method, url, **kwargs)\n"
+        "                if sxng_debug:\n"
+        "                    await self.log_response(response)\n"
+        "                if response.status_code in (429, 503):\n"
+        "                    self._cooldown_until = _sxng_net_time.monotonic() + 30.0\n"
+        "                    _cur_imp = kwargs_clients.get('impersonate')\n"
+        "                    if (\n"
+        "                        not _did_429_retry\n"
+        "                        and _cur_imp != 'none'\n"
+        "                        and len(_IMPERSONATE_POOL) > 1\n"
+        "                        and not _is_hard_challenge_response(response)\n"
+        "                    ):\n"
+        "                        _ra = _parse_short_retry_after(response)\n"
+        "                        if _ra is None or _ra <= 2.5:\n"
+        "                            _wait_s = min(_ra if _ra is not None else 0.4, 2.0) + _sxng_net_random.uniform(0.1, 0.45)\n"
+        "                            _did_429_retry = True\n"
+        "                            await client.aclose()\n"
+        "                            _alts = [p for p in _IMPERSONATE_POOL if p != (_cur_imp or DEFAULT_IMPERSONATE)]\n"
+        "                            kwargs_clients['impersonate'] = _sxng_net_random.choice(_alts)\n"
+        "                            self._logger.debug('Retrying %s after %s with profile %s (wait %.2fs)', url, response.status_code, kwargs_clients['impersonate'], _wait_s)\n"
+        "                            await asyncio.sleep(_wait_s)\n"
+        "                            continue\n"
+        "                if self.is_valid_response(response) or retries <= 0:\n"
+        "                    return self.patch_response(response, do_raise_for_httperror)\n"
+        "                await client.aclose()\n"
+    )
+    if old_call in updated:
+        updated = updated.replace(old_call, new_call, 1)
+
+    return "ALREADY_APPLIED" if updated == content else updated
+
+
+# --- Patch 21: search/__init__.py & results.py (native query-relevance score boost) ---
+def patch_search_query_attach(content: str, path: str) -> str:
+    """Attach search_query.query to ResultContainer for relevance-aware ranking."""
+    marker = "self.result_container._query = search_query.query"
+    if marker in content:
+        return "ALREADY_APPLIED"
+    target = "        self.result_container: ResultContainer = ResultContainer()\n"
+    if target not in content:
+        return content
+    return content.replace(target, target + f"        {marker}\n", 1)
+
+
+def patch_results_relevance_boost(content: str, path: str) -> str:
+    """Apply fast zero-dep query-relevance multiplier [0.82, 1.35] in ResultContainer.close()."""
+    marker = "# --- SXNG Query Relevance Boost ---"
+    if marker in content:
+        return "ALREADY_APPLIED"
+
+    helper = f"""
+
+{marker}
+import re as _sxng_rel_re
+import unicodedata as _sxng_rel_ud
+
+_SXNG_STOP = frozenset({{
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "by", "at",
+    "is", "are", "was", "were", "be", "how", "what", "why", "when", "where", "which",
+    "の", "に", "は", "を", "が", "で", "て", "と", "も", "へ", "や", "から", "について",
+}})
+_SXNG_CJK_RE = _sxng_rel_re.compile(r"[\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af]+")
+_SXNG_WORD_RE = _sxng_rel_re.compile(r"[a-z0-9_+#.-]{{2,}}")
+
+
+def _sxng_rel_tokens(text: str) -> set[str]:
+    if not text:
+        return set()
+    norm = _sxng_rel_ud.normalize("NFKC", str(text)).lower()
+    toks: set[str] = set()
+    non_cjk = _SXNG_CJK_RE.sub(" ", norm)
+    for w in _SXNG_WORD_RE.findall(non_cjk):
+        w = w.strip(".-_") or w
+        if w and w not in _SXNG_STOP:
+            toks.add(w)
+    for block in _SXNG_CJK_RE.findall(norm):
+        n = len(block)
+        if n == 1:
+            if block not in _SXNG_STOP:
+                toks.add(block)
+        else:
+            for i in range(n - 1):
+                bg = block[i : i + 2]
+                if bg not in _SXNG_STOP:
+                    toks.add(bg)
+    return toks
+
+
+def _compute_result_relevance_multiplier(query: str, result: t.Any) -> float:
+    q_norm = _sxng_rel_ud.normalize("NFKC", query or "").strip().lower()
+    q_tokens = _sxng_rel_tokens(q_norm)
+    if not q_tokens:
+        return 1.0
+    title = _sxng_rel_ud.normalize("NFKC", str(result.get("title") or "")).lower()
+    url_raw = _sxng_rel_ud.normalize("NFKC", str(result.get("url") or "")).lower()
+    snippet = _sxng_rel_ud.normalize("NFKC", str(result.get("content") or "")).lower()
+    path_part = url_raw.split("?", 1)[0].split("#", 1)[0]
+    t_tokens = _sxng_rel_tokens(title)
+    u_tokens = _sxng_rel_tokens(_sxng_rel_re.sub(r"[/_.-]+", " ", path_part))
+    s_tokens = _sxng_rel_tokens(snippet[:600])
+    all_tokens = t_tokens | u_tokens | s_tokens
+    overlap = len(q_tokens & all_tokens)
+    if overlap == 0:
+        return 0.82
+    coverage = overlap / len(q_tokens)
+    title_cov = len(q_tokens & t_tokens) / len(q_tokens)
+    url_cov = len(q_tokens & u_tokens) / len(q_tokens)
+    mult = 0.88 + 0.16 * coverage + 0.12 * title_cov + 0.04 * url_cov
+    if len(q_norm) >= 3 and q_norm in title:
+        mult += 0.15
+    return max(0.82, min(1.35, mult))
+"""
+
+    updated = content
+    m_calc = re.search(r"(?m)^(class ResultContainer\b)", updated)
+    if not m_calc:
+        return content
+    updated = updated[: m_calc.start()] + helper + "\n\n" + updated[m_calc.start() :]
+
+    old_close = (
+        "        for result in self.main_results_map.values():\n"
+        "            result.score = calculate_score(result, result.priority)\n"
+    )
+    new_close = (
+        "        _rel_q = getattr(self, '_query', '')\n"
+        "        for result in self.main_results_map.values():\n"
+        "            _base_score = calculate_score(result, result.priority)\n"
+        "            if _rel_q:\n"
+        "                try:\n"
+        "                    _base_score *= _compute_result_relevance_multiplier(_rel_q, result)\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            result.score = _base_score\n"
+    )
+    if old_close not in updated:
+        return content
+    updated = updated.replace(old_close, new_close, 1)
+    return updated
+
+
 PATCH_SPECS = [
     PatchSpec(
         name="valkeydb_pwd",
@@ -3417,6 +3891,45 @@ PATCH_SPECS = [
             "limiter.toml",
         ],
         diagnostic_hint="Uses repository config/limiter.toml when /etc/searxng/limiter.toml does not exist on Windows.",
+    ),
+    PatchSpec(
+        name="webapp_lightweight_runtime",
+        target_path=os.path.join(SITE_PACKAGES, "searx", "webapp.py"),
+        description="webapp.py (PEP 810 lazy imports & post-init gc.freeze)",
+        patch_func=patch_webapp_lightweight_runtime,
+        severity=PatchSeverity.OPTIONAL,
+        required_file=True,
+        diagnostic_hint="Defers heavy startup imports with Python 3.15 lazy imports and freezes startup objects.",
+    ),
+    PatchSpec(
+        name="network_resilience",
+        target_path=os.path.join(SITE_PACKAGES, "searx", "network", "network.py"),
+        description="network/network.py (429/503 smart retry & impersonation rotation)",
+        patch_func=patch_network_resilience,
+        severity=PatchSeverity.FEATURE,
+        required_file=True,
+        expected_anchors=["class Network:", "async def call_client("],
+        diagnostic_hint="Adds single bounded retry with curl_cffi browser profile rotation on transient 429/503.",
+    ),
+    PatchSpec(
+        name="search_query_attach",
+        target_path=os.path.join(SITE_PACKAGES, "searx", "search", "__init__.py"),
+        description="search/__init__.py (attach query to ResultContainer)",
+        patch_func=patch_search_query_attach,
+        severity=PatchSeverity.OPTIONAL,
+        required_file=True,
+        expected_anchors=["self.result_container: ResultContainer = ResultContainer()"],
+        diagnostic_hint="Attaches search query string onto ResultContainer for native relevance boosting.",
+    ),
+    PatchSpec(
+        name="results_relevance_boost",
+        target_path=os.path.join(SITE_PACKAGES, "searx", "results.py"),
+        description="results.py (query-relevance score boost)",
+        patch_func=patch_results_relevance_boost,
+        severity=PatchSeverity.OPTIONAL,
+        required_file=True,
+        expected_anchors=["class ResultContainer", "calculate_score(result, result.priority)"],
+        diagnostic_hint="Combines multi-engine consensus with title/URL/snippet query relevance.",
     ),
 ]
 

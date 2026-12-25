@@ -10,7 +10,7 @@ This document describes the architecture, patch system, and maintenance procedur
 
 ```
 workspace/
-├── python/                   # Embedded Python 3.11 (portable, no system dependency)
+├── python/                   # Embedded Python 3.15 (portable, no system dependency)
 │   └── Lib/site-packages/   # Pre-installed packages (required)
 │
 ├── config/                   # Configuration & upstream metadata

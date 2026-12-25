@@ -121,7 +121,7 @@ def _coerce_int(val: Any, default: int, minimum: int, maximum: int) -> int:
         return default
     try:
         n = int(val)
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         return default
     return max(minimum, min(n, maximum))
 
@@ -131,7 +131,7 @@ def _coerce_float(val: Any, default: float | None, minimum: float, maximum: floa
         return default
     try:
         n = float(val)
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         return default
     if not math.isfinite(n):
         return default

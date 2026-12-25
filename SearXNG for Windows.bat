@@ -71,7 +71,8 @@ if "%PATCH_EXIT%"=="2" (
 )
 
 REM === Start server ===
-if not defined SEARXNG_BLOCKING_THREADS set "SEARXNG_BLOCKING_THREADS=16"
+if not defined SEARXNG_BLOCKING_THREADS set "SEARXNG_BLOCKING_THREADS=8"
+if not defined SEARXNG_GC_FREEZE set "SEARXNG_GC_FREEZE=1"
 echo.
 echo [INFO] Starting SearXNG for Windows...
 echo [INFO] Server: Granian (High Performance WSGI)
@@ -80,6 +81,6 @@ echo [INFO] Web server: http://%SEARXNG_BIND_ADDRESS%:%SEARXNG_PORT%
 echo [INFO] Blocking threads: %SEARXNG_BLOCKING_THREADS%
 echo.
 
-".\python\python.exe" -m granian --interface wsgi searx.webapp:application --host "%SEARXNG_BIND_ADDRESS%" --port "%SEARXNG_PORT%" --blocking-threads "%SEARXNG_BLOCKING_THREADS%" --no-ws
+".\python\python.exe" -m granian --interface wsgi searx.webapp:application --host "%SEARXNG_BIND_ADDRESS%" --port "%SEARXNG_PORT%" --workers 1 --runtime-threads 1 --blocking-threads "%SEARXNG_BLOCKING_THREADS%" --backpressure 16 --no-ws
 
 pause

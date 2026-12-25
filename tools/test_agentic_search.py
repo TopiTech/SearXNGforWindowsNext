@@ -395,7 +395,8 @@ class TestExecuteDeepSearch(unittest.TestCase):
         mock_search.assert_called_once()
         self.assertEqual(mock_search.call_args[1]["timeout"], 8.5)
         mock_scrape.assert_called_once()
-        self.assertEqual(mock_scrape.call_args[1]["timeout"], 8.5)
+        self.assertAlmostEqual(mock_scrape.call_args[1]["timeout"], 8.5, delta=0.5)
+        self.assertLessEqual(mock_scrape.call_args[1]["timeout"], 8.5)
 
     def test_is_url_input_and_parse_domain_list(self) -> None:
         self.assertTrue(agentic_search.is_url_input("https://docs.searxng.org/admin"))

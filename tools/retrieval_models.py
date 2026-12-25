@@ -127,6 +127,9 @@ DOC_DOMAINS: set[str] = {
     "docs.python.org",
     "peps.python.org",
     "developer.mozilla.org",
+    "developer.apple.com",
+    "cloud.google.com",
+    "docs.aws.amazon.com",
     "react.dev",
     "nextjs.org",
     "vuejs.org",
@@ -140,6 +143,15 @@ DOC_DOMAINS: set[str] = {
     "typescriptlang.org",
     "docker.com",
     "fastapi.tiangolo.com",
+    "postgresql.org",
+    "sqlite.org",
+    "nginx.org",
+    "pytorch.org",
+    "huggingface.co",
+    "owasp.org",
+    "cisa.gov",
+    "ipa.go.jp",
+    "jvn.jp",
     "w3.org",
     "ietf.org",
     "rfc-editor.org",
@@ -157,6 +169,10 @@ ACADEMIC_DOMAINS: set[str] = {
     "arxiv.org",
     "wikipedia.org",
     "scholar.google.com",
+    "semanticscholar.org",
+    "openreview.net",
+    "nature.com",
+    "pubmed.ncbi.nlm.nih.gov",
     "acm.org",
     "ieee.org",
     "jst.go.jp",
@@ -176,6 +192,10 @@ SPAM_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"scraper", re.IGNORECASE),
     re.compile(r"mirror\.", re.IGNORECASE),
     re.compile(r"geeksforgeeks\.org", re.IGNORECASE),
+    re.compile(r"qastack\.", re.IGNORECASE),
+    re.compile(r"codeday\.me", re.IGNORECASE),
+    re.compile(r"code-examples\.net", re.IGNORECASE),
+    re.compile(r"tutorialspoint\.com", re.IGNORECASE),
 ]
 
 
@@ -340,7 +360,7 @@ class SearchExecutionInfo:
             elapsed_val = float(elapsed) if elapsed is not None and not isinstance(elapsed, bool) else 0.0
             if not math.isfinite(elapsed_val):
                 elapsed_val = 0.0
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             elapsed_val = 0.0
         return cls(
             mode="balanced" if mode is None else str(mode),

@@ -34,10 +34,10 @@ def _encode_idna_host(host: str) -> str:
         import idna
 
         return idna.encode(clean, uts46=True).decode("ascii").lower()
-    except (ImportError, UnicodeError, ValueError):
+    except ImportError, UnicodeError, ValueError:
         try:
             return clean.encode("idna").decode("ascii").lower()
-        except (UnicodeError, ValueError):
+        except UnicodeError, ValueError:
             return clean
 
 
@@ -479,11 +479,11 @@ def _parse_ipv4_candidate(raw_ip: str) -> ipaddress.IPv4Address | None:
     """Parse strict dotted, shorthand, octal, hex, or integer IPv4 token."""
     try:
         return ipaddress.IPv4Address(raw_ip)
-    except (ValueError, ipaddress.AddressValueError):
+    except ValueError, ipaddress.AddressValueError:
         pass
     try:
         return ipaddress.IPv4Address(socket.inet_aton(raw_ip))
-    except (OSError, ValueError, ipaddress.AddressValueError):
+    except OSError, ValueError, ipaddress.AddressValueError:
         return None
 
 
@@ -507,7 +507,7 @@ def _wildcard_prefix_is_blocked(prefix: str) -> bool:
                     return True
                 i += 1
                 continue
-            except (ValueError, ipaddress.AddressValueError):
+            except ValueError, ipaddress.AddressValueError:
                 pass
 
         # 2. Hyphen-separated IPv4 / IPv6 inside a single label (e.g., 127-0-0-1, 0177-0-0-1, 0x7f-1)
@@ -562,7 +562,7 @@ def _wildcard_prefix_is_blocked(prefix: str) -> bool:
                 matched_any = True
                 if _is_ip_blocked(ip_v6):
                     return True
-            except (ValueError, ipaddress.AddressValueError):
+            except ValueError, ipaddress.AddressValueError:
                 pass
             i += 1
             continue
@@ -641,7 +641,7 @@ def _wildcard_prefix_is_blocked(prefix: str) -> bool:
                 if not (0 <= ip_int <= 0xFFFFFFFF) or _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
                     return True
                 matched_any = True
-            except (ValueError, ipaddress.AddressValueError):
+            except ValueError, ipaddress.AddressValueError:
                 return True
 
         i += 1
@@ -739,9 +739,9 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
         except ImportError:
             try:
                 host = host.encode("idna").decode("ascii").lower()
-            except (UnicodeError, ValueError):
+            except UnicodeError, ValueError:
                 return False
-        except (UnicodeError, ValueError):
+        except UnicodeError, ValueError:
             return False
 
     if not host or _is_reserved_scrape_host(host):
@@ -763,13 +763,13 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
                 ip_int = int(host)
                 if not (0 <= ip_int <= 0xFFFFFFFF) or _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
                     return False
-            except (ValueError, ipaddress.AddressValueError):
+            except ValueError, ipaddress.AddressValueError:
                 return False
             try:
                 packed = socket.inet_aton(host)
                 if _is_ip_blocked(ipaddress.IPv4Address(packed)):
                     return False
-            except (OSError, ValueError, ipaddress.AddressValueError):
+            except OSError, ValueError, ipaddress.AddressValueError:
                 pass
             return True
 
@@ -777,7 +777,7 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
             packed = socket.inet_aton(host)
             ip_v4 = ipaddress.IPv4Address(packed)
             return not _is_ip_blocked(ip_v4)
-        except (OSError, ValueError, ipaddress.AddressValueError):
+        except OSError, ValueError, ipaddress.AddressValueError:
             pass
 
         # An all-numeric host (with or without dots) that cannot be parsed as a valid IPv4 address
@@ -790,14 +790,14 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
             if 0 <= ip_int <= 0xFFFFFFFF:
                 ip_v4 = ipaddress.IPv4Address(ip_int)
                 return not _is_ip_blocked(ip_v4)
-        except (ValueError, ipaddress.AddressValueError):
+        except ValueError, ipaddress.AddressValueError:
             pass
 
         try:
             packed = socket.inet_aton(host)
             ip_v4 = ipaddress.IPv4Address(packed)
             return not _is_ip_blocked(ip_v4)
-        except (OSError, ValueError, ipaddress.AddressValueError):
+        except OSError, ValueError, ipaddress.AddressValueError:
             pass
 
         return False
@@ -812,7 +812,7 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
             packed = socket.inet_aton(host)
             ip_v4 = ipaddress.IPv4Address(packed)
             return not _is_ip_blocked(ip_v4)
-        except (OSError, ValueError, ipaddress.AddressValueError):
+        except OSError, ValueError, ipaddress.AddressValueError:
             pass
 
     if resolve_dns:
@@ -824,7 +824,7 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
                 ip_raw = str(res[4][0])
                 if _is_ip_blocked(ip_raw):
                     return False
-        except (socket.gaierror, ValueError, OSError):
+        except socket.gaierror, ValueError, OSError:
             return False
 
     return True

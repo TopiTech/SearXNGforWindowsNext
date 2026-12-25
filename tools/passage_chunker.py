@@ -8,7 +8,9 @@ ranks passages via BM25, and flags prompt injection risks.
 
 from __future__ import annotations
 
+import importlib
 import re
+import threading
 import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
@@ -22,20 +24,56 @@ from content_extractor import (
 )
 from lexical_rerank import BM25Reranker, MultilingualTokenizer
 
-try:
-    import lxml.etree
-    import lxml.html
+_LAZY_LOCK = threading.Lock()
+_lxml_etree: Any = None
+_lxml_html: Any = None
+_HAS_LXML: bool | None = None
+_trafilatura_mod: Any = None
+_HAS_TRAFILATURA: bool | None = None
 
-    _HAS_LXML = True
-except ImportError:
-    _HAS_LXML = False
 
-try:
-    import trafilatura
+def _get_lxml() -> tuple[Any, Any]:
+    """Lazily import lxml.etree and lxml.html when HTML metadata parsing runs."""
+    global _lxml_etree, _lxml_html, _HAS_LXML
+    if _HAS_LXML is True:
+        return _lxml_etree, _lxml_html
+    if _HAS_LXML is False:
+        return None, None
+    with _LAZY_LOCK:
+        if _HAS_LXML is True:
+            return _lxml_etree, _lxml_html
+        if _HAS_LXML is False:
+            return None, None
+        try:
+            _lxml_etree = importlib.import_module("lxml.etree")
+            _lxml_html = importlib.import_module("lxml.html")
+            _HAS_LXML = True
+        except ImportError:
+            _lxml_etree = None
+            _lxml_html = None
+            _HAS_LXML = False
+        return _lxml_etree, _lxml_html
 
-    _HAS_TRAFILATURA = True
-except ImportError:
-    _HAS_TRAFILATURA = False
+
+def _get_trafilatura() -> Any:
+    """Lazily import trafilatura when extracting metadata from HTML."""
+    global _trafilatura_mod, _HAS_TRAFILATURA
+    if _HAS_TRAFILATURA is True:
+        return _trafilatura_mod
+    if _HAS_TRAFILATURA is False:
+        return None
+    with _LAZY_LOCK:
+        if _HAS_TRAFILATURA is True:
+            return _trafilatura_mod
+        if _HAS_TRAFILATURA is False:
+            return None
+        try:
+            _trafilatura_mod = importlib.import_module("trafilatura")
+            _HAS_TRAFILATURA = True
+        except ImportError:
+            _trafilatura_mod = None
+            _HAS_TRAFILATURA = False
+        return _trafilatura_mod
 
 
 @dataclass(frozen=True)
@@ -163,9 +201,10 @@ class HTMLMetadataExtractor:
             return out
 
         # 1. Trafilatura metadata extraction
-        if _HAS_TRAFILATURA:
+        traf = _get_trafilatura()
+        if traf is not None:
             try:
-                t_meta = trafilatura.extract_metadata(raw_html)
+                t_meta = traf.extract_metadata(raw_html)
                 if t_meta:
                     if t_meta.url:
                         out["canonical_url"] = t_meta.url.strip()
@@ -179,13 +218,14 @@ class HTMLMetadataExtractor:
                         out["date_confidence"] = "medium"
                     if getattr(t_meta, "language", None):
                         out["language"] = t_meta.language.strip()
-            except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+            except AttributeError, KeyError, TypeError, ValueError, IndexError:
                 pass
 
         # 2. Precise lxml parsing for meta tags, canonical, and dates
-        if _HAS_LXML:
+        lx_etree, lx_html = _get_lxml()
+        if lx_etree is not None and lx_html is not None:
             try:
-                tree = lxml.html.fromstring(raw_html[:500000])
+                tree = lx_html.fromstring(raw_html[:500000])
 
                 # Language
                 if not out["language"]:
@@ -253,7 +293,7 @@ class HTMLMetadataExtractor:
                     t_el = tree.xpath("//title/text()") or tree.xpath("//meta[@property='og:title']/@content")
                     if t_el:
                         out["title"] = str(t_el[0]).strip()
-            except (AttributeError, KeyError, TypeError, ValueError, IndexError, lxml.etree.LxmlError):
+            except AttributeError, KeyError, TypeError, ValueError, IndexError, lx_etree.LxmlError:
                 pass
 
         # 3. JSON-LD datePublished / dateModified extraction

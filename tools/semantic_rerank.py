@@ -240,7 +240,7 @@ class SemanticReranker:
                     return None
                 try:
                     val = float(x)
-                except (TypeError, ValueError, OverflowError):
+                except TypeError, ValueError, OverflowError:
                     return None
                 if not math.isfinite(val):
                     return None
@@ -266,7 +266,7 @@ class SemanticReranker:
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout_sec) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
-        except (OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError):
+        except OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError:
             return None
 
         # The response body is untrusted: a provider error object can carry
@@ -301,7 +301,7 @@ class SemanticReranker:
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout_sec) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
-        except (OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError):
+        except OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError:
             return None
 
         results = data.get("results") if isinstance(data, dict) else None
@@ -337,11 +337,24 @@ class SemanticReranker:
         if not texts or not query.strip():
             return [0.0] * len(texts)
 
-        # 1. Always-available built-in subword cosine + span proximity
-        q_vec = _subword_features(query)
+        # 1. Always-available built-in IDF-weighted subword cosine + span proximity
+        q_raw = _subword_features(query)
+        t_raws = [_subword_features(t) for t in texts]
+        num_texts = len(t_raws)
+        idf_map: dict[str, float] = {}
+        if num_texts >= 2:
+            df_counts: dict[str, int] = {}
+            for tv in t_raws:
+                for feat in tv:
+                    if feat in q_raw or len(df_counts) < 4096:
+                        df_counts[feat] = df_counts.get(feat, 0) + 1
+            for feat, df in df_counts.items():
+                idf_map[feat] = math.log(1.0 + (num_texts + 1.0) / (df + 1.0))
+        default_idf = math.log(1.0 + (num_texts + 1.0)) if num_texts >= 2 else 1.0
+        q_vec = {k: v * idf_map.get(k, default_idf) for k, v in q_raw.items()}
         builtin_scores: list[float] = []
-        for t in texts:
-            t_vec = _subword_features(t)
+        for t, t_raw in zip(texts, t_raws, strict=True):
+            t_vec = {k: v * idf_map.get(k, default_idf) for k, v in t_raw.items()}
             cos = _cosine_sparse(q_vec, t_vec)
             prox = compute_span_proximity(query, t)
             builtin_scores.append(min(1.0, 0.65 * cos + 0.35 * prox))

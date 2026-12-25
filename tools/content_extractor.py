@@ -34,29 +34,76 @@ from typing import Any
 
 from url_normalizer import _encode_idna_host, _is_ip_blocked, is_safe_retrieval_url
 
-try:
-    import trafilatura
+trafilatura: Any = None
+_HAS_TRAFILATURA: bool | None = None
+dateparser: Any = None
+_HAS_DATEPARSER: bool | None = None
+htmldate: Any = None
+_HAS_HTMLDATE: bool | None = None
+_LAZY_IMPORT_LOCK = threading.Lock()
 
-    _HAS_TRAFILATURA = True
-except ImportError:
-    trafilatura = None  # type: ignore[assignment]
-    _HAS_TRAFILATURA = False
 
-try:
-    import dateparser
+def _get_trafilatura() -> Any:
+    """Lazily import trafilatura on first extraction call."""
+    global trafilatura, _HAS_TRAFILATURA
+    if trafilatura is not None:
+        return trafilatura
+    if _HAS_TRAFILATURA is False:
+        return None
+    with _LAZY_IMPORT_LOCK:
+        if trafilatura is not None:
+            return trafilatura
+        if _HAS_TRAFILATURA is False:
+            return None
+        try:
+            trafilatura = importlib.import_module("trafilatura")
+            _HAS_TRAFILATURA = True
+        except ImportError:
+            trafilatura = None
+            _HAS_TRAFILATURA = False
+        return trafilatura
 
-    _HAS_DATEPARSER = True
-except ImportError:
-    dateparser = None  # type: ignore[assignment]
-    _HAS_DATEPARSER = False
 
-try:
-    import htmldate
+def _get_dateparser() -> Any:
+    """Lazily import dateparser only when standard ISO/CJK parsing fails."""
+    global dateparser, _HAS_DATEPARSER
+    if dateparser is not None:
+        return dateparser
+    if _HAS_DATEPARSER is False:
+        return None
+    with _LAZY_IMPORT_LOCK:
+        if dateparser is not None:
+            return dateparser
+        if _HAS_DATEPARSER is False:
+            return None
+        try:
+            dateparser = importlib.import_module("dateparser")
+            _HAS_DATEPARSER = True
+        except ImportError:
+            dateparser = None
+            _HAS_DATEPARSER = False
+        return dateparser
 
-    _HAS_HTMLDATE = True
-except ImportError:
-    htmldate = None  # type: ignore[assignment]
-    _HAS_HTMLDATE = False
+
+def _get_htmldate() -> Any:
+    """Lazily import htmldate only as a fallback HTML date detector."""
+    global htmldate, _HAS_HTMLDATE
+    if htmldate is not None:
+        return htmldate
+    if _HAS_HTMLDATE is False:
+        return None
+    with _LAZY_IMPORT_LOCK:
+        if htmldate is not None:
+            return htmldate
+        if _HAS_HTMLDATE is False:
+            return None
+        try:
+            htmldate = importlib.import_module("htmldate")
+            _HAS_HTMLDATE = True
+        except ImportError:
+            htmldate = None
+            _HAS_HTMLDATE = False
+        return htmldate
 
 
 _CJK_BLOCK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
@@ -406,9 +453,10 @@ def extract_html_content(
     plain_text = ""
     method = "html_fallback"
 
-    if _HAS_TRAFILATURA and trafilatura is not None:
+    traf = _get_trafilatura()
+    if traf is not None:
         with contextlib.suppress(Exception):
-            md_res = trafilatura.extract(
+            md_res = traf.extract(
                 raw_html,
                 url=url or None,
                 output_format="markdown",
@@ -422,7 +470,7 @@ def extract_html_content(
 
         if output_format == "text" or not md_text:
             with contextlib.suppress(Exception):
-                txt_res = trafilatura.extract(
+                txt_res = traf.extract(
                     raw_html,
                     url=url or None,
                     output_format="txt",
@@ -729,7 +777,7 @@ def _pinned_fetch_for_playwright(
             port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
             try:
                 addr_info = _PW_ORIG_GETADDRINFO(host, port)
-            except (socket.gaierror, OSError):
+            except socket.gaierror, OSError:
                 return None
             safe_ips: list[str] = []
             for res in addr_info:
@@ -767,7 +815,7 @@ def _pinned_fetch_for_playwright(
                         if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")
                     }
                     return resp.status_code, resp_headers, b"".join(chunks)
-            except (httpx_mod.HTTPError, OSError, ValueError):
+            except httpx_mod.HTTPError, OSError, ValueError:
                 return None
     return None
 
@@ -871,9 +919,10 @@ def parse_iso_datetime(val: Any) -> datetime | None:
         except ValueError:
             pass
 
-    if _HAS_DATEPARSER and dateparser is not None:
+    dp = _get_dateparser()
+    if dp is not None:
         with contextlib.suppress(Exception):
-            parsed = dateparser.parse(s, settings={"RETURN_AS_TIMEZONE_AWARE": True, "TIMEZONE": "UTC"})
+            parsed = dp.parse(s, settings={"RETURN_AS_TIMEZONE_AWARE": True, "TIMEZONE": "UTC"})
             if parsed is not None:
                 return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
@@ -950,10 +999,13 @@ def extract_jsonld_dates(raw_html: str) -> tuple[str | None, str | None]:
 
 def extract_htmldate_iso(raw_html: str, url: str = "") -> str | None:
     """Use ``htmldate`` as a fallback date detector when meta/JSON-LD tags are absent."""
-    if not _HAS_HTMLDATE or htmldate is None or not raw_html:
+    if not raw_html:
+        return None
+    hd = _get_htmldate()
+    if hd is None:
         return None
     with contextlib.suppress(Exception):
-        found = htmldate.find_date(raw_html[:400_000], url=url or None, outputformat="%Y-%m-%d")
+        found = hd.find_date(raw_html[:400_000], url=url or None, outputformat="%Y-%m-%d")
         if found:
             return normalize_date_to_iso(found)
     return None

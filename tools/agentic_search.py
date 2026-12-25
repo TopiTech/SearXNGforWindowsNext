@@ -540,7 +540,7 @@ class DomainScorer:
             elif isinstance(raw_score, str):
                 try:
                     score_val = float(raw_score)
-                except (ValueError, OverflowError):
+                except ValueError, OverflowError:
                     pass
             if score_val is not None and not math.isnan(score_val) and not math.isinf(score_val) and score_val > 0:
                 base_score = (base_score + min(score_val, 5.0) / 5.0) / 2.0
@@ -813,7 +813,7 @@ def _coerce_scrape_result(raw: Any) -> dict[str, Any]:
     raw_length = raw.get("original_length")
     try:
         original_length = int(raw_length) if raw_length is not None else len(content)
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         original_length = len(content)
     return {
         "error": "",
@@ -861,7 +861,7 @@ class SpeculativeFetcher:
                 t_val = float(timeout)
                 if math.isfinite(t_val) and t_val > 0:
                     eff_timeout = t_val
-            except (ValueError, TypeError, OverflowError):
+            except ValueError, TypeError, OverflowError:
                 pass
         eff_resolve_dns = self.resolve_dns if resolve_dns is None else resolve_dns
         sem = threading.Semaphore(self.max_workers)
@@ -910,7 +910,7 @@ class SpeculativeFetcher:
                 if remaining <= 0:
                     try:
                         fut.set_result({"is_scraped": False, "full_content": "", "scrape_error": "Scrape timed out"})
-                    except (concurrent.futures.InvalidStateError, RuntimeError):
+                    except concurrent.futures.InvalidStateError, RuntimeError:
                         pass
                     return
                 try:
@@ -918,13 +918,13 @@ class SpeculativeFetcher:
                     if not fut.cancelled():
                         try:
                             fut.set_result(res)
-                        except (concurrent.futures.InvalidStateError, RuntimeError):
+                        except concurrent.futures.InvalidStateError, RuntimeError:
                             pass
                 except BaseException as exc:  # noqa: BLE001 - mirror Future.result() semantics
                     if not fut.cancelled():
                         try:
                             fut.set_exception(exc)
-                        except (concurrent.futures.InvalidStateError, RuntimeError):
+                        except concurrent.futures.InvalidStateError, RuntimeError:
                             pass
 
         future_to_item: dict[Future, SearchResultItem] = {}
@@ -1111,7 +1111,7 @@ def _coerce_bounded_int(raw: Any, default: int, minimum: int, maximum: int | Non
         return default
     try:
         val = int(raw)
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         return default
     if maximum is not None:
         return max(minimum, min(val, maximum))
@@ -1182,7 +1182,7 @@ def execute_scrape_pipeline(
             t_val = float(timeout)
             if math.isfinite(t_val) and t_val > 0:
                 scrape_kwargs["timeout"] = t_val
-        except (ValueError, TypeError, OverflowError):
+        except ValueError, TypeError, OverflowError:
             pass
     if base_url is not None:
         scrape_kwargs["base_url"] = base_url
@@ -1310,7 +1310,7 @@ def execute_unified_search(
             t_val = float(timeout)
             if math.isfinite(t_val) and t_val > 0:
                 eff_timeout = t_val
-        except (ValueError, TypeError, OverflowError):
+        except ValueError, TypeError, OverflowError:
             eff_timeout = None
 
     # Resolve mode when set to 'auto'

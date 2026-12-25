@@ -174,7 +174,7 @@ class CrossEncoderReranker:
         else:
             try:
                 k = int(top_k)
-            except (ValueError, TypeError, OverflowError):
+            except ValueError, TypeError, OverflowError:
                 k = self.config.top_candidates
 
         if k <= 0:

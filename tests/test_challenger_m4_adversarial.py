@@ -139,7 +139,7 @@ class TestE2EConcurrencyAndStress(unittest.TestCase):
             try:
                 resp = self.client.get(path, params=params, timeout=15.0)
                 return idx, resp.status_code
-            except (OSError, TimeoutError, ValueError):
+            except OSError, TimeoutError, ValueError:
                 return idx, -1
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:

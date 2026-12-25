@@ -26,7 +26,7 @@ class TelemetryRegistry:
                 parsed_samples = float(max_samples)
                 if math.isfinite(parsed_samples):
                     eff_samples = int(parsed_samples)
-            except (TypeError, ValueError, OverflowError):
+            except TypeError, ValueError, OverflowError:
                 eff_samples = 1000
         self._max_samples = max(50, eff_samples)
         self._max_endpoints = max(16, int(max_endpoints) if not isinstance(max_endpoints, bool) else 256)
@@ -52,7 +52,7 @@ class TelemetryRegistry:
         else:
             try:
                 raw_lat = float(elapsed_ms)
-            except (TypeError, ValueError, OverflowError):
+            except TypeError, ValueError, OverflowError:
                 raw_lat = 0.0
         lat = max(0.0, raw_lat) if math.isfinite(raw_lat) else 0.0
         with self._lock:

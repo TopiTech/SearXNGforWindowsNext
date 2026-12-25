@@ -78,7 +78,7 @@ def fetch_official_api_results(
     if not isinstance(count, bool) and count is not None:
         try:
             eff_count = max(1, min(int(count), 20))
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             eff_count = 10
 
     eff_timeout = 4.0
@@ -87,7 +87,7 @@ def fetch_official_api_results(
             parsed_to = float(timeout)
             if math.isfinite(parsed_to):
                 eff_timeout = max(1.0, min(parsed_to, 10.0))
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             eff_timeout = 4.0
 
     clean_country = _sanitize_country_code(country)

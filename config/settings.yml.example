@@ -156,15 +156,17 @@ outgoing:
   # default timeout in seconds, can be override by engine
   request_timeout: 5.0
   # the maximum timeout in seconds
-  # max_request_timeout: 10.0
+  max_request_timeout: 10.0
+  # number of retries for failed outgoing requests
+  retries: 1
   # suffix of searx_useragent, could contain information like an email address
   # to the administrator
   useragent_suffix: ""
   # The maximum number of concurrent connections that may be established.
-  pool_connections: 50
+  pool_connections: 16
   # Allow the connection pool to maintain keep-alive connections below this
   # point.
-  pool_maxsize: 10
+  pool_maxsize: 6
   # See https://www.python-httpx.org/http2/
   enable_http2: true
 
@@ -181,7 +183,7 @@ plugins:
   searx.plugins.unit_converter.SXNGPlugin:
     active: true
   searx.plugins.ahmia_filter.SXNGPlugin:
-    active: true
+    active: false
   searx.plugins.hostnames.SXNGPlugin:
     active: true
   searx.plugins.oa_doi_rewrite.SXNGPlugin:
@@ -242,6 +244,7 @@ engines:
   - name: bing
     engine: bing
     shortcut: bi
+    weight: 1.15
     disabled: false
 
   - name: bing images
@@ -262,6 +265,7 @@ engines:
   - name: brave
     engine: brave
     shortcut: br
+    weight: 1.2
     time_range_support: true
     paging: true
     categories: [general, web]
@@ -295,12 +299,21 @@ engines:
   - name: google
     engine: google
     shortcut: go
-    disabled: false
+    disabled: true
     use_mobile_ui: true
 
   - name: mojeek
     shortcut: mjk
     engine: mojeek
+    weight: 0.85
+    categories: [general, web]
+    disabled: false
+
+  - name: qwant
+    qwant_categ: web
+    engine: qwant
+    shortcut: qw
+    weight: 0.95
     categories: [general, web]
     disabled: false
 
@@ -308,11 +321,12 @@ engines:
     engine: yahoo
     shortcut: yh
     categories: [general, web]
-    disabled: false
+    disabled: true
 
   - name: wikipedia
     engine: wikipedia
     shortcut: wp
+    weight: 1.2
     display_type: ["infobox", "list"]
     categories: [general]
     disabled: false
@@ -325,47 +339,98 @@ engines:
   - name: github
     engine: github
     shortcut: gh
+    weight: 1.15
     categories: [it, repos]
+    disabled: false
+
+  - name: stackoverflow
+    engine: stackexchange
+    shortcut: st
+    api_site: stackoverflow
+    weight: 1.15
+    categories: [it, q&a]
+    disabled: false
+
+  - name: mdn
+    shortcut: mdn
+    engine: json_engine
+    weight: 1.2
+    categories: [it]
+    paging: true
+    search_url: https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}
+    results_query: documents
+    url_query: mdn_url
+    url_prefix: https://developer.mozilla.org
+    title_query: title
+    content_query: summary
+    about:
+      website: https://developer.mozilla.org
+      wikidata_id: Q3273508
+      official_api_documentation: null
+      use_official_api: false
+      require_api_key: false
+      results: JSON
+    disabled: false
+
+  - name: pypi
+    shortcut: pypi
+    engine: pypi
+    weight: 1.0
+    categories: [it, packages]
     disabled: false
 
   - name: arxiv
     engine: arxiv
     shortcut: arx
+    weight: 1.15
     categories: science
     disabled: false
 
-  # Engines disabled due to persistent CAPTCHA / anti-bot blocking
+  - name: semantic scholar
+    engine: semantic_scholar
+    shortcut: se
+    weight: 1.1
+    categories: [science]
+    disabled: false
+
+  - name: duckduckgo
+    engine: duckduckgo
+    shortcut: ddg
+    weight: 1.0
+    disabled: false
+
+  # Engines marked inactive due to persistent CAPTCHA / anti-bot blocking (saves startup RAM)
   - name: baidu
     baidu_category: general
     categories: [general]
     engine: baidu
     shortcut: bd
     disabled: true
-
-  - name: duckduckgo
-    engine: duckduckgo
-    shortcut: ddg
-    disabled: true
+    inactive: true
 
   - name: sogou
     engine: sogou
     shortcut: sogou
     disabled: true
+    inactive: true
 
   - name: sogou images
     engine: sogou_images
     shortcut: sogoui
     disabled: true
+    inactive: true
 
   - name: sogou videos
     engine: sogou_videos
     shortcut: sogouv
     disabled: true
+    inactive: true
 
   - name: sogou wechat
     engine: sogou_wechat
     shortcut: sogouw
     disabled: true
+    inactive: true
 
 doi_resolvers:
   oadoi.org: 'https://oadoi.org/'

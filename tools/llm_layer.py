@@ -61,7 +61,7 @@ def llm_config_from_env() -> LLMConfig:
     try:
         parsed_to = float(raw_timeout) if raw_timeout else 12.0
         timeout = max(2.0, min(60.0, parsed_to)) if math.isfinite(parsed_to) else 12.0
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         timeout = 12.0
 
     explicit = os.environ.get("SEARXNG_LLM_ENABLED")
@@ -155,7 +155,7 @@ class OptionalLLMLayer:
         try:
             with self._opener.open(req, timeout=self.config.timeout_sec) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
-        except (OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError):
+        except OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError:
             return None
 
         choices = data.get("choices") if isinstance(data, dict) else None
@@ -173,7 +173,7 @@ class OptionalLLMLayer:
         for start_idx in [i for i, ch in enumerate(text) if ch == "["]:
             try:
                 parsed, _ = decoder.raw_decode(text, start_idx)
-            except (json.JSONDecodeError, ValueError):
+            except json.JSONDecodeError, ValueError:
                 continue
             if isinstance(parsed, list):
                 clean = [x.strip() for x in parsed if isinstance(x, str) and x.strip()]
@@ -195,7 +195,7 @@ class OptionalLLMLayer:
         else:
             try:
                 eff_max = int(max_queries)
-            except (TypeError, ValueError, OverflowError):
+            except TypeError, ValueError, OverflowError:
                 eff_max = 3
         if eff_max <= 0:
             return []
@@ -364,7 +364,7 @@ class OptionalLLMLayer:
         else:
             try:
                 eff_max_chars = int(max_chars)
-            except (TypeError, ValueError, OverflowError):
+            except TypeError, ValueError, OverflowError:
                 eff_max_chars = 500
         if not clean_text or eff_max_chars <= 0:
             return ""
@@ -424,20 +424,20 @@ class OptionalLLMLayer:
                 raw_timeout = float(timeout)
                 if math.isfinite(raw_timeout):
                     eff_timeout = max(3.0, raw_timeout)
-            except (TypeError, ValueError, OverflowError):
+            except TypeError, ValueError, OverflowError:
                 eff_timeout = 25.0
         deadline = t0 + eff_timeout
         eff_rounds = 2
         if not isinstance(max_rounds, bool) and max_rounds is not None:
             try:
                 eff_rounds = max(1, min(int(max_rounds), 3))
-            except (TypeError, ValueError, OverflowError):
+            except TypeError, ValueError, OverflowError:
                 eff_rounds = 2
         eff_max_results = 8
         if not isinstance(max_results, bool) and max_results is not None:
             try:
                 eff_max_results = max(1, min(int(max_results), 50))
-            except (TypeError, ValueError, OverflowError):
+            except TypeError, ValueError, OverflowError:
                 eff_max_results = 8
 
         processed = QueryProcessor.parse_and_normalize(query)

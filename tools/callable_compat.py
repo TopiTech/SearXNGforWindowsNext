@@ -19,17 +19,14 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
-from typing import Any, TypeVar
-
-K = TypeVar("K")
-V = TypeVar("V")
+from typing import Any
 
 
 def supported_kwargs(func: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
     """Return the subset of ``kwargs`` that ``func`` accepts by keyword."""
     try:
         parameters = inspect.signature(func).parameters
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         # Builtins and other callables without an introspectable signature:
         # forward everything and let Python report a genuine binding error.
         return dict(kwargs)
@@ -50,7 +47,7 @@ def call_with_supported_kwargs(func: Callable[..., Any], *args: Any, **kwargs: A
     return func(*args, **supported_kwargs(func, kwargs))
 
 
-def run_daemon_tasks(
+def run_daemon_tasks[K, V](
     tasks: Sequence[tuple[K, Callable[[], V]]],
     *,
     max_workers: int,
@@ -67,7 +64,7 @@ def run_daemon_tasks(
             parsed_workers = float(max_workers)
             if math.isfinite(parsed_workers):
                 eff_workers = max(1, int(parsed_workers))
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             eff_workers = 1
     wait_timeout: float | None = None
     if timeout is not None and not isinstance(timeout, bool):
@@ -75,7 +72,7 @@ def run_daemon_tasks(
             t_val = float(timeout)
             if math.isfinite(t_val):
                 wait_timeout = max(0.0, t_val)
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             wait_timeout = None
     deadline = None if wait_timeout is None else (time.monotonic() + wait_timeout)
 
@@ -106,13 +103,13 @@ def run_daemon_tasks(
                 if not fut.cancelled():
                     try:
                         fut.set_result(res)
-                    except (concurrent.futures.InvalidStateError, RuntimeError):
+                    except concurrent.futures.InvalidStateError, RuntimeError:
                         pass
             except BaseException as exc:  # noqa: BLE001 - marshal all worker failures through Future
                 if not fut.cancelled():
                     try:
                         fut.set_exception(exc)
-                    except (concurrent.futures.InvalidStateError, RuntimeError):
+                    except concurrent.futures.InvalidStateError, RuntimeError:
                         pass
 
     for idx in range(worker_count):

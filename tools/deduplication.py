@@ -23,7 +23,7 @@ from url_normalizer import extract_domain, get_dedup_key, normalize_url
 try:
     _rf_fuzz: Any = importlib.import_module("rapidfuzz.fuzz")
     _HAS_RAPIDFUZZ = True
-except (ImportError, ModuleNotFoundError):
+except ImportError, ModuleNotFoundError:
     _rf_fuzz = None
     _HAS_RAPIDFUZZ = False
 

@@ -9,7 +9,7 @@
 [![CI Test](https://github.com/TopiTech/SearXNGforWindowsNext/actions/workflows/ci.yml/badge.svg)](https://github.com/TopiTech/SearXNGforWindowsNext/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg?logo=windows)](README.md)
-[![Python: 3.11](https://img.shields.io/badge/python-3.11-3776AB.svg?logo=python)](pyproject.toml)
+[![Python: 3.15](https://img.shields.io/badge/python-3.15-3776AB.svg?logo=python)](pyproject.toml)
 
 **GenAIフレンドリーな検索体験を、Windowsネイティブ環境で。**
 

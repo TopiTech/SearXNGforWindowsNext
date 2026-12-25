@@ -17,6 +17,7 @@ import contextlib
 import json
 import logging
 import math
+import random
 import re
 import threading
 import time
@@ -57,6 +58,16 @@ _DEFAULT_WEIGHTS: dict[str, float] = {
     "freshness": 0.08,
 }
 
+_INTENT_WEIGHTS: dict[str, dict[str, float]] = {
+    "fresh": {"fusion": 0.28, "lexical": 0.24, "semantic": 0.14, "source_quality": 0.12, "freshness": 0.22},
+    "news": {"fusion": 0.28, "lexical": 0.24, "semantic": 0.14, "source_quality": 0.12, "freshness": 0.22},
+    "code": {"fusion": 0.30, "lexical": 0.34, "semantic": 0.15, "source_quality": 0.15, "freshness": 0.06},
+    "howto": {"fusion": 0.30, "lexical": 0.34, "semantic": 0.15, "source_quality": 0.15, "freshness": 0.06},
+    "academic": {"fusion": 0.30, "lexical": 0.26, "semantic": 0.20, "source_quality": 0.18, "freshness": 0.06},
+    "research": {"fusion": 0.30, "lexical": 0.26, "semantic": 0.20, "source_quality": 0.18, "freshness": 0.06},
+    "navigation": {"fusion": 0.40, "lexical": 0.32, "semantic": 0.12, "source_quality": 0.12, "freshness": 0.04},
+}
+
 
 class RetrievalService:
     """Unified service orchestrating high-quality retrieval for AI agents and LLMs."""
@@ -91,6 +102,7 @@ class RetrievalService:
         self.search_func = search_func or (lambda **kwargs: {"results": []})
         self.scrape_func = scrape_func
         self.cache = cache
+        self._has_explicit_weights = False
         self.score_weights = dict(_DEFAULT_WEIGHTS)
         if score_weights:
             for k, v in score_weights.items():
@@ -102,6 +114,7 @@ class RetrievalService:
                     and float(v) >= 0.0
                 ):
                     self.score_weights[k] = float(v)
+                    self._has_explicit_weights = True
 
         with RetrievalService._init_lock:
             if RetrievalService._shared_query_processor is None:
@@ -207,7 +220,7 @@ class RetrievalService:
 
         if use_cache and self.cache is not None and cache_key:
             self.cache.put_search(cache_key, q_val, raw_res)
-            # Record per-engine reliability observations
+            # Record per-engine reliability observations (including unresponsive/429 engines)
             by_eng: dict[str, list[dict[str, Any]]] = {}
             for r in raw_res.get("results") or []:
                 if isinstance(r, dict):
@@ -223,6 +236,38 @@ class RetrievalService:
                     avg_authority=avg_auth,
                     failed=bool(raw_res.get("error")),
                 )
+            unresp = raw_res.get("unresponsive_engines")
+            if isinstance(unresp, list):
+                for entry in unresp:
+                    eng_name = ""
+                    if isinstance(entry, (list, tuple)) and entry:
+                        eng_name = str(entry[0] or "").strip().lower()
+                    elif isinstance(entry, str):
+                        eng_name = entry.strip().lower()
+                    if eng_name and eng_name not in by_eng:
+                        self.cache.record_engine_observation(
+                            eng_name,
+                            latency_ms=q_elapsed_ms,
+                            result_count=0,
+                            avg_authority=0.5,
+                            failed=True,
+                        )
+
+        # Stale-cache fallback when live search failed or returned zero results (e.g. upstream 429)
+        if use_cache and self.cache is not None and cache_key:
+            live_results = raw_res.get("results")
+            if raw_res.get("error") or not (isinstance(live_results, list) and live_results):
+                stale_res = self.cache.get_search(cache_key, allow_stale=True)
+                if stale_res and isinstance(stale_res.get("results"), list) and stale_res["results"]:
+                    fallback = dict(stale_res)
+                    fallback["partial"] = True
+                    existing_w = list(fallback.get("warnings") or [])
+                    msg = "Upstream rate-limited/unavailable; returned stale cached search results."
+                    if msg not in existing_w:
+                        existing_w.append(msg)
+                    fallback["warnings"] = existing_w
+                    telemetry.record_cache("search_hit")
+                    return fallback
 
         return raw_res
 
@@ -434,7 +479,7 @@ class RetrievalService:
                 if remaining <= 0:
                     try:
                         fut.set_result({"content": "", "error": "Scrape timed out"})
-                    except (concurrent.futures.InvalidStateError, RuntimeError):
+                    except concurrent.futures.InvalidStateError, RuntimeError:
                         pass
                     return
                 try:
@@ -455,13 +500,13 @@ class RetrievalService:
                     if not fut.cancelled():
                         try:
                             fut.set_result(res)
-                        except (concurrent.futures.InvalidStateError, RuntimeError):
+                        except concurrent.futures.InvalidStateError, RuntimeError:
                             pass
                 except Exception as exc:  # noqa: BLE001 - keep other workers alive
                     if not fut.cancelled():
                         try:
                             fut.set_exception(exc)
-                        except (concurrent.futures.InvalidStateError, RuntimeError):
+                        except concurrent.futures.InvalidStateError, RuntimeError:
                             pass
 
         fut_map: dict[Future, dict[str, Any]] = {}
@@ -604,7 +649,7 @@ class RetrievalService:
             return default
         try:
             parsed = value if isinstance(value, int) else int(float(str(value).strip()))
-        except (ValueError, TypeError, OverflowError):
+        except ValueError, TypeError, OverflowError:
             return default
         if maximum is not None:
             return max(minimum, min(parsed, maximum))
@@ -616,7 +661,7 @@ class RetrievalService:
             return default
         try:
             parsed = float(value) if isinstance(value, (int, float)) else float(str(value).strip())
-        except (ValueError, TypeError, OverflowError):
+        except ValueError, TypeError, OverflowError:
             return default
         if not math.isfinite(parsed):
             return default
@@ -634,7 +679,7 @@ class RetrievalService:
                 return str(iso_fn())
             s = str(raw_pub_date).strip()
             return s or None
-        except (TypeError, ValueError, AttributeError, OSError):
+        except TypeError, ValueError, AttributeError, OSError:
             return str(raw_pub_date).strip() or None
 
     @staticmethod
@@ -670,7 +715,7 @@ class RetrievalService:
                 ):
                     return 1.0
                 return 0.3
-            except (ValueError, OverflowError):
+            except ValueError, OverflowError:
                 pass
         if re.search(r"(?<!\d)" + curr_year + r"(?!\d)", pub_date_str):
             return 1.0
@@ -833,8 +878,10 @@ class RetrievalService:
             query_text=processed_q.clean_text,
         )
         eff_categories = (categories or "").strip()
+        auto_routed_categories = False
         if not eff_categories and not (engines or "").strip() and route.searx_categories:
             eff_categories = route.searx_categories
+            auto_routed_categories = True
 
         all_inc_domains = sorted(
             set(processed_q.include_domains + normalize_domain_list(include_domains) + list(route.include_domains_hint))
@@ -862,7 +909,7 @@ class RetrievalService:
                 t_val = float(timeout)
                 if math.isfinite(t_val) and t_val > 0:
                     eff_timeout = t_val
-            except (ValueError, TypeError, OverflowError):
+            except ValueError, TypeError, OverflowError:
                 pass
 
         if isinstance(pageno, int) and not isinstance(pageno, bool):
@@ -870,7 +917,7 @@ class RetrievalService:
         else:
             try:
                 eff_pageno = max(1, int(str(pageno)))
-            except (ValueError, TypeError, OverflowError):
+            except ValueError, TypeError, OverflowError:
                 eff_pageno = 1
 
         max_age_sec: float | None = None
@@ -879,7 +926,7 @@ class RetrievalService:
                 mh = float(max_age_hours)
                 if math.isfinite(mh):
                     max_age_sec = max(0.0, mh * 3600.0)
-            except (ValueError, TypeError, OverflowError):
+            except ValueError, TypeError, OverflowError:
                 max_age_sec = None
         norm_livecrawl = (livecrawl or "preferred").strip().lower()
         if norm_livecrawl not in ("never", "fallback", "preferred", "always"):
@@ -960,13 +1007,34 @@ class RetrievalService:
             is_partial = True
         else:
             executed_queries.append(primary_q)
+            t_primary_start = time.perf_counter()
             primary_res = self._fetch_query_results_cached(
                 max_age_sec=max_age_sec,
                 livecrawl=norm_livecrawl,
                 country=country,
                 **_build_search_args(primary_q, remaining_s),
             )
+            primary_elapsed_ms = (time.perf_counter() - t_primary_start) * 1000.0
             primary_hits = _ingest_run_response(primary_q, primary_res)
+
+            # Automatic failover: if auto-routed categories succeeded with zero results, retry unrestricted
+            remaining_s = deadline_at - time.perf_counter()
+            if (
+                not primary_hits
+                and not primary_res.get("error")
+                and auto_routed_categories
+                and not (engines or "").strip()
+                and remaining_s > 0.5
+            ):
+                eff_categories = ""
+                retry_args = _build_search_args(primary_q, remaining_s)
+                retry_res = self._fetch_query_results_cached(
+                    max_age_sec=max_age_sec,
+                    livecrawl=norm_livecrawl,
+                    country=country,
+                    **retry_args,
+                )
+                primary_hits = _ingest_run_response(primary_q, retry_res)
 
             # Dispatch speculative early scrapes + parallel expanded queries concurrently
             remaining_s = deadline_at - time.perf_counter()
@@ -991,30 +1059,40 @@ class RetrievalService:
                         )
 
                     tail_queries = all_search_queries[1:]
+                    use_stagger = primary_elapsed_ms > 50.0
                     if len(tail_queries) == 1:
                         q_tail = tail_queries[0]
+                        if use_stagger and remaining_s > 0.5:
+                            time.sleep(random.uniform(0.08, 0.15))
                         executed_queries.append(q_tail)
                         tail_res = self._fetch_query_results_cached(
                             max_age_sec=max_age_sec,
                             livecrawl=norm_livecrawl,
                             country=country,
-                            **_build_search_args(q_tail, remaining_s),
+                            **_build_search_args(q_tail, max(0.05, deadline_at - time.perf_counter())),
                         )
                         _ingest_run_response(q_tail, tail_res)
                     else:
                         max_w = max(1, min(len(tail_queries), budget.max_concurrency))
 
-                        def _make_tail_task(q_exec: str, search_args: dict[str, Any]) -> Callable[[], dict[str, Any]]:
-                            return lambda: self._fetch_query_results_cached(
-                                max_age_sec=max_age_sec,
-                                livecrawl=norm_livecrawl,
-                                country=country,
-                                **search_args,
-                            )
+                        def _make_tail_task(
+                            q_exec: str, search_args: dict[str, Any], idx: int
+                        ) -> Callable[[], dict[str, Any]]:
+                            def _run() -> dict[str, Any]:
+                                if use_stagger and idx > 0:
+                                    time.sleep(idx * random.uniform(0.08, 0.15))
+                                return self._fetch_query_results_cached(
+                                    max_age_sec=max_age_sec,
+                                    livecrawl=norm_livecrawl,
+                                    country=country,
+                                    **search_args,
+                                )
+
+                            return _run
 
                         tail_tasks = [
-                            (q_tail, _make_tail_task(q_tail, _build_search_args(q_tail, remaining_s)))
-                            for q_tail in tail_queries
+                            (q_tail, _make_tail_task(q_tail, _build_search_args(q_tail, remaining_s), idx))
+                            for idx, q_tail in enumerate(tail_queries)
                         ]
                         completed_runs, failed_runs, timed_out_runs = run_daemon_tasks(
                             tail_tasks,
@@ -1121,12 +1199,19 @@ class RetrievalService:
         candidate_items = fused_items[: budget.max_candidate_results]
 
         # 6. Stage-1 Lexical BM25 + Semantic Pre-Scrape Candidate Reranking (all <= 30 candidates)
-        self.lexical_reranker.rerank(ranking_query, candidate_items)
+        self.lexical_reranker.rerank(
+            ranking_query,
+            candidate_items,
+            exact_phrases=processed_q.exact_phrases or None,
+        )
         self.semantic_reranker.score_candidates(ranking_query, candidate_items)
 
-        # 7. Compute Blended Composite Score (with vertical routing boost + freshness)
+        # 7. Compute Blended Composite Score (with intent-aware weights + vertical routing boost + freshness)
         eff_freshness_q = processed_q.freshness or ("month" if route.vertical == "news" else None)
-        w = self.score_weights
+        if self._has_explicit_weights:
+            w = self.score_weights
+        else:
+            w = _INTENT_WEIGHTS.get(route.vertical) or _INTENT_WEIGHTS.get(processed_q.intent) or self.score_weights
         for item in candidate_items:
             comps: ScoreComponents = item["score_components"]
             dom = item.get("domain") or extract_domain(str(item.get("url") or ""))
@@ -1179,7 +1264,7 @@ class RetrievalService:
         else:
             try:
                 req_count = int(str(count))
-            except (ValueError, TypeError, OverflowError):
+            except ValueError, TypeError, OverflowError:
                 req_count = budget.max_candidate_results
             final_count = max(0, min(req_count, len(candidate_items)))
 
@@ -1395,6 +1480,35 @@ class RetrievalService:
                 images=item_images,
             )
             final_result_items.append(res_item)
+
+        # Post-scrape evidence re-ranking: reorder scraped items using full-text evidence density
+        # without unfairly burying unscraped items that were capped by max_pages.
+        scraped_positions = [i for i, ri in enumerate(final_result_items) if ri.is_scraped and ri.evidence]
+        if len(scraped_positions) >= 2:
+            q_toks_ev = set(MultilingualTokenizer.tokenize(ranking_query))
+            best_ev_raw = (
+                max((max(p.score for p in final_result_items[i].evidence) for i in scraped_positions), default=1.0)
+                or 1.0
+            )
+            for i in scraped_positions:
+                ri = final_result_items[i]
+                ev_max = max(p.score for p in ri.evidence) / best_ev_raw if best_ev_raw > 0 else 0.0
+                if q_toks_ev:
+                    ev_text = " ".join(p.text for p in ri.evidence)
+                    ev_cov = len(q_toks_ev & set(MultilingualTokenizer.tokenize(ev_text))) / len(q_toks_ev)
+                else:
+                    ev_cov = 0.0
+                ev_quality = min(1.0, 0.55 * ev_max + 0.45 * ev_cov)
+                ri.score = round(0.78 * ri.score + 0.22 * ev_quality, 4)
+            reordered = sorted((final_result_items[i] for i in scraped_positions), key=lambda x: x.score, reverse=True)
+            for pos, ri in zip(scraped_positions, reordered, strict=True):
+                final_result_items[pos] = ri
+            for idx_new, ri in enumerate(final_result_items, start=1):
+                new_id = f"src_{idx_new:02d}"
+                ri.id = new_id
+                for p_idx, p_obj in enumerate(ri.evidence, start=1):
+                    p_obj.source_id = new_id
+                    p_obj.id = f"{new_id}_p{p_idx:02d}"
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         response = RetrievalResponse(

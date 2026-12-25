@@ -78,7 +78,7 @@ htmlcov/
 /python/Scripts/*
 !/python/Scripts/pip.exe
 !/python/Scripts/pip3.exe
-!/python/Scripts/pip3.11.exe
+!/python/Scripts/pip3.15.exe
 
 # ------------------------------------------------------------------------------
 # Local Configuration and Secrets

@@ -1858,6 +1858,45 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         self.assertIsInstance(sc["results"], list)
         self.assertIn("object", mcp_server._SEARCH_OUTPUT_SCHEMA["properties"]["query"]["type"])
 
+    def test_search_retries_on_429_and_preserves_unresponsive_engines(self) -> None:
+        import io
+        import urllib.error
+
+        headers_429 = {"Retry-After": "0"}
+        err_429 = urllib.error.HTTPError(
+            "http://127.0.0.1:8888/search?q=test",
+            429,
+            "Too Many Requests",
+            headers_429,  # type: ignore[arg-type]
+            io.BytesIO(b""),
+        )
+        ok_body = json.dumps(
+            {
+                "query": "test",
+                "results": [{"title": "OK", "url": "https://example.org", "content": "ok", "source": "brave"}],
+                "unresponsive_engines": [["bing", "SearxEngineTooManyRequestsException"]],
+            }
+        ).encode("utf-8")
+
+        class _FakeResp:
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self, n: int = -1) -> bytes:
+                return ok_body
+
+        with (
+            patch("urllib.request.urlopen", side_effect=[err_429, _FakeResp()]) as mock_open,
+            patch("searxng_client.time.sleep"),
+        ):
+            res = searxng_client.search("test", base_url="http://127.0.0.1:8888", timeout=5.0)
+        self.assertEqual(mock_open.call_count, 2)
+        self.assertEqual(len(res["results"]), 1)
+        self.assertEqual(res["unresponsive_engines"], [["bing", "SearxEngineTooManyRequestsException"]])
+
 
 if __name__ == "__main__":
     unittest.main()

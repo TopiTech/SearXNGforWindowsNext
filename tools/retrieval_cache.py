@@ -27,9 +27,9 @@ from url_normalizer import normalize_url
 
 DEFAULT_SEARCH_TTL_SEC = 900.0  # 15 minutes
 DEFAULT_SCRAPE_TTL_SEC = 86400.0  # 24 hours
-DEFAULT_MAX_SEARCH_ENTRIES = 4000
-DEFAULT_MAX_PAGE_ENTRIES = 8000
-DEFAULT_MAX_HTML_BYTES = 512_000
+DEFAULT_MAX_SEARCH_ENTRIES = 2000
+DEFAULT_MAX_PAGE_ENTRIES = 3000
+DEFAULT_MAX_HTML_BYTES = 256_000
 
 
 def _env_float(name: str, default: float) -> float:
@@ -39,7 +39,7 @@ def _env_float(name: str, default: float) -> float:
     try:
         val = float(raw)
         return val if val >= 0 else default
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return default
 
 
@@ -144,7 +144,7 @@ class RetrievalCache:
                     parent = os.path.dirname(os.path.abspath(target))
                     os.makedirs(parent, exist_ok=True)
                 conn = sqlite3.connect(target, check_same_thread=False, timeout=5.0)
-            except (OSError, sqlite3.Error):
+            except OSError, sqlite3.Error:
                 # Fall back to temp directory or in-memory if repo data dir is read-only
                 try:
                     fallback = os.path.join(tempfile.gettempdir(), "searxng_retrieval_cache.db")
@@ -157,6 +157,9 @@ class RetrievalCache:
             with contextlib.suppress(sqlite3.Error):
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA cache_size=-2000")
+                conn.execute("PRAGMA mmap_size=0")
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
 
             schema = """
                 CREATE TABLE IF NOT EXISTS search_cache (
@@ -242,12 +245,22 @@ class RetrievalCache:
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-    def get_search(self, cache_key: str, *, max_age_sec: float | None = None) -> dict[str, Any] | None:
-        """Retrieve cached search results if fresh; returns None on miss or expiry."""
-        if not self.enabled or self.search_ttl_sec <= 0 or self._conn is None:
+    def get_search(
+        self,
+        cache_key: str,
+        *,
+        max_age_sec: float | None = None,
+        allow_stale: bool = False,
+    ) -> dict[str, Any] | None:
+        """Retrieve cached search results if fresh; returns None on miss or expiry.
+
+        When ``allow_stale=True``, expired entries are returned with ``_stale=True``
+        so callers can fall back gracefully during upstream 429/outages.
+        """
+        if not self.enabled or (self.search_ttl_sec <= 0 and not allow_stale) or self._conn is None:
             self._bump("_misses_search")
             return None
-        if max_age_sec is not None and max_age_sec <= 0:
+        if max_age_sec is not None and max_age_sec <= 0 and not allow_stale:
             self._bump("_misses_search")
             return None
 
@@ -274,23 +287,27 @@ class RetrievalCache:
             if max_age_sec is not None:
                 effective_exp = min(expires_at, float(created_at) + max_age_sec)
 
-            if now > effective_exp:
+            is_stale = now > effective_exp
+            if is_stale and not allow_stale:
                 self._bump("_misses_search")
                 return None
 
             # Buffer last_accessed updates to avoid synchronous SQLite commits on every read hit
-            self._pending_search_touch[cache_key] = now
-            if len(self._pending_search_touch) >= 64:
-                with contextlib.suppress(sqlite3.Error):
-                    self._flush_pending_touches("search_cache")
-                    self._conn.commit()
+            if not is_stale:
+                self._pending_search_touch[cache_key] = now
+                if len(self._pending_search_touch) >= 64:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._flush_pending_touches("search_cache")
+                        self._conn.commit()
             try:
                 data = json.loads(payload_json)
-            except (json.JSONDecodeError, TypeError):
+            except json.JSONDecodeError, TypeError:
                 self._bump("_misses_search")
                 return None
             if isinstance(data, dict):
                 data["_cache_hit"] = True
+                if is_stale:
+                    data["_stale"] = True
             self._bump("_hits_search")
             return data
 
@@ -312,7 +329,7 @@ class RetrievalCache:
         clean_payload = {k: v for k, v in payload.items() if k != "_cache_hit"}
         try:
             encoded = json.dumps(clean_payload, ensure_ascii=False, default=str)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return
 
         with self._lock:
@@ -650,6 +667,8 @@ class RetrievalCache:
                     f"(SELECT {key_col} FROM {table} ORDER BY last_accessed ASC LIMIT ?)",
                     (overflow,),
                 )
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("PRAGMA incremental_vacuum(64)")
 
     def clear(self) -> dict[str, int]:
         """Clear both search and page cache tables and return removed counts."""

@@ -103,6 +103,9 @@ STOP_WORDS: set[str] = {
 }
 
 
+_JA_PARTICLES: frozenset[str] = frozenset({"の", "は", "が", "を", "に", "で", "と", "も", "へ", "や"})
+
+
 @dataclass(frozen=True)
 class LexicalConfig:
     """Parameters for BM25 lexical reranking."""
@@ -112,10 +115,12 @@ class LexicalConfig:
     # Weight multipliers for different fields
     title_weight: float = 3.0
     heading_weight: float = 2.0
+    url_weight: float = 1.5
     content_weight: float = 1.0
     # Bonuses for exact contiguous phrase matches
     exact_title_bonus: float = 1.5
     exact_content_bonus: float = 0.8
+    exact_phrase_bonus: float = 0.9
 
 
 class MultilingualTokenizer:
@@ -152,16 +157,24 @@ class MultilingualTokenizer:
                     tokens.append(block)
                 continue
 
-            # Bi-grams
+            # Bi-grams (prefer cleaner sub-tokens by dropping particle-edged ones when alternatives exist)
+            block_bigrams: list[str] = []
+            clean_bigrams: list[str] = []
             for i in range(b_len - 1):
                 bg = block[i : i + 2]
-                if bg not in STOP_WORDS:
-                    tokens.append(bg)
+                if bg in STOP_WORDS:
+                    continue
+                block_bigrams.append(bg)
+                if bg[0] not in _JA_PARTICLES and bg[-1] not in _JA_PARTICLES:
+                    clean_bigrams.append(bg)
+            tokens.extend(clean_bigrams if clean_bigrams else block_bigrams)
 
             # Tri-grams for blocks of length >= 3
             if b_len >= 3:
                 for i in range(b_len - 2):
-                    tokens.append(block[i : i + 3])
+                    tg = block[i : i + 3]
+                    if tg[0] not in _JA_PARTICLES and tg[-1] not in _JA_PARTICLES:
+                        tokens.append(tg)
 
         return tokens
 
@@ -172,6 +185,16 @@ class LexicalReranker:
     def __init__(self, config: LexicalConfig | None = None) -> None:
         self.config = config or LexicalConfig()
         self.tokenizer = MultilingualTokenizer()
+
+    @classmethod
+    def _extract_url_tokens(cls, url: str) -> list[str]:
+        if not url:
+            return []
+        path_only = url.split("?", 1)[0].split("#", 1)[0]
+        # Strip scheme so "https" doesn't pollute token frequencies
+        path_only = re.sub(r"^https?://", "", path_only, flags=re.IGNORECASE)
+        normalized = re.sub(r"[/_.\-]+", " ", path_only)
+        return MultilingualTokenizer.tokenize(normalized)
 
     def _score_tokenized_document(
         self,
@@ -186,6 +209,8 @@ class LexicalReranker:
         avgdl: float,
         df_map: dict[str, int],
         num_docs: int,
+        url_tokens: list[str] | None = None,
+        exact_phrases: list[str] | None = None,
     ) -> float:
         """Calculate weighted BM25 score from pre-tokenized document fields."""
         if not q_tokens or doc_len == 0:
@@ -199,11 +224,16 @@ class LexicalReranker:
         for t in headings_tokens:
             tf_headings[t] = tf_headings.get(t, 0) + 1
 
+        tf_url: dict[str, int] = {}
+        for t in url_tokens or ():
+            tf_url[t] = tf_url.get(t, 0) + 1
+
         tf_content: dict[str, int] = {}
         for t in content_tokens:
             tf_content[t] = tf_content.get(t, 0) + 1
 
         score = 0.0
+        matched_q_terms = 0
         norm_avgdl = max(avgdl, 1.0)
 
         for qt in q_tokens:
@@ -213,21 +243,36 @@ class LexicalReranker:
             w_tf = (
                 tf_title.get(qt, 0) * self.config.title_weight
                 + tf_headings.get(qt, 0) * self.config.heading_weight
+                + tf_url.get(qt, 0) * self.config.url_weight
                 + tf_content.get(qt, 0) * self.config.content_weight
             )
             if w_tf <= 0:
                 continue
+            matched_q_terms += 1
 
             numerator = w_tf * (self.config.k1 + 1.0)
             denominator = w_tf + self.config.k1 * (1.0 - self.config.b + self.config.b * (doc_len / norm_avgdl))
             score += idf * (numerator / max(denominator, 0.001))
 
+        if matched_q_terms > 0 and len(q_tokens) > 1:
+            coverage = matched_q_terms / len(q_tokens)
+            score *= 0.75 + 0.25 * coverage
+
+        title_low = unicodedata.normalize("NFKC", title).lower()
+        content_low = unicodedata.normalize("NFKC", content).lower()
         q_clean = unicodedata.normalize("NFKC", query).strip().lower()
         if q_clean and len(q_clean) >= 3:
-            if q_clean in unicodedata.normalize("NFKC", title).lower():
+            if q_clean in title_low:
                 score += self.config.exact_title_bonus
-            if q_clean in unicodedata.normalize("NFKC", content).lower():
+            if q_clean in content_low:
                 score += self.config.exact_content_bonus
+
+        if exact_phrases:
+            combined_low = f"{title_low}\n{content_low}"
+            for phrase in exact_phrases:
+                p_norm = unicodedata.normalize("NFKC", str(phrase)).strip().lower()
+                if p_norm and p_norm in combined_low:
+                    score += self.config.exact_phrase_bonus
 
         return max(score, 0.0)
 
@@ -249,6 +294,8 @@ class LexicalReranker:
         avgdl: float,
         df_map: dict[str, int],
         num_docs: int,
+        url: str = "",
+        exact_phrases: list[str] | None = None,
     ) -> float:
         """Calculate weighted BM25 score for a single document against a query."""
         q_tokens = set(self.tokenizer.tokenize(query))
@@ -257,11 +304,13 @@ class LexicalReranker:
 
         title_tokens = self.tokenizer.tokenize(title)
         headings_tokens = self.tokenizer.tokenize(self._join_headings(headings))
+        url_tokens = self._extract_url_tokens(url)
         content_tokens = self.tokenizer.tokenize(content)
 
         doc_len = (
             len(title_tokens) * self.config.title_weight
             + len(headings_tokens) * self.config.heading_weight
+            + len(url_tokens) * self.config.url_weight
             + len(content_tokens) * self.config.content_weight
         )
         return self._score_tokenized_document(
@@ -276,12 +325,15 @@ class LexicalReranker:
             avgdl=avgdl,
             df_map=df_map,
             num_docs=num_docs,
+            url_tokens=url_tokens,
+            exact_phrases=exact_phrases,
         )
 
     def rerank(
         self,
         query: str,
         items: list[dict[str, Any]],
+        exact_phrases: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Compute lexical scores for all items and update score_components."""
         if not items or not query.strip():
@@ -291,28 +343,30 @@ class LexicalReranker:
         num_docs = len(items)
 
         # Pre-compute document tokens and lengths
-        doc_data: list[tuple[list[str], list[str], list[str], float]] = []
+        doc_data: list[tuple[list[str], list[str], list[str], list[str], float]] = []
         df_map: dict[str, int] = {qt: 0 for qt in q_tokens}
 
         total_doc_len = 0.0
         for item in items:
             t_toks = self.tokenizer.tokenize(str(item.get("title") or ""))
             h_toks = self.tokenizer.tokenize(self._join_headings(item.get("headings")))
+            u_toks = self._extract_url_tokens(str(item.get("url") or ""))
             c_toks = self.tokenizer.tokenize(str(item.get("content") or item.get("snippet") or ""))
 
             w_len = (
                 len(t_toks) * self.config.title_weight
                 + len(h_toks) * self.config.heading_weight
+                + len(u_toks) * self.config.url_weight
                 + len(c_toks) * self.config.content_weight
             )
             total_doc_len += w_len
 
-            all_seen_terms = set(t_toks) | set(h_toks) | set(c_toks)
+            all_seen_terms = set(t_toks) | set(h_toks) | set(u_toks) | set(c_toks)
             for qt in q_tokens:
                 if qt in all_seen_terms:
                     df_map[qt] += 1
 
-            doc_data.append((t_toks, h_toks, c_toks, w_len))
+            doc_data.append((t_toks, h_toks, u_toks, c_toks, w_len))
 
         avgdl = total_doc_len / max(num_docs, 1)
 
@@ -320,7 +374,7 @@ class LexicalReranker:
         for idx, item in enumerate(items):
             title = str(item.get("title") or "")
             content = str(item.get("content") or item.get("snippet") or "")
-            t_toks, h_toks, c_toks, w_len = doc_data[idx]
+            t_toks, h_toks, u_toks, c_toks, w_len = doc_data[idx]
             s = self._score_tokenized_document(
                 q_tokens=q_tokens,
                 query=query,
@@ -333,6 +387,8 @@ class LexicalReranker:
                 avgdl=avgdl,
                 df_map=df_map,
                 num_docs=num_docs,
+                url_tokens=u_toks,
+                exact_phrases=exact_phrases,
             )
             raw_scores.append(s)
 

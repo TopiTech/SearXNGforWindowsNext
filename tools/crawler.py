@@ -45,7 +45,7 @@ def _coerce_bounded_int(raw: Any, *, default: int, minimum: int, maximum: int) -
         return default
     try:
         parsed = raw if isinstance(raw, int) else int(float(str(raw).strip()))
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return default
     return max(minimum, min(parsed, maximum))
 
@@ -55,7 +55,7 @@ def _coerce_bounded_float(raw: Any, *, default: float, minimum: float, maximum: 
         return default
     try:
         parsed = float(raw) if isinstance(raw, (int, float)) else float(str(raw).strip())
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         return default
     if not math.isfinite(parsed):
         return default

@@ -69,7 +69,7 @@ class FusionConfig:
         if k is not None and not isinstance(k, bool):
             try:
                 raw_k = int(k)
-            except (ValueError, TypeError, OverflowError):
+            except ValueError, TypeError, OverflowError:
                 pass
         object.__setattr__(self, "rrf_k", max(1, raw_k))
         object.__setattr__(
@@ -188,7 +188,7 @@ class ReciprocalRankFusion:
                     rank_idx = (
                         max(1, int(raw_rank)) if raw_rank is not None and not isinstance(raw_rank, bool) else pos_idx
                     )
-                except (ValueError, TypeError, OverflowError):
+                except ValueError, TypeError, OverflowError:
                     rank_idx = pos_idx
 
                 d_key = get_dedup_key(url)

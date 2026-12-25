@@ -28,7 +28,7 @@ def _atomic_write(file_path: str, data: str, encoding: str = "utf-8", newline: s
                 f.flush()
                 try:
                     os.fsync(f.fileno())
-                except (AttributeError, OSError):
+                except AttributeError, OSError:
                     pass
         finally:
             if not fd_closed:
@@ -193,7 +193,7 @@ def extract_engines(yaml_content):
             config = yaml.safe_load(yaml_content)
             if config and isinstance(config, dict) and "engines" in config:
                 return config.get("engines") or []
-        except (yaml.YAMLError, ValueError, TypeError, AttributeError):
+        except yaml.YAMLError, ValueError, TypeError, AttributeError:
             pass
     return parse_engines_fallback(yaml_content)
 
@@ -285,7 +285,7 @@ def disable_engine_in_text(yaml_content, engine_name):
         if yaml is not None:
             try:
                 parsed_name = yaml.safe_load(raw_name.strip())
-            except (yaml.YAMLError, ValueError, TypeError, AttributeError):
+            except yaml.YAMLError, ValueError, TypeError, AttributeError:
                 pass
         if parsed_name is None:
             raw_uncommented = _strip_yaml_comment(raw_name)

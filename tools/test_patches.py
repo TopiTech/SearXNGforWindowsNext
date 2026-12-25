@@ -773,6 +773,7 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
             "_hop_timeout\n"
             "isascii\n"
             "return True  # fail-closed on DNS resolution failure\n"
+            "v24-retry429-scrape-fix\n"
         )
         self.assertEqual(self.fn(content, "webapp.py"), "ALREADY_APPLIED")
 
@@ -1547,7 +1548,7 @@ class TestPatchScrapeRouteEdgeCases(unittest.TestCase):
             if idna is None:
                 raise ImportError("idna module is None")
             punycode_host = idna.encode("日本語.jp").decode("ascii")
-        except (ImportError, AttributeError):
+        except ImportError, AttributeError:
             punycode_host = "日本語.jp".encode("idna").decode("ascii")
 
         unicode_host = "日本語.jp"
@@ -1563,7 +1564,7 @@ class TestPatchScrapeRouteEdgeCases(unittest.TestCase):
                 raise ImportError("idna module is None")
             enc_h = idna.encode(h_clean).decode("ascii")
             enc_pin = idna.encode(pin_clean).decode("ascii")
-        except (ImportError, AttributeError):
+        except ImportError, AttributeError:
             enc_h = h_clean.encode("idna").decode("ascii")
             enc_pin = pin_clean.encode("idna").decode("ascii")
 
@@ -1649,7 +1650,7 @@ class TestPatchScrapeRouteEdgeCases(unittest.TestCase):
         encoding = resp.encoding or "utf-8"
         try:
             decoded = body.decode(encoding, errors="replace")
-        except (LookupError, ValueError):
+        except LookupError, ValueError:
             decoded = body.decode("utf-8", errors="replace")
 
         self.assertEqual(decoded, "Hello, 世界!")
@@ -2533,7 +2534,7 @@ class TestHardeningEnhancements(unittest.TestCase):
                     env_val = float(env_dur)
                     if env_val > 0:
                         max_duration = env_val
-                except (ValueError, TypeError):
+                except ValueError, TypeError:
                     pass
 
             start_time = time.monotonic()
@@ -2683,7 +2684,7 @@ class TestProjectPatchHardening(unittest.TestCase):
                 if math.isnan(f) or math.isinf(f):
                     return 0
                 return int(f) if f.is_integer() else f
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 return 0
 
         self.assertEqual(clean_score(float("nan")), 0)
@@ -2716,7 +2717,7 @@ class TestProjectPatchHardening(unittest.TestCase):
                     if 0 <= ip_int <= 0xFFFFFFFF:
                         v4 = ipaddress.IPv4Address(ip_int)
                         return v4.is_loopback or v4.is_private
-                except (ValueError, ipaddress.AddressValueError):
+                except ValueError, ipaddress.AddressValueError:
                     pass
             return False
 
@@ -4881,6 +4882,136 @@ class TestComprehensiveReviewPatchRegressions(unittest.TestCase):
         out = disable_missing_engines.disable_engine_in_text(yaml_doc, "ghost")
         self.assertIn("  - inactive: true\n", out)
         self.assertEqual(out.count("inactive:"), 1)
+
+
+class TestPy315LightweightResilienceAndRelevancePatches(unittest.TestCase):
+    """Tests for PEP 810 lazy imports, network 429 retry, progressive suspension, and relevance boost."""
+
+    def test_webapp_lightweight_runtime_is_idempotent(self) -> None:
+        src = (
+            "import os\n"
+            "import httpx\n"
+            "import trafilatura\n"
+            "from pygments import highlight\n"
+            "from pygments.lexers import get_lexer_by_name\n"
+            "from pygments.formatters import HtmlFormatter  # noqa\n"
+            "from searx import infopage\n"
+            "from searx.data import ENGINE_DESCRIPTIONS\n"
+            "def run():\n"
+            "    pass\n"
+        )
+        patched = apply_patches.patch_webapp_lightweight_runtime(src, "webapp.py")
+        self.assertIn("lazy import httpx", patched)
+        self.assertIn("lazy import trafilatura", patched)
+        self.assertIn("lazy from pygments import highlight", patched)
+        self.assertIn("lazy from searx import infopage", patched)
+        self.assertIn("lazy from searx.data import ENGINE_DESCRIPTIONS", patched)
+        self.assertIn("_gc.freeze()", patched)
+        self.assertEqual(apply_patches.patch_webapp_lightweight_runtime(patched, "webapp.py"), "ALREADY_APPLIED")
+
+    def test_network_resilience_patch_and_idempotency(self) -> None:
+        src = (
+            "@t.final\n"
+            "class Network:\n"
+            "    __slots__ = (\n"
+            "        '_clients',\n"
+            "        '_logger',\n"
+            "    )\n"
+            "    def __init__(self):\n"
+            "        self._clients = {}\n"
+            "    async def call_client(self, stream, method, url, **kwargs):\n"
+            "        while retries >= 0:  # pragma: no cover\n"
+            "            client = await self.get_client(**kwargs_clients)\n"
+            "            try:\n"
+            "                method = method.upper()\n"
+            "                if stream:\n"
+            "                    return client.stream(method, url, **kwargs)\n"
+            "\n"
+            "                response = await client.request(method, url, **kwargs)\n"
+            "                if sxng_debug:\n"
+            "                    await self.log_response(response)\n"
+            "                if self.is_valid_response(response) or retries <= 0:\n"
+            "                    return self.patch_response(response, do_raise_for_httperror)\n"
+            "                await client.aclose()\n"
+            "            except Exception:\n"
+            "                raise\n"
+        )
+        patched = apply_patches.patch_network_resilience(src, "network.py")
+        self.assertIn("'_cooldown_until'", patched)
+        self.assertIn("_IMPERSONATE_POOL", patched)
+        self.assertIn("response.status_code in (429, 503)", patched)
+        self.assertEqual(apply_patches.patch_network_resilience(patched, "network.py"), "ALREADY_APPLIED")
+
+    def test_online_processor_progressive_429_and_semaphore(self) -> None:
+        src = (
+            "from searx.metrics.error_recorder import count_error\n"
+            "from .abstract import EngineProcessor, RequestParams\n"
+            "class OnlineProcessor(EngineProcessor):\n"
+            "    def search(self, query, params, result_container, start_time, timeout_limit):\n"
+            "        try:\n"
+            "            search_results = self._search_basic(query, params)\n"
+            "        except (\n"
+            "            SearxEngineCaptchaException,\n"
+            "            SearxEngineTooManyRequestsException,\n"
+            "            SearxEngineAccessDeniedException,\n"
+            "        ) as e:\n"
+            "            self.handle_exception(result_container, e, suspend=True)\n"
+            "            self.logger.debug(e.message)\n"
+        )
+        patched = apply_patches.patch_online_captcha(src, "online.py")
+        self.assertIn("_ENGINE_SEMAPHORES", patched)
+        self.assertIn("_progressive_429_suspend", patched)
+        self.assertIn("_jitter_suspend_seconds", patched)
+        self.assertEqual(apply_patches.patch_online_captcha(patched, "online.py"), "ALREADY_APPLIED")
+
+    def test_search_query_attach_and_results_relevance_boost(self) -> None:
+        search_src = (
+            "class Search:\n"
+            "    def __init__(self, search_query):\n"
+            "        self.result_container: ResultContainer = ResultContainer()\n"
+        )
+        s_patched = apply_patches.patch_search_query_attach(search_src, "search/__init__.py")
+        self.assertIn("self.result_container._query = search_query.query", s_patched)
+        self.assertEqual(apply_patches.patch_search_query_attach(s_patched, "search/__init__.py"), "ALREADY_APPLIED")
+
+        res_src = (
+            "import typing as t\n"
+            "class ResultContainer:\n"
+            "    def close(self):\n"
+            "        for result in self.main_results_map.values():\n"
+            "            result.score = calculate_score(result, result.priority)\n"
+        )
+        r_patched = apply_patches.patch_results_relevance_boost(res_src, "results.py")
+        self.assertIn("_compute_result_relevance_multiplier", r_patched)
+        self.assertEqual(apply_patches.patch_results_relevance_boost(r_patched, "results.py"), "ALREADY_APPLIED")
+
+        import importlib.util
+
+        helper_src = r_patched.split("class ResultContainer:")[0]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mod_path = os.path.join(tmpdir, "rel_helper.py")
+            with open(mod_path, "w", encoding="utf-8") as fh:
+                fh.write(helper_src)
+            spec = importlib.util.spec_from_file_location("rel_helper", mod_path)
+            assert spec is not None and spec.loader is not None
+            helper_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(helper_mod)
+        mult_fn = helper_mod._compute_result_relevance_multiplier
+        high = mult_fn(
+            "python asyncio",
+            {
+                "title": "Python asyncio Guide",
+                "url": "https://docs.python.org/3/library/asyncio.html",
+                "content": "asyncio event loop",
+            },
+        )
+        low = mult_fn(
+            "python asyncio",
+            {"title": "Baking sourdough bread", "url": "https://example.com/bread", "content": "flour water salt"},
+        )
+        self.assertGreater(high, low)
+        self.assertLessEqual(high, 1.35)
+        self.assertGreaterEqual(low, 0.82)
 
 
 if __name__ == "__main__":

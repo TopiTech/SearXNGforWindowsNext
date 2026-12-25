@@ -9,7 +9,7 @@
 
 ## Executive Summary
 
-The SearXNG for Windows project is a **high-quality, robustly architected metasearch and AI context platform** with an embedded Python 3.11 runtime, idempotent patch system, multithreaded speculative scraping, BM25 highlight extraction, and SSRF defenses (including thread-safe DNS pinning).
+The SearXNG for Windows project is a **high-quality, robustly architected metasearch and AI context platform** with an embedded Python 3.15 runtime, idempotent patch system, multithreaded speculative scraping, BM25 highlight extraction, and SSRF defenses (including thread-safe DNS pinning).
 
 A comprehensive codebase audit was conducted across all components (`tools/`, `config/`, scripts, tests, and WebUI). Issues identified and resolved in this audit:
 1. **Network Reliability & DNS Pinning**: `webui_next.py` was updated to order resolved IPs with IPv4 first and provide full fallback candidates to `pinned_dns`, preventing scrape failures on networks with broken IPv6 routing. Added broader `OSError` exception handling.

@@ -2357,5 +2357,106 @@ class TestComprehensiveReviewBatchRegressions(unittest.TestCase):
         self.assertIsInstance(errs2[0][1], RuntimeError)
 
 
+class TestResilienceAndAccuracyUpgrades(unittest.TestCase):
+    """Tests for stale-cache 429 fallback, category failover, URL-path BM25, IDF semantics, and post-scrape reranking."""
+
+    def test_stale_cache_fallback_on_upstream_error(self) -> None:
+        from retrieval_cache import RetrievalCache
+
+        cache = RetrievalCache(db_path=":memory:", search_ttl_sec=0.01, enabled=True)
+        key = cache.build_search_key("python asyncio", categories="it,general", count=10)
+        cache.put_search(
+            key,
+            "python asyncio",
+            {
+                "results": [
+                    {
+                        "url": "https://docs.python.org/3/library/asyncio.html",
+                        "title": "asyncio",
+                        "content": "event loop",
+                        "engine": "brave",
+                    }
+                ]
+            },
+            ttl_sec=0.01,
+        )
+        time.sleep(0.03)
+        self.assertIsNone(cache.get_search(key))
+        stale = cache.get_search(key, allow_stale=True)
+        self.assertIsNotNone(stale)
+        assert stale is not None
+        self.assertTrue(stale.get("_stale"))
+
+        svc = RetrievalService(
+            search_func=lambda **kw: {"error": "HTTP 429 Too Many Requests", "results": []},
+            cache=cache,
+        )
+        resp = svc.search("python asyncio", mode="fast", categories="it,general")
+        self.assertTrue(resp.partial)
+        self.assertEqual(len(resp.results), 1)
+        self.assertTrue(any("stale" in w.lower() for w in resp.warnings))
+        cache.close()
+
+    def test_auto_category_failover_when_zero_results(self) -> None:
+        seen_cats: list[str] = []
+
+        def fake_search(query: str, categories: str = "", **kw: Any) -> dict[str, Any]:
+            seen_cats.append(categories)
+            if categories:
+                return {"results": []}
+            return {
+                "results": [
+                    {
+                        "url": "https://docs.python.org/3/",
+                        "title": "Python Docs",
+                        "content": "python error traceback",
+                        "engine": "brave",
+                    }
+                ]
+            }
+
+        svc = RetrievalService(search_func=fake_search)
+        resp = svc.search("python traceback error", mode="fast")
+        self.assertGreaterEqual(len(seen_cats), 2)
+        self.assertTrue(seen_cats[0])
+        self.assertEqual(seen_cats[1], "")
+        self.assertEqual(len(resp.results), 1)
+
+    def test_lexical_url_tokens_and_particle_clean_tokenizer(self) -> None:
+        from lexical_rerank import LexicalReranker, MultilingualTokenizer
+
+        toks = MultilingualTokenizer.tokenize("非同期処理の実装")
+        self.assertTrue(toks)
+        self.assertFalse(any(t.startswith("の") or t.endswith("の") for t in toks))
+
+        reranker = LexicalReranker()
+        items = [
+            {"title": "Reference", "url": "https://example.org/docs/asyncio-taskgroup", "content": "Overview page"},
+            {"title": "Reference", "url": "https://example.org/docs/unrelated", "content": "Overview page"},
+        ]
+        reranker.rerank("asyncio taskgroup", items)
+        self.assertGreater(items[0]["lexical_score"], items[1]["lexical_score"])
+
+    def test_idf_semantic_reranker_favors_discriminative_terms(self) -> None:
+        from semantic_rerank import SemanticReranker
+
+        sem = SemanticReranker()
+        scores = sem.score_texts(
+            "python CVE-2026-1234",
+            [
+                "python general programming guide python python",
+                "python security advisory for CVE-2026-1234 patch",
+            ],
+        )
+        self.assertGreater(scores[1], scores[0])
+
+    def test_query_distillation_strips_conversational_filler(self) -> None:
+        from query_pipeline import DeterministicQueryPipeline
+
+        proc = DeterministicQueryPipeline().process("Pythonのasyncioについて教えてください", mode="balanced")
+        self.assertTrue(proc.expanded_queries)
+        self.assertNotIn("について教えてください", proc.expanded_queries[0])
+
+
 if __name__ == "__main__":
     unittest.main()

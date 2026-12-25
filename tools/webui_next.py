@@ -163,7 +163,7 @@ def _parse_int(val: Any, default: int, minimum: int, maximum: int) -> int:
         return default
     try:
         n = int(val)
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         return default
     return max(minimum, min(n, maximum))
 
@@ -174,7 +174,7 @@ def _parse_float(val: Any, default: float, minimum: float, maximum: float) -> fl
         return default
     try:
         n = float(val)
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         return default
     if not math.isfinite(n):
         return default
@@ -262,7 +262,7 @@ def _scrape_url_direct(
                 import idna  # local import: only needed for IDN hosts
 
                 host_norm = idna.encode(host_norm, uts46=True).decode("ascii")
-            except (ImportError, UnicodeError, ValueError, OSError):
+            except ImportError, UnicodeError, ValueError, OSError:
                 if not host_norm.isascii():
                     return ""
         return host_norm
@@ -583,7 +583,7 @@ def _scrape_url_direct(
                         include_comments=False,
                         include_tables=True,
                     )
-            except (ValueError, RuntimeError, TypeError, AttributeError):
+            except ValueError, RuntimeError, TypeError, AttributeError:
                 content_text = None
 
         if downloaded and content_extractor.looks_like_spa_shell(downloaded, content_text or ""):
@@ -749,7 +749,7 @@ def _capture_request_snapshot(webapp_mod: Any) -> dict[str, Any] | None:
             "preferences": prefs,
             "user_plugins": list(getattr(sxng_req, "user_plugins", []) or []),
         }
-    except (RuntimeError, ImportError, AttributeError):
+    except RuntimeError, ImportError, AttributeError:
         return None
 
 
@@ -1828,7 +1828,7 @@ def sync_engines_to_settings_file_result(
                         temp_file.flush()
                         try:
                             os.fsync(temp_file.fileno())
-                        except (AttributeError, OSError):
+                        except AttributeError, OSError:
                             pass
 
                     last_err: OSError | None = None
@@ -7587,7 +7587,7 @@ def _get_rate_capacity() -> float:
     try:
         val = float(os.environ.get("SEARXNG_RATE_CAPACITY", _RATE_CAPACITY))
         return val if math.isfinite(val) and val > 0 else _RATE_CAPACITY
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return _RATE_CAPACITY
 
 
@@ -7596,7 +7596,7 @@ def _get_rate_refill() -> float:
     try:
         val = float(os.environ.get("SEARXNG_RATE_REFILL", _RATE_REFILL_PER_SEC))
         return val if math.isfinite(val) and val > 0 else _RATE_REFILL_PER_SEC
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return _RATE_REFILL_PER_SEC
 
 

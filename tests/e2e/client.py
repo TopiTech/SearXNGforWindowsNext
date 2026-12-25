@@ -87,7 +87,7 @@ def _is_url_healthy(url: str, timeout: float = 1.0) -> bool:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status == 200
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except urllib.error.URLError, TimeoutError, OSError, ValueError:
         return False
 
 

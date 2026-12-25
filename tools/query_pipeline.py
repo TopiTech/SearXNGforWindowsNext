@@ -472,6 +472,23 @@ class QueryProcessor:
         elif processed.intent == "factual" and norm_mode == "deep":
             expansions.append(f"{base} 概要" if processed.language == "ja" else f"{base} overview")
 
+        # Distill conversational filler into a keyword-focused auxiliary query
+        distilled = re.sub(
+            r"(?:について教えて(?:ください)?|とは何ですか|とは\?|を教えて(?:ください)?|のやり方を教えて)",
+            " ",
+            base,
+        )
+        distilled = re.sub(
+            r"(?i)^(?:please\s+)?(?:explain\s+how|tell\s+me\s+about|what\s+is|can\s+you\s+explain)\s+",
+            " ",
+            distilled,
+        )
+        distilled = re.sub(r"(?i)\s+(?:works|please)\s*\??$", " ", distilled)
+        distilled = re.sub(r"[?？。!！]+$", "", distilled)
+        distilled = re.sub(r"\s+", " ", distilled).strip()
+        if distilled and distilled.lower() != low and len(distilled) >= 3:
+            expansions.insert(0, distilled)
+
         # Deduplicate preserving order and avoiding exact match with base
         deduped: list[str] = []
         for q in expansions:

@@ -83,7 +83,7 @@ def set_file_permissions(path: str) -> None:
                 import getpass
 
                 username = getpass.getuser()
-            except (ImportError, KeyError, OSError):
+            except ImportError, KeyError, OSError:
                 username = None
         if username:
             try:
@@ -97,7 +97,7 @@ def set_file_permissions(path: str) -> None:
                         f"[WARN] icacls exited with status {result.returncode} for {path}",
                         file=sys.stderr,
                     )
-            except (subprocess.SubprocessError, OSError):
+            except subprocess.SubprocessError, OSError:
                 pass
     else:
         try:
@@ -123,7 +123,7 @@ def _write_key(path: str, key: str) -> bool:
                     f.flush()
                     try:
                         os.fsync(f.fileno())
-                    except (AttributeError, OSError):
+                    except AttributeError, OSError:
                         pass
             finally:
                 if not fd_closed:
