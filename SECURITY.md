@@ -43,8 +43,8 @@ Please include reproduction steps, potential impact, and system configuration de
 
 | Risk | Severity | Mitigation | Notes |
 |------|----------|-----------|-------|
-| **No Authentication** | MEDIUM | Add reverse proxy with auth (OAuth2, OIDC, Basic Auth) | All endpoints publicly accessible on localhost |
-| **No Rate Limiting** | MEDIUM | Reverse proxy rate limiting recommended | The WebUI has an in-process token bucket for its expensive API routes; upstream routes and `/scrape` still rely on the proxy |
+| **No Authentication** | MEDIUM | Set `SEARXNG_API_KEY` or add reverse proxy with auth (OAuth2, OIDC, Basic Auth) | Without `SEARXNG_API_KEY`, endpoints are accessible on localhost (trusted Host/Origin enforced on sensitive routes) |
+| **Rate Limiting** | LOW | In-process token bucket (`SEARXNG_RATE_LIMIT`, default enabled) + reverse proxy rate limiting | Protects expensive routes including `/deep_search`, `/api/retrieval`, `/api/scrape_analyze`, `/autocompleter`, `POST /api/cache`, and `POST /api/settings/engines` |
 | **No TLS/HTTPS** | LOW | Add reverse proxy with TLS | Safe for localhost; needed for network exposure |
 | **SSL verification** | LOW | Env `SEARXNG_SCRAPE_VERIFY_SSL` (default `true`) — set `false` only for localhost without CA | httpx verifies certs by default, trafilatura primary |
 | **No CORS Controls** | MEDIUM | Configure CORS headers in reverse proxy | Not an issue for localhost use |
@@ -87,33 +87,35 @@ Minimal (only local user can access).
 2. **Rate Limiting** to prevent DoS
 3. **HTTPS Certificate** (self-signed OK for internal networks)
 
-**Example nginx Config:**
+**Example nginx Config (`http {}` context for `limit_req_zone`):**
 ```nginx
-upstream searxng {
-    server 127.0.0.1:8888;
-}
+http {
+    # Rate limiting zones MUST be declared inside http {}, outside server {}
+    limit_req_zone $binary_remote_addr zone=lan_api:10m rate=10r/s;
+    limit_req_zone $binary_remote_addr zone=lan_scrape:10m rate=2r/s;
 
-server {
-    listen 8443 ssl;
-    ssl_certificate /etc/nginx/certs/cert.pem;
-    ssl_certificate_key /etc/nginx/certs/key.pem;
-    
-    # Require HTTP Basic Auth (user:password)
-    auth_basic "SearXNG";
-    auth_basic_user_file /etc/nginx/.htpasswd;
-    
-    # Rate limiting (10 req/sec for /search, 2 req/sec for /scrape)
-    limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
-    limit_req_zone $binary_remote_addr zone=scrape:10m rate=2r/s;
-    
-    location / {
-        limit_req zone=api burst=20 nodelay;
-        proxy_pass http://searxng;
+    upstream searxng {
+        server 127.0.0.1:8888;
     }
-    
-    location /scrape {
-        limit_req zone=scrape burst=5 nodelay;
-        proxy_pass http://searxng;
+
+    server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/certs/cert.pem;
+        ssl_certificate_key /etc/nginx/certs/key.pem;
+
+        # Require HTTP Basic Auth (user:password)
+        auth_basic "SearXNG";
+        auth_basic_user_file /etc/nginx/.htpasswd;
+
+        location / {
+            limit_req zone=lan_api burst=20 nodelay;
+            proxy_pass http://searxng;
+        }
+
+        location /scrape {
+            limit_req zone=lan_scrape burst=5 nodelay;
+            proxy_pass http://searxng;
+        }
     }
 }
 ```
@@ -173,7 +175,8 @@ server {
 }
 
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name searxng.example.com;
     
     # TLS Configuration
@@ -187,13 +190,12 @@ server {
     ssl_stapling on;
     ssl_stapling_verify on;
     
-    # Security Headers
+    # Security Headers (CSP allows embedded WebUI inline assets; migrate to nonces for strict script-src)
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
-    add_header X-XSS-Protection "1; mode=block" always;
     add_header Referrer-Policy "no-referrer" always;
-    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'" always;
     
     # OAuth2 authentication (using oauth2-proxy or similar)
     auth_request /oauth2/auth;
@@ -225,11 +227,13 @@ server {
     }
     
     location /oauth2/ {
+        auth_request off;
         proxy_pass http://oauth2-proxy:4180;
     }
     
     # Deny access to sensitive paths
     location ~ /\.well-known/ {
+        auth_request off;
         allow all;
     }
     
@@ -291,7 +295,7 @@ server {
 
 - **No user authentication built-in** → SearXNG doesn't track users by default
 - **Search queries visible to upstream engines** → See `config/settings.yml` for engine selection
-- **No logging by default** → Add logging middleware if required for compliance
+- **Access/error logging occurs by default** (Granian/Werkzeug and Python loggers; review log outputs and avoid logging query secrets or API keys; add structured audit logging if required for compliance)
 
 ### Regulatory Compliance
 
@@ -331,5 +335,5 @@ server {
 
 ---
 
-**Last Updated:** 2026-05-02  
+**Last Updated:** 2026-12-25  
 **Questions?** See DEVELOPMENT.md for architecture details

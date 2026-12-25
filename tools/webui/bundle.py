@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -24,8 +25,12 @@ def build_ai_workspace_html() -> str:
     js = (WEBUI_DIR / "app.js").read_text(encoding="utf-8")
     tmpl = (WEBUI_DIR / "template.html").read_text(encoding="utf-8")
 
-    html = tmpl.replace("{{ CSS }}", css).replace("{{ BODY }}", body).replace("{{ JS }}", js)
     validate_assets(css, body, js)
+    # Single-pass placeholder substitution prevents CSS/BODY/JS content containing
+    # another placeholder token (e.g. "{{ JS }}") from being expanded.
+    replacements = {"{{ CSS }}": css, "{{ BODY }}": body, "{{ JS }}": js}
+    pat = re.compile(r"\{\{\s*(?:CSS|BODY|JS)\s*\}\}")
+    html = pat.sub(lambda m: replacements["{{ " + m.group(0)[2:-2].strip() + " }}"], tmpl)
     return html
 
 
@@ -45,6 +50,8 @@ def validate_assets(css: str, body: str, js: str) -> None:
             raise ValueError(f"{name} ends with a double quote or backslash which would break the r-string embedding")
         if "</script" in content.lower():
             raise ValueError(f"{name} contains '</script' which would break the inline <script> block in the HTML")
+        if name == "styles.css" and "</style" in content.lower():
+            raise ValueError(f"{name} contains '</style' which would break the inline <style> block in the HTML")
 
 
 def verify_webui_next_py(py_text: str) -> None:
@@ -101,8 +108,8 @@ def update_webui_next_py() -> None:
             )
             return
 
-    # Fallback to direct AI_WORKSPACE_HTML = """
-    start_marker_legacy = 'AI_WORKSPACE_HTML = """'
+    # Fallback to direct AI_WORKSPACE_HTML = r"""
+    start_marker_legacy = 'AI_WORKSPACE_HTML = r"""'
     end_marker_legacy = '\n"""\n\n\ndef register_next_webui'
     start_idx = py_text.find(start_marker_legacy)
     if start_idx != -1:
@@ -110,7 +117,7 @@ def update_webui_next_py() -> None:
         if end_idx != -1:
             prefix = py_text[:start_idx]
             suffix = py_text[end_idx:]
-            new_py_text = f'{prefix}AI_WORKSPACE_HTML = """{html_content}{suffix}'
+            new_py_text = f'{prefix}AI_WORKSPACE_HTML = r"""{html_content}{suffix}'
             verify_webui_next_py(new_py_text)
             _write_text_atomic(WEBUI_NEXT_PY, new_py_text)
             print(f"Successfully compiled {len(html_content)} bytes into AI_WORKSPACE_HTML in {WEBUI_NEXT_PY}")

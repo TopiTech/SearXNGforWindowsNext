@@ -100,7 +100,7 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertIn("error", res)
         self.assertEqual(res["results"], [])
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_search_mocked_success(self, mock_urlopen: MagicMock) -> None:
         mock_resp = MagicMock()
         mock_payload = {
@@ -131,7 +131,7 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertEqual(res["results"][0]["title"], "Python Asyncio Docs")
         self.assertEqual(res["answers"], ["async/await was added in Python 3.5"])
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_post_local_json_never_sends_non_finite_numbers(self, mock_urlopen: MagicMock) -> None:
         """A NaN/Infinity payload value must not reach the wire as invalid JSON."""
         mock_resp = MagicMock()
@@ -153,7 +153,7 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertIsNone(parsed["i"])
         self.assertEqual(parsed["s"], "keep")
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_search_mocked_offline(self, mock_urlopen: MagicMock) -> None:
         import urllib.error
 
@@ -162,7 +162,7 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertIn("error", res)
         self.assertIn("SearXNG for Windows.bat", res["error"])
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_scrape_mocked_success_with_truncation(self, mock_urlopen: MagicMock) -> None:
         mock_resp = MagicMock()
         mock_payload = {
@@ -181,7 +181,7 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertTrue(res["is_truncated"])
         self.assertEqual(res["original_length"], 5000)
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_scrape_mocked_ssrf_block(self, mock_urlopen: MagicMock) -> None:
         import urllib.error
 
@@ -198,7 +198,7 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertIn("error", res)
         self.assertIn("SSRF対策", res["error"])
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_health_mocked_ok(self, mock_urlopen: MagicMock) -> None:
         mock_resp = MagicMock()
         mock_resp.status = 200
@@ -209,7 +209,7 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertTrue(healthy)
         self.assertIn("稼働中", msg)
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_health_mocked_offline(self, mock_urlopen: MagicMock) -> None:
         import urllib.error
 
@@ -218,7 +218,7 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertFalse(healthy)
         self.assertIn("接続できませんでした", msg)
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_search_count_sanitization(self, mock_urlopen: MagicMock) -> None:
         mock_resp = MagicMock()
         mock_resp.read.return_value = json.dumps({"query": "test", "results": []}).encode("utf-8")
@@ -229,7 +229,7 @@ class TestSearXNGClient(unittest.TestCase):
         res_invalid = searxng_client.search("test", count="invalid")
         self.assertNotIn("error", res_invalid)
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_search_pageno_forwarding(self, mock_urlopen: MagicMock) -> None:
         mock_resp = MagicMock()
         mock_resp.read.return_value = json.dumps({"query": "test", "results": []}).encode("utf-8")
@@ -243,7 +243,7 @@ class TestSearXNGClient(unittest.TestCase):
         req2 = mock_urlopen.call_args[0][0]
         self.assertIn("pageno=3", req2.full_url)
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_scrape_max_length_sanitization(self, mock_urlopen: MagicMock) -> None:
         mock_resp = MagicMock()
         mock_resp.read.return_value = json.dumps({"url": "https://example.com", "content": "A" * 100}).encode("utf-8")
@@ -257,7 +257,7 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertEqual(len(res_str["content"]), 50)
         self.assertTrue(res_str["is_truncated"])
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_health_404_fallback_to_root(self, mock_urlopen: MagicMock) -> None:
         import urllib.error
         from email.message import Message
@@ -266,6 +266,7 @@ class TestSearXNGClient(unittest.TestCase):
         root_resp = MagicMock()
         root_resp.status = 200
         root_resp.read.return_value = b"<html>SearXNG</html>"
+        root_resp.__enter__.return_value = root_resp
 
         mock_urlopen.side_effect = [err_404, root_resp]
         healthy, msg = searxng_client.check_health()
@@ -502,8 +503,9 @@ class TestMCPServer(unittest.TestCase):
         )
         resp = mcp_server.process_message(raw_msg)
         self.assertIsNotNone(resp)
-        self.assertTrue(resp["result"]["isError"])
-        self.assertIn("不明なツール名", resp["result"]["content"][0]["text"])
+        self.assertIn("error", resp)
+        self.assertEqual(resp["error"]["code"], -32602)
+        self.assertIn("unknown_tool", resp["error"]["message"])
 
     def test_unknown_method(self) -> None:
         raw_msg = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "invalid/method"})
@@ -757,7 +759,7 @@ class TestSearXNGCLI(unittest.TestCase):
         self.assertEqual(mock_unified.call_args[1]["mode"], "fast")
         self.assertEqual(mock_unified.call_args[1]["search_depth"], "advanced")
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_client_search_handles_none_parameters(self, mock_urlopen: MagicMock) -> None:
         """Verify searxng_client.search gracefully handles None for categories, engines, and time_range."""
         mock_resp = MagicMock()
@@ -875,7 +877,7 @@ class TestSearXNGCLI(unittest.TestCase):
         self.assertIn("environment", opencode_cfg["mcp"]["searxng"])
         self.assertEqual(opencode_cfg["mcp"]["searxng"]["environment"]["SEARXNG_BASE_URL"], "http://127.0.0.1:8888")
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_search_malformed_payload_resilience(self, mock_urlopen: MagicMock) -> None:
         """Verify searxng_client.search gracefully filters non-dict items and handles None fields."""
         mock_resp = MagicMock()
@@ -895,7 +897,7 @@ class TestSearXNGCLI(unittest.TestCase):
         self.assertEqual(res["answers"], [])
         self.assertEqual(res["infoboxes"], [])
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_scrape_null_content_resilience(self, mock_urlopen: MagicMock) -> None:
         """Verify searxng_client.scrape handles null content field without crashing."""
         mock_resp = MagicMock()
@@ -932,7 +934,7 @@ class TestSearXNGCLI(unittest.TestCase):
         )
         self.assertIn("全 3 文字", md_truncated)
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     @patch("url_normalizer.is_safe_retrieval_url", side_effect=RuntimeError("validator exploded"))
     def test_scrape_ssrf_guard_fails_closed_on_validator_error(
         self, mock_validator: MagicMock, mock_urlopen: MagicMock
@@ -1222,13 +1224,13 @@ class TestAgentQueryPipelineIntegration(unittest.TestCase):
     """Regression tests for agent tool integration with QueryProcessor and RetrievalService."""
 
     def test_redos_catastrophic_backtracking_mitigated(self) -> None:
-        """Verify 20,000 non-matching character payload finishes in < 50ms without ReDoS."""
-        payload = "x" * 20000
+        """Verify 20,000 adversarial comparison-prefix payload finishes in < 50ms without ReDoS."""
+        payload = "item と item " * 1450 + "比較"
         t0 = time.perf_counter()
         m = QueryProcessor.COMPARISON_PATTERNS[1].search(payload)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-        self.assertIsNone(m)
+        self.assertIsNotNone(m)
         self.assertLess(elapsed_ms, 50.0, f"ReDoS risk detected: regex took {elapsed_ms:.2f}ms")
 
     def test_query_length_boundary_protection(self) -> None:
@@ -1442,7 +1444,7 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         import urllib.error
 
         with patch(
-            "urllib.request.urlopen",
+            "searxng_client._safe_urlopen",
             side_effect=urllib.error.HTTPError(
                 "http://127.0.0.1:8888/healthz",
                 500,
@@ -1515,7 +1517,7 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         mock_search.assert_called_once()
         self.assertNotIn("pageno", mock_search.call_args.kwargs)
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_client_scrape_zero_max_length_defaults_safely(self, mock_urlopen: MagicMock) -> None:
         """max_length=0 should normalize to default 4000 and truncate oversized content rather than passing unlimited body."""
         huge = "X" * 5000
@@ -1554,7 +1556,7 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
             parsed = json.loads(out, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
             self.assertIsNone(parsed["results"][0]["score"])
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_client_scrape_forwards_api_key_header(self, mock_urlopen: MagicMock) -> None:
         """scrape() must forward Bearer auth just like _post_local_json when SEARXNG_API_KEY is set."""
 
@@ -1575,7 +1577,7 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         sent_req = mock_urlopen.call_args.args[0]
         self.assertEqual(sent_req.get_header("Authorization"), "Bearer my-secret-key")
 
-    @patch("urllib.request.urlopen")
+    @patch("searxng_client._safe_urlopen")
     def test_client_search_forwards_api_key_header(self, mock_urlopen: MagicMock) -> None:
         """search() must forward Bearer auth via _build_api_headers() when SEARXNG_API_KEY is set."""
 
@@ -1889,7 +1891,7 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
                 return ok_body
 
         with (
-            patch("urllib.request.urlopen", side_effect=[err_429, _FakeResp()]) as mock_open,
+            patch("searxng_client._safe_urlopen", side_effect=[err_429, _FakeResp()]) as mock_open,
             patch("searxng_client.time.sleep"),
         ):
             res = searxng_client.search("test", base_url="http://127.0.0.1:8888", timeout=5.0)

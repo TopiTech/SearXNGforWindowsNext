@@ -28,8 +28,7 @@ workspace/
 │   └── smoke-test.ps1             # Integration test suite
 │
 ├── SearXNG for Windows.bat   # Entry point (launcher)
-├── UPSTREAM_VERSION.txt      # Sync metadata (commit hash, date)
-└── changed_files.txt         # List of patched Python files
+└── UPSTREAM_VERSION.txt      # Sync metadata (commit hash, date)
 ```
 
 ### Launch Flow
@@ -59,7 +58,7 @@ workspace/
 This project **stays synchronized with upstream SearXNG** while maintaining Windows compatibility and AI-first unification via **idempotent patches**. Patches are applied after every upstream sync and are safe to run multiple times.
 The `webapp_ai_webui` patch is elevated to `CRITICAL` severity to guarantee that any upstream modification that breaks UI unification halts the sync process immediately rather than silently reviving the legacy Jinja2 UI.
 
-### Patch Targets (28 Patch Specs across Target Files)
+### Patch Targets (33 Patch Specs in `tools/apply-patches.py`)
 
 | # | File | Patch Spec | Severity | Purpose |
 |---|------|------------|:---:|---------|
@@ -185,11 +184,9 @@ def _windows_safe_current_user():
 
 **Problem:** Standard JSON responses include many fields (engines, queries, metadata), consuming LLM tokens.
 
-**Solution:** Lightweight `json_lite` format with only essential fields:
-- `title`: Result title
-- `url`: Result URL
-- `content`: Summary/snippet
-- `source`: Engine name
+**Solution:** Lightweight `json_lite` format returning core fields plus optional media/metadata fields when present:
+- Core fields: `title`, `url`, `content`, `source`, `engine`, `engines`, `score`, `category`
+- Optional fields (when present): `publishedDate`, `img_src`, `thumbnail`, `metadata`, `iframe_src`, `audio_src`, `length`, `author`
 
 **API:**
 ```
@@ -390,7 +387,6 @@ If `apply-patches.py` fails with `ERROR: anchor/injection point not found`:
 ### Monitoring / Logging
 
 - **UPSTREAM_VERSION.txt**: Last successful sync date + commit hash
-- **changed_files.txt**: List of patched files (informational)
 - **Console output**: Patches show status (Already Applied / Patched / ERROR)
 
 ---
@@ -407,7 +403,6 @@ If `apply-patches.py` fails with `ERROR: anchor/injection point not found`:
 | `config/*.upstream.txt` | **Overwritten** | Reference copies for auditing |
 | `tools/*.ps1` | **User-controlled** | Never overwritten by sync |
 | `UPSTREAM_VERSION.txt` | **Updated** | Metadata only |
-| `changed_files.txt` | **Reference** | Lists patched files |
 
 ---
 
@@ -506,6 +501,6 @@ Benchmark output metrics include:
 
 ---
 
-**Last Updated:** 2026-05-02  
+**Last Updated:** 2026-12-25  
 **Upstream:** https://github.com/searxng/searxng.git (master branch)  
 **Installed Version:** Check `UPSTREAM_VERSION.txt` for commit hash

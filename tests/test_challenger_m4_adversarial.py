@@ -51,6 +51,7 @@ class TestStaticGateBypassResistance(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            timeout=60,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"Ruff check failed: {proc.stdout}\n{proc.stderr}")
@@ -63,6 +64,7 @@ class TestStaticGateBypassResistance(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            timeout=60,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"Ruff format check failed: {proc.stdout}\n{proc.stderr}")
@@ -75,6 +77,7 @@ class TestStaticGateBypassResistance(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            timeout=120,
             check=False,
         )
         combined = proc.stdout + proc.stderr
@@ -85,8 +88,8 @@ class TestStaticGateBypassResistance(unittest.TestCase):
 class TestMasterRunnerContracts(unittest.TestCase):
     """Verify contracts of tools/run-tests.ps1."""
 
-    def test_run_tests_ps1_contains_all_five_unit_suites(self) -> None:
-        """Verify run-tests.ps1 executes all 5 unit test suites and throws on failure."""
+    def test_run_tests_ps1_contains_all_unit_suites(self) -> None:
+        """Verify run-tests.ps1 executes all 6 unit test suites and throws on failure."""
         ps1_path = os.path.join(TOOLS_DIR, "run-tests.ps1")
         with open(ps1_path, encoding="utf-8") as f:
             content = f.read()
@@ -97,6 +100,7 @@ class TestMasterRunnerContracts(unittest.TestCase):
             "tools\\test_agentic_search.py",
             "tools\\test_retrieval_pipeline.py",
             "tools\\test_webui.py",
+            "tools\\test_genai_platform.py",
         ]
         for suite in required_suites:
             self.assertIn(suite, content, f"Runner does not contain suite: {suite}")
@@ -139,7 +143,8 @@ class TestE2EConcurrencyAndStress(unittest.TestCase):
             try:
                 resp = self.client.get(path, params=params, timeout=15.0)
                 return idx, resp.status_code
-            except OSError, TimeoutError, ValueError:
+            except (OSError, ValueError) as exc:
+                print(f"[WARN] concurrent request {idx} ({path}) failed: {exc}", file=sys.stderr)
                 return idx, -1
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
@@ -148,11 +153,15 @@ class TestE2EConcurrencyAndStress(unittest.TestCase):
 
         self.assertEqual(len(results), 30)
         for idx, status in results:
-            self.assertIn(
-                status,
-                (200, 400, 422, 502, 504),
-                f"Query {idx} failed with unexpected status code {status}",
-            )
+            path, _ = endpoints[idx % len(endpoints)]
+            if path == "/healthz":
+                self.assertEqual(status, 200, f"/healthz query {idx} returned {status}")
+            else:
+                self.assertIn(
+                    status,
+                    (200, 422, 502, 504),
+                    f"Query {idx} ({path}) failed with unexpected status code {status}",
+                )
 
     def test_pathological_boundary_requests(self) -> None:
         """Issue pathological boundary queries and verify no unhandled 500 error."""
@@ -240,7 +249,10 @@ class TestBenchmarkPrecisionOracle(unittest.TestCase):
         for mode in ("fast", "balanced", "deep"):
             results = evaluator.run_evaluation(queries, mode=mode)
             p5 = sum(r.precision_at_5 for r in results) / len(results)
-            self.assertEqual(p5, 1.0, f"Mode {mode} P@5 is not 1.0 (got {p5})")
+            ndcg = sum(r.ndcg_at_10 for r in results) / len(results)
+            # True P@5 divides by fixed 5.0; core fixtures have 2-4 relevant URLs per query
+            self.assertGreaterEqual(p5, 0.40, f"Mode {mode} P@5 dropped unexpectedly (got {p5})")
+            self.assertGreaterEqual(ndcg, 0.90, f"Mode {mode} nDCG@10 dropped unexpectedly (got {ndcg})")
 
 
 if __name__ == "__main__":

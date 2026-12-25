@@ -18,19 +18,23 @@ class TelemetryRegistry:
 
     _LATENCY_BUCKETS_MS = (100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0)
 
+    @staticmethod
+    def _coerce_bounded_int(val: Any, default: int, minimum: int) -> int:
+        if isinstance(val, bool) or val is None:
+            return max(minimum, default)
+        try:
+            parsed = float(val)
+            if math.isfinite(parsed):
+                return max(minimum, int(parsed))
+        except TypeError, ValueError, OverflowError:
+            pass
+        return max(minimum, default)
+
     def __init__(self, max_samples: int = 1000, *, max_endpoints: int = 256, max_series: int = 1024) -> None:
         self._lock = threading.Lock()
-        eff_samples = 1000
-        if not isinstance(max_samples, bool) and max_samples is not None:
-            try:
-                parsed_samples = float(max_samples)
-                if math.isfinite(parsed_samples):
-                    eff_samples = int(parsed_samples)
-            except TypeError, ValueError, OverflowError:
-                eff_samples = 1000
-        self._max_samples = max(50, eff_samples)
-        self._max_endpoints = max(16, int(max_endpoints) if not isinstance(max_endpoints, bool) else 256)
-        self._max_series = max(32, int(max_series) if not isinstance(max_series, bool) else 1024)
+        self._max_samples = self._coerce_bounded_int(max_samples, 1000, 50)
+        self._max_endpoints = self._coerce_bounded_int(max_endpoints, 256, 16)
+        self._max_series = self._coerce_bounded_int(max_series, 1024, 32)
         self._requests_total: dict[tuple[str, str], int] = {}
         self._errors_total: dict[tuple[str, str], int] = {}
         self._latencies: dict[str, deque[float]] = {}
@@ -45,8 +49,8 @@ class TelemetryRegistry:
         self._cache_events: dict[str, int] = {"search_hit": 0, "search_miss": 0, "page_hit": 0, "page_miss": 0}
 
     def record_request(self, endpoint: str, mode: str, elapsed_ms: float, *, error: bool = False) -> None:
-        ep = (str(endpoint).strip() if endpoint is not None else "") or "unknown"
-        md = (str(mode).strip().lower() if mode is not None else "") or "default"
+        ep = (endpoint.strip() if isinstance(endpoint, str) else "") or "unknown"
+        md = (mode.strip().lower() if isinstance(mode, str) else "") or "default"
         if isinstance(elapsed_ms, bool):
             raw_lat = 0.0
         else:
@@ -56,13 +60,16 @@ class TelemetryRegistry:
                 raw_lat = 0.0
         lat = max(0.0, raw_lat) if math.isfinite(raw_lat) else 0.0
         with self._lock:
-            if ep not in self._latencies and len(self._latencies) >= self._max_endpoints:
+            # Reserve one slot for "__other__" so cardinalities never exceed configured caps.
+            if ep not in self._latencies and len(self._latencies) >= max(1, self._max_endpoints - 1):
                 ep = "__other__"
             key = (ep, md)
-            if key not in self._requests_total and len(self._requests_total) >= self._max_series:
+            if key not in self._requests_total and len(self._requests_total) >= max(1, self._max_series - 1):
                 key = (ep, "__other__")
-                if key not in self._requests_total and len(self._requests_total) >= self._max_series:
+                if key not in self._requests_total and len(self._requests_total) >= max(1, self._max_series - 1):
                     key = ("__other__", "__other__")
+            # Keep request series endpoint and latency endpoint identical.
+            ep = key[0]
             self._requests_total[key] = self._requests_total.get(key, 0) + 1
             if error:
                 self._errors_total[key] = self._errors_total.get(key, 0) + 1
@@ -104,7 +111,8 @@ class TelemetryRegistry:
         if not values:
             return 0.0
         s = sorted(values)
-        idx = min(len(s) - 1, max(0, int((pct / 100.0) * (len(s) - 1))))
+        rank = math.ceil((pct / 100.0) * len(s))
+        idx = min(len(s) - 1, max(0, rank - 1))
         return round(s[idx], 2)
 
     def snapshot(self) -> dict[str, Any]:
@@ -174,9 +182,9 @@ class TelemetryRegistry:
                     lines.append(f'searxng_genai_request_duration_ms_bucket{{endpoint="{ep_esc}",le="{int(b)}"}} {c}')
                 inf_count = buckets[-1] if buckets is not None else total_count
                 lines.append(f'searxng_genai_request_duration_ms_bucket{{endpoint="{ep_esc}",le="+Inf"}} {inf_count}')
-                lines.append(
-                    f'searxng_genai_request_duration_ms_sum{{endpoint="{ep_esc}"}} {self._latency_sum.get(ep, 0.0):.2f}'
-                )
+                raw_sum = self._latency_sum.get(ep, 0.0)
+                sum_str = f"{raw_sum:.2f}" if math.isfinite(raw_sum) else "+Inf"
+                lines.append(f'searxng_genai_request_duration_ms_sum{{endpoint="{ep_esc}"}} {sum_str}')
                 lines.append(f'searxng_genai_request_duration_ms_count{{endpoint="{ep_esc}"}} {total_count}')
 
             lines.extend(

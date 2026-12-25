@@ -93,11 +93,11 @@ class TestTier2OversizedQueriesAndBuffers(unittest.TestCase):
         self.assertNotEqual(resp.status_code, 500)
 
     def test_redos_pathological_input_terminates_promptly(self) -> None:
-        """Verify pathological input on comparison regex terminates promptly (F1.1 fix)."""
-        # Pathological repetitive string that could trigger catastrophic backtracking
+        """Verify pathological input on comparison regex terminates promptly on /api/retrieval (F1.1 fix)."""
+        # Pathological repetitive string targeting QueryProcessor.COMPARISON_PATTERNS via /api/retrieval
         pathological = "vs " * 2000 + "target"
         start_t = time.time()
-        resp = self.client.get("/search", params={"q": pathological, "format": "json_lite"}, timeout=10.0)
+        resp = self.client.get("/api/retrieval", params={"q": pathological, "mode": "fast", "count": 1}, timeout=10.0)
         elapsed = time.time() - start_t
         self.assertLess(elapsed, 5.0, f"Query execution took {elapsed:.2f}s, potential ReDoS detected")
         self.assertIn(resp.status_code, (200, 400))
@@ -141,7 +141,7 @@ class TestTier2UnicodeAndSpecialCharacters(unittest.TestCase):
         resp = self.client.get("/search", params={"q": query_str, "format": "json_lite"})
         self.assertEqual(resp.status_code, 200)
         payload = resp.json()
-        self.assertIn("machine learning", payload.get("query", ""))
+        self.assertEqual(payload.get("query"), query_str)
 
     def test_search_html_injection_escaped(self) -> None:
         """Verify HTML/XSS injection attempts are sanitized and do not trigger 500."""
@@ -149,6 +149,7 @@ class TestTier2UnicodeAndSpecialCharacters(unittest.TestCase):
         resp = self.client.get("/search", params={"q": xss_query})
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn('<script>alert("xss")</script>', resp.text)
+        self.assertNotIn("<img src=x onerror=alert(1)>", resp.text)
 
     def test_search_emojis_and_surrogates(self) -> None:
         """Verify emoji characters in query do not cause encoding failures."""
@@ -269,8 +270,12 @@ class TestTier2InvalidInputCombinations(unittest.TestCase):
 
     def test_scrape_post_malformed_json_syntax(self) -> None:
         """Verify malformed JSON body returns 400."""
-        resp = self.client.post("/scrape", headers={"Content-Type": "application/json"}, data=None)
-        self.assertIn(resp.status_code, (400, 415))
+        resp = self.client.post(
+            "/scrape",
+            raw_body=b"{invalid json syntax",
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp.status_code, 400)
 
     def test_scrape_post_non_string_url(self) -> None:
         """Verify non-string URL type (e.g. integer or list) returns 400."""

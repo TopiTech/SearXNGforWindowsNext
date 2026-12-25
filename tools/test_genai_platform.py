@@ -483,7 +483,7 @@ class TestContentExtractorAndSemanticRerank(unittest.TestCase):
         )
         mock_resp = MagicMock()
         mock_resp.read.return_value = json.dumps({"data": [None, "bad", {"embedding": "x"}]}).encode("utf-8")
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch("semantic_rerank._safe_urlopen") as mock_urlopen:
             mock_urlopen.return_value.__enter__.return_value = mock_resp
             scores = reranker.score_texts("asyncio runner", ["asyncio runner guide", "cooking recipe"])
         self.assertEqual(len(scores), 2)
@@ -1178,29 +1178,28 @@ class TestCompatAPIsAndMCPHttp(unittest.TestCase):
         t.start()
         try:
             # Query parameter toolset=legacy must route cleanly (not 404)
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-            conn.request("POST", "/mcp?toolset=legacy", body=body, headers={"Content-Type": "application/json"})
-            r1 = conn.getresponse()
-            d1 = json.loads(r1.read().decode("utf-8"))
-            self.assertEqual(r1.status, 200)
-            self.assertIn("searxng_search", [tool["name"] for tool in d1["result"]["tools"]])
-            conn.close()
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+                conn.request("POST", "/mcp?toolset=legacy", body=body, headers={"Content-Type": "application/json"})
+                r1 = conn.getresponse()
+                d1 = json.loads(r1.read().decode("utf-8"))
+                self.assertEqual(r1.status, 200)
+                self.assertIn("searxng_search", [tool["name"] for tool in d1["result"]["tools"]])
 
             # Negative or malformed or oversized Content-Length must fail with 400/413
             for bad_cl, expected_status in (("-5", 400), ("abc", 400), (str(3 * 1024 * 1024), 413)):
-                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn2.putrequest("POST", "/mcp")
-                conn2.putheader("Content-Type", "application/json")
-                conn2.putheader("Content-Length", bad_cl)
-                conn2.endheaders()
-                r_bad = conn2.getresponse()
-                _ = r_bad.read()
-                self.assertEqual(r_bad.status, expected_status)
-                conn2.close()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn2:
+                    conn2.putrequest("POST", "/mcp")
+                    conn2.putheader("Content-Type", "application/json")
+                    conn2.putheader("Content-Length", bad_cl)
+                    conn2.endheaders()
+                    r_bad = conn2.getresponse()
+                    _ = r_bad.read()
+                    self.assertEqual(r_bad.status, expected_status)
         finally:
             srv.shutdown()
             srv.server_close()
+            t.join(timeout=5.0)
 
     def test_settings_engines_save_invalidates_search_cache_only(self) -> None:
         srv_cache = retrieval_cache.RetrievalCache(
@@ -1278,21 +1277,21 @@ class TestCompatAPIsAndMCPHttp(unittest.TestCase):
         t.start()
         try:
             # 1. GET /mcp returns transport info on local request
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("GET", "/mcp")
-            r_get = conn.getresponse()
-            info = json.loads(r_get.read().decode("utf-8"))
-            self.assertEqual(r_get.status, 200)
-            self.assertEqual(info["transport"], "streamable-http")
-            conn.close()
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+                conn.request("GET", "/mcp")
+                r_get = conn.getresponse()
+                info = json.loads(r_get.read().decode("utf-8"))
+                self.assertEqual(r_get.status, 200)
+                self.assertEqual(info["transport"], "streamable-http")
 
             body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
 
             # 2. Wrong Content-Type on POST /mcp returns 415
-            conn_ct = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn_ct.request("POST", "/mcp", body=body, headers={"Content-Type": "text/plain"})
-            self.assertEqual(conn_ct.getresponse().status, 415)
-            conn_ct.close()
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn_ct:
+                conn_ct.request("POST", "/mcp", body=body, headers={"Content-Type": "text/plain"})
+                r_ct = conn_ct.getresponse()
+                _ = r_ct.read()
+                self.assertEqual(r_ct.status, 415)
 
             # 3. Untrusted Host / cross-site headers / mismatched Origin port return 403
             bad_header_sets = [
@@ -1307,30 +1306,34 @@ class TestCompatAPIsAndMCPHttp(unittest.TestCase):
                 },
             ]
             for hdrs in bad_header_sets:
-                c_bad = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                c_bad.request("POST", "/mcp", body=body, headers=hdrs)
-                self.assertEqual(c_bad.getresponse().status, 403, f"Expected 403 for {hdrs}")
-                c_bad.close()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as c_bad:
+                    c_bad.request("POST", "/mcp", body=body, headers=hdrs)
+                    r_bad = c_bad.getresponse()
+                    _ = r_bad.read()
+                    self.assertEqual(r_bad.status, 403, f"Expected 403 for {hdrs}")
 
             # 4. API key gate when SEARXNG_API_KEY is configured
             with patch.dict(os.environ, {"SEARXNG_API_KEY": "mcp-secret"}, clear=False):
-                c_unauth = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                c_unauth.request("GET", "/mcp")
-                self.assertEqual(c_unauth.getresponse().status, 401)
-                c_unauth.close()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as c_unauth:
+                    c_unauth.request("GET", "/mcp")
+                    r_unauth = c_unauth.getresponse()
+                    _ = r_unauth.read()
+                    self.assertEqual(r_unauth.status, 401)
 
-                c_auth = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                c_auth.request(
-                    "POST",
-                    "/mcp",
-                    body=body,
-                    headers={"Content-Type": "application/json", "Authorization": "Bearer mcp-secret"},
-                )
-                self.assertEqual(c_auth.getresponse().status, 200)
-                c_auth.close()
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as c_auth:
+                    c_auth.request(
+                        "POST",
+                        "/mcp",
+                        body=body,
+                        headers={"Content-Type": "application/json", "Authorization": "Bearer mcp-secret"},
+                    )
+                    r_auth = c_auth.getresponse()
+                    _ = r_auth.read()
+                    self.assertEqual(r_auth.status, 200)
         finally:
             srv.shutdown()
             srv.server_close()
+            t.join(timeout=5.0)
 
     def test_tavily_extract_max_length_and_research_502_on_error(self) -> None:
         """ISSUE-09: handle_tavily_extract forwards bounded max_length and handle_research returns 502 on empty error."""

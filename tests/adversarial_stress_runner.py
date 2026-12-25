@@ -214,7 +214,7 @@ def run_benchmark(output_path: str | None = None):
             clean_len = len(proc.clean_text)
             no_quotes_len = len(proc.clean_no_quotes)
 
-            len_ok = orig_len <= 2000
+            len_ok = orig_len <= 2000 and clean_len <= 2000 and no_quotes_len <= 2000
             time_ok = dur_ms < 10.0
 
             status = "PASS" if (len_ok and time_ok) else "WARN"
@@ -419,8 +419,13 @@ def main() -> int:
         help="Optional file path to write JSON benchmark summary (omit to avoid modifying repository files).",
     )
     args = parser.parse_args()
-    run_benchmark(output_path=args.output or None)
-    return 0
+    results = run_benchmark(output_path=args.output or None)
+    has_failures = any(
+        any(str(entry.get("status", "")).startswith("FAIL") for entry in results.get(bucket, []))
+        for bucket in ("regex_stress", "intent_stress", "boundary_stress", "accuracy_checks")
+    )
+    has_errors = int(results.get("concurrency_stress", {}).get("errors_count", 0)) > 0
+    return 1 if (has_failures or has_errors) else 0
 
 
 if __name__ == "__main__":

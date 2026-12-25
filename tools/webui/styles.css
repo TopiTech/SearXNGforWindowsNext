@@ -12,14 +12,14 @@
   --text-main: #f1f5f9;
   --text-secondary: #94a3b8;
   --text-muted: #8494ac;
-  --accent: #6366f1;
-  --accent-hover: #818cf8;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
   --accent-soft: rgba(99, 102, 241, 0.14);
   --emerald: #10b981;
   --emerald-soft: rgba(16, 185, 129, 0.14);
   --amber: #f59e0b;
   --amber-soft: rgba(245, 158, 11, 0.14);
-  --danger: #ef4444;
+  --danger: #dc2626;
   --danger-soft: rgba(239, 68, 68, 0.14);
   --shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
 }
@@ -38,7 +38,7 @@
   --accent-soft: rgba(79, 70, 229, 0.09);
   --emerald: #047857;
   --emerald-soft: rgba(5, 150, 105, 0.10);
-  --amber: #b45309;
+  --amber: #92400e;
   --amber-soft: rgba(180, 83, 9, 0.10);
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, 0.10);
@@ -411,8 +411,9 @@ main.workspace {
   padding: 0.32rem 0.6rem;
   font-size: 0.8rem;
 }
-.opt-select:focus, .opt-input:focus {
-  outline: none;
+.opt-select:focus-visible, .opt-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
   border-color: var(--accent);
 }
 .opt-input { min-width: 11rem; }
@@ -674,7 +675,7 @@ main.workspace {
   gap: 0.45rem;
   margin-top: 0.25rem;
 }
-.inline-scrape-drawer {
+.inline-scrape-drawer, .scrape-result-content {
   background: var(--bg-input);
   border: 1px solid var(--border-color);
   border-radius: 0.5rem;
@@ -687,6 +688,9 @@ main.workspace {
   overflow-wrap: anywhere;
   word-break: break-word;
   margin-top: 0.4rem;
+}
+.scrape-result-content {
+  max-height: none;
 }
 
 /* Skeleton Loading Cards */
@@ -743,6 +747,13 @@ main.workspace {
   position: sticky;
   top: 4.5rem;
   max-height: calc(100vh - 5.5rem);
+  min-height: 0;
+  overflow-y: auto;
+}
+.ctx-output-panel {
+  display: flex;
+  flex: 1;
+  min-height: 10rem;
 }
 .context-header {
   display: flex;
@@ -779,7 +790,10 @@ main.workspace {
 .ctx-tab:focus-visible { outline: 2px solid var(--accent); }
 .context-textarea {
   width: 100%;
+  flex: 1;
+  min-height: 12rem;
   height: 28rem;
+  max-height: 100%;
   background: var(--bg-input);
   border: 1px solid var(--border-color);
   border-radius: 0.5rem;
@@ -790,7 +804,7 @@ main.workspace {
   padding: 0.75rem;
   resize: vertical;
 }
-.context-textarea:focus { outline: none; border-color: var(--accent); }
+.context-textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
 
 /* Context Markdown Preview Container */
 .ctx-preview-container {
@@ -1556,6 +1570,15 @@ main.workspace {
     justify-content: center;
     padding: 0.6rem 0.9rem;
     gap: 0.6rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

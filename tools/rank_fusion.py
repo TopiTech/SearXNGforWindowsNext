@@ -10,6 +10,7 @@ Implements:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -71,15 +72,25 @@ class FusionConfig:
                 raw_k = int(k)
             except ValueError, TypeError, OverflowError:
                 pass
+
+        def _finite_nonneg(val: Any, default: float) -> float:
+            if isinstance(val, bool) or val is None:
+                return default
+            try:
+                f = float(val)
+            except TypeError, ValueError, OverflowError:
+                return default
+            return max(0.0, f) if math.isfinite(f) else default
+
         object.__setattr__(self, "rrf_k", max(1, raw_k))
         object.__setattr__(
             self,
             "consensus_bonus_per_engine",
-            consensus_weight if consensus_weight is not None else consensus_bonus_per_engine,
+            _finite_nonneg(consensus_weight if consensus_weight is not None else consensus_bonus_per_engine, 0.15),
         )
-        object.__setattr__(self, "max_consensus_bonus", max_consensus_bonus)
-        object.__setattr__(self, "multi_query_bonus", multi_query_bonus)
-        object.__setattr__(self, "max_multi_query_bonus", max_multi_query_bonus)
+        object.__setattr__(self, "max_consensus_bonus", _finite_nonneg(max_consensus_bonus, 0.45))
+        object.__setattr__(self, "multi_query_bonus", _finite_nonneg(multi_query_bonus, 0.20))
+        object.__setattr__(self, "max_multi_query_bonus", _finite_nonneg(max_multi_query_bonus, 0.40))
 
 
 @dataclass
@@ -148,9 +159,23 @@ class ReciprocalRankFusion:
         #   "matched_queries": set[str],
         #   "engines": set[str],
         # }
+        norm_weights: dict[str, float] = {}
+        if isinstance(engine_weights, dict):
+            for wk, wv in engine_weights.items():
+                if isinstance(wv, bool) or wv is None:
+                    continue
+                try:
+                    wf = float(wv)
+                except TypeError, ValueError, OverflowError:
+                    continue
+                if math.isfinite(wf):
+                    norm_weights[str(wk).strip().lower()] = wf
+
         doc_states: dict[str, dict[str, Any]] = {}
 
         for run in query_runs:
+            if not isinstance(run, dict):
+                continue
             q_text = str(run.get("query") or "").strip()
             raw_results = run.get("results") or []
             if not isinstance(raw_results, list):
@@ -191,7 +216,10 @@ class ReciprocalRankFusion:
                 except ValueError, TypeError, OverflowError:
                     rank_idx = pos_idx
 
-                d_key = get_dedup_key(url)
+                canonical_url = str(item.get("canonical_url") or "").strip()
+                d_key = (get_dedup_key(canonical_url) if canonical_url else "") or get_dedup_key(url)
+                if not d_key:
+                    continue
                 raw_engines = item.get("engines")
                 item_engines: list[str] = []
                 if isinstance(raw_engines, (list, tuple, set)):
@@ -212,8 +240,8 @@ class ReciprocalRankFusion:
                             item_matched_queries.add(mq_s)
 
                 weight_mult = 1.0
-                if engine_weights and item_engines:
-                    matched_weights = [float(engine_weights.get(e.lower(), 1.0)) for e in item_engines if e]
+                if norm_weights and item_engines:
+                    matched_weights = [norm_weights.get(e.lower(), 1.0) for e in item_engines if e]
                     if matched_weights:
                         weight_mult = max(0.3, min(1.5, max(matched_weights)))
 
@@ -259,6 +287,8 @@ class ReciprocalRankFusion:
                     # Update content if new item has longer snippet
                     if len(str(item.get("content") or "")) > len(str(curr_item.get("content") or "")):
                         curr_item["content"] = item.get("content")
+                        if "snippet" in curr_item:
+                            curr_item["snippet"] = item.get("content")
 
         if not doc_states:
             return []

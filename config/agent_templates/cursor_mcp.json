@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "searxng": {
-      "command": "python",
+      "command": "python\\python.exe",
       "args": [
         "tools/mcp_server.py"
       ],

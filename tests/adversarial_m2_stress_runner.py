@@ -118,20 +118,25 @@ def run_m2_adversarial_stress():
             with open(os.path.join(backup_dir, "manifest.json"), "w", encoding="utf-8") as f:
                 json.dump(manifest, f)
 
+            mock_repo = os.path.join(tmpdir, "mock_repo")
+            mock_site = os.path.join(tmpdir, "mock_site_packages")
+            os.makedirs(mock_repo, exist_ok=True)
+            os.makedirs(mock_site, exist_ok=True)
+
             tx = apply_patches.PatchTransaction(backup_dir=backup_dir)
-            restored = tx.rollback()
+            with (
+                mock.patch.object(apply_patches, "REPO_ROOT", mock_repo),
+                mock.patch.object(apply_patches, "SITE_PACKAGES", mock_site),
+            ):
+                restored = tx.rollback()
 
-            resolved_orig = os.path.abspath(orig_payload)
-            target_overwritten = False
-            if os.path.exists(resolved_orig):
-                try:
-                    with open(resolved_orig, "r", encoding="utf-8", errors="ignore") as f:
-                        if f.read() == "malicious overwrite attempt":
-                            target_overwritten = True
-                except OSError:
-                    pass
-
-            is_rejected = (len(restored) == 0) and not target_overwritten
+            target_in_mock_repo = os.path.join(mock_repo, os.path.basename(orig_payload))
+            target_in_mock_site = os.path.join(mock_site, os.path.basename(orig_payload))
+            is_rejected = (
+                len(restored) == 0
+                and not os.path.exists(target_in_mock_repo)
+                and not os.path.exists(target_in_mock_site)
+            )
 
             if not is_rejected:
                 summary["all_passed"] = False
@@ -243,55 +248,65 @@ def run_m2_adversarial_stress():
     # =========================================================================
     print("\n--- SUITE 3: CLI --report Path Traversal Containment ---")
 
-    report_payloads = [
-        ("Relative upward escape (../report.json)", "../report.json", False),
-        ("Double relative upward escape (../../report.json)", "../../report.json", False),
-        ("Absolute path outside repo (C:\\temp\\report.json)", r"C:\temp\report.json", False),
-        ("System root target (C:\\Windows\\report.json)", r"C:\Windows\report.json", False),
-        ("Other drive target (D:\\report.json)", r"D:\report.json", False),
-        ("UNC share target (\\\\attacker\\share\\report.json)", r"\\attacker\share\report.json", False),
-        ("Prefix collision path", os.path.abspath(apply_patches.REPO_ROOT) + "_evil" + os.sep + "report.json", False),
-        ("Valid repo root report (test_cli_rep.json)", "test_cli_rep.json", True),
-        ("Valid subdirectory report (python/test_rep.json)", os.path.join("python", "test_rep.json"), True),
-    ]
+    with tempfile.TemporaryDirectory() as tmp_repo:
+        report_payloads = [
+            ("Relative upward escape (../report.json)", "../report.json", False),
+            ("Double relative upward escape (../../report.json)", "../../report.json", False),
+            ("Absolute path outside repo (C:\\temp\\report.json)", r"C:\temp\report.json", False),
+            ("System root target (C:\\Windows\\report.json)", r"C:\Windows\report.json", False),
+            ("Other drive target (D:\\report.json)", r"D:\report.json", False),
+            ("UNC share target (\\\\attacker\\share\\report.json)", r"\\attacker\share\report.json", False),
+            ("Prefix collision path", os.path.abspath(tmp_repo) + "_evil" + os.sep + "report.json", False),
+            ("Valid repo root report (test_cli_rep.json)", os.path.join(tmp_repo, "test_cli_rep.json"), True),
+            (
+                "Valid subdirectory report (python/test_rep.json)",
+                os.path.join(tmp_repo, "python", "test_rep.json"),
+                True,
+            ),
+        ]
 
-    for desc, r_payload, should_succeed in report_payloads:
-        with mock.patch("sys.argv", ["apply-patches.py", "--check", "--report", r_payload]):
-            raised_value_error = False
-            try:
-                apply_patches.main()
-            except ValueError as ve:
-                if "Report output must reside within repository directory" in str(ve):
-                    raised_value_error = True
-            except SystemExit:
-                pass
+        for desc, r_payload, should_succeed in report_payloads:
+            with (
+                mock.patch.object(apply_patches, "REPO_ROOT", tmp_repo),
+                mock.patch.object(apply_patches, "CACHE_FILE", os.path.join(tmp_repo, ".patch_cache.json")),
+                mock.patch("sys.argv", ["apply-patches.py", "--check", "--report", r_payload]),
+            ):
+                raised_value_error = False
+                exit_code: int | None = None
+                try:
+                    apply_patches.main()
+                except ValueError as ve:
+                    if "Report output must reside within repository directory" in str(ve):
+                        raised_value_error = True
+                except SystemExit as se:
+                    exit_code = se.code if isinstance(se.code, int) else 1
 
-            passed = False
-            if not should_succeed and raised_value_error:
-                passed = True
-                print(f"  [PASS] {desc} -> REJECTED (ValueError raised as expected)")
-            elif should_succeed and not raised_value_error:
-                passed = True
-                print(f"  [PASS] {desc} -> ACCEPTED (Valid path within REPO_ROOT)")
-                abs_rep = os.path.abspath(r_payload)
-                if os.path.exists(abs_rep):
-                    try:
-                        os.remove(abs_rep)
-                    except OSError:
-                        pass
-            else:
-                summary["all_passed"] = False
-                print(
-                    f"  [FAIL] {desc} -> UNEXPECTED (should_succeed={should_succeed}, raised_value_error={raised_value_error})"
+                passed = False
+                if not should_succeed and raised_value_error:
+                    passed = True
+                    print(f"  [PASS] {desc} -> REJECTED (ValueError raised as expected)")
+                elif (
+                    should_succeed
+                    and not raised_value_error
+                    and (exit_code is None or exit_code == 0)
+                    and os.path.exists(r_payload)
+                ):
+                    passed = True
+                    print(f"  [PASS] {desc} -> ACCEPTED (Valid path within temp REPO_ROOT)")
+                else:
+                    summary["all_passed"] = False
+                    print(
+                        f"  [FAIL] {desc} -> UNEXPECTED (should_succeed={should_succeed}, "
+                        f"raised_value_error={raised_value_error}, exit_code={exit_code})"
+                    )
+
+                summary["cli_report_tests"].append(
+                    {
+                        "payload": r_payload,
+                        "description": desc,
+                        "passed": passed,
+                    }
                 )
-
-            summary["cli_report_tests"].append(
-                {
-                    "payload": r_payload,
-                    "description": desc,
-                    "passed": passed,
-                }
-            )
 
     # =========================================================================
     # SUITE 4: _get_tracked_targets() Completeness & Invalidation
@@ -335,8 +350,10 @@ def run_m2_adversarial_stress():
         patch_func=lambda c, f: c,
     )
     apply_patches.PATCH_SPECS.append(mock_spec)
-    updated_tracked = apply_patches._get_tracked_targets()
-    apply_patches.PATCH_SPECS.pop()
+    try:
+        updated_tracked = apply_patches._get_tracked_targets()
+    finally:
+        apply_patches.PATCH_SPECS.pop()
 
     dynamic_tracked_ok = os.path.abspath(mock_spec.target_path) in updated_tracked
     if dynamic_tracked_ok:
@@ -375,9 +392,10 @@ def run_m2_adversarial_stress():
                 print("  [FAIL] Initial cache fingerprint is INVALID")
                 summary["all_passed"] = False
 
-            time.sleep(0.01)
+            st1 = os.stat(target1)
             with open(target1, "a", encoding="utf-8") as f:
                 f.write("\n# modified preferences")
+            os.utime(target1, ns=(st1.st_atime_ns, st1.st_mtime_ns + 1_000_000_000))
             pref_invalidated = not apply_patches.is_patch_cache_valid()
             if pref_invalidated:
                 print("  [PASS] Modifying preferences.py immediately INVALIDATES cache")
@@ -387,9 +405,10 @@ def run_m2_adversarial_stress():
 
             apply_patches.save_patch_cache()
 
-            time.sleep(0.01)
+            st2 = os.stat(target2)
             with open(target2, "a", encoding="utf-8") as f:
                 f.write("\n# modified webadapter")
+            os.utime(target2, ns=(st2.st_atime_ns, st2.st_mtime_ns + 1_000_000_000))
             web_invalidated = not apply_patches.is_patch_cache_valid()
             if web_invalidated:
                 print("  [PASS] Modifying webadapter.py immediately INVALIDATES cache")

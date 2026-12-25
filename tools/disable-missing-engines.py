@@ -124,10 +124,10 @@ def parse_engines_fallback(yaml_content):
         indent = len(line) - len(line.lstrip(" \t"))
 
         if not in_engines:
-            m = re.match(r"^([ \t]*)engines\s*:", line)
+            m = re.match(r"^engines\s*:(?:[ \t]*(?:#[^\r\n]*)?)?$", line)
             if m:
                 in_engines = True
-                engines_indent = len(m.group(1))
+                engines_indent = 0
             continue
 
         # If indent is <= engines_indent and not a list item, engines section ended
@@ -192,7 +192,8 @@ def extract_engines(yaml_content):
         try:
             config = yaml.safe_load(yaml_content)
             if config and isinstance(config, dict) and "engines" in config:
-                return config.get("engines") or []
+                engines_val = config.get("engines")
+                return engines_val if isinstance(engines_val, list) else []
         except yaml.YAMLError, ValueError, TypeError, AttributeError:
             pass
     return parse_engines_fallback(yaml_content)
@@ -378,7 +379,7 @@ def process_file(settings_path, engines_dir):
         engine_mod = engine_entry.get("engine", name)
 
         # Skip template or complex dynamic engines
-        if isinstance(engine_mod, str) and re.match(r"^[a-z0-9_.-]+$", engine_mod):
+        if isinstance(engine_mod, str) and re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", engine_mod):
             parts = engine_mod.split(".")
             mod_file = os.path.join(engines_dir, *parts) + ".py"
             pkg_init = os.path.join(engines_dir, *parts, "__init__.py")

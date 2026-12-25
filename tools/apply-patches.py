@@ -95,6 +95,7 @@ class PatchTransaction:
         self.backup_dir = backup_dir
         self.originals: dict[str, str] = {}  # file_path -> original content
         self.persisted_paths: list[str] = []
+        self.rollback_errors: int = 0
 
     def record_original(self, file_path: str, content: str) -> None:
         """Store original file content in memory and persist on disk if needed."""
@@ -103,14 +104,28 @@ class PatchTransaction:
             self.originals[norm_path] = content
 
     def persist_backups(self) -> None:
-        """Persist memory backups to disk for CLI rollback support."""
+        """Persist memory backups to disk for CLI rollback support (refreshes on new upstream commit)."""
         if not self.originals:
             return
         try:
             os.makedirs(self.backup_dir, exist_ok=True)
             manifest_file = os.path.join(self.backup_dir, "manifest.json")
+            meta_file = os.path.join(self.backup_dir, "meta.json")
+            current_commit = get_upstream_version_info().get("resolved_commit", "")
+            same_commit = True
+            if current_commit and os.path.exists(meta_file):
+                try:
+                    with open(meta_file, "r", encoding="utf-8") as mtf:
+                        prev_meta = json.load(mtf)
+                    if isinstance(prev_meta, dict) and prev_meta.get("resolved_commit") not in ("", current_commit):
+                        same_commit = False
+                except OSError, json.JSONDecodeError:
+                    pass
+            if not same_commit:
+                shutil.rmtree(self.backup_dir, ignore_errors=True)
+                os.makedirs(self.backup_dir, exist_ok=True)
             manifest: dict[str, str] = {}
-            if os.path.exists(manifest_file):
+            if same_commit and os.path.exists(manifest_file):
                 try:
                     with open(manifest_file, "r", encoding="utf-8") as mf:
                         loaded = json.load(mf)
@@ -124,23 +139,31 @@ class PatchTransaction:
                 norm_bak_dir = os.path.normcase(os.path.realpath(self.backup_dir))
                 existing_bak = manifest.get(path)
                 if (
-                    isinstance(existing_bak, str)
+                    same_commit
+                    and isinstance(existing_bak, str)
                     and os.path.normcase(os.path.realpath(existing_bak)).startswith(norm_bak_dir + os.sep)
                     and os.path.exists(existing_bak)
                 ):
                     backup_file = existing_bak
                 else:
                     backup_file = os.path.join(self.backup_dir, f"{safe_rel}_{path_hash}.bak")
-                    if not os.path.exists(backup_file):
-                        _atomic_write(backup_file, content, encoding="utf-8", newline="\n")
+                    if not same_commit or not os.path.exists(backup_file):
+                        _atomic_write(backup_file, content, encoding="utf-8", newline="")
                 manifest[path] = backup_file
             _atomic_write(manifest_file, json.dumps(manifest, indent=2), encoding="utf-8", newline="\n")
+            _atomic_write(
+                meta_file,
+                json.dumps({"resolved_commit": current_commit}, indent=2),
+                encoding="utf-8",
+                newline="\n",
+            )
         except OSError as exc:
             logger.warning(f"Could not persist rollback backups: {exc}")
 
     def rollback(self) -> list[str]:
         """Roll back all modified files to their original state."""
         restored = []
+        self.rollback_errors = 0
         norm_repo = os.path.realpath(REPO_ROOT)
         norm_sp = os.path.realpath(SITE_PACKAGES)
         norm_bak_dir = os.path.realpath(self.backup_dir)
@@ -153,9 +176,10 @@ class PatchTransaction:
         if self.originals:
             for path, content in self.originals.items():
                 try:
-                    _atomic_write(path, content, encoding="utf-8", newline="\n")
+                    _atomic_write(path, content, encoding="utf-8", newline="")
                     restored.append(path)
                 except OSError as exc:
+                    self.rollback_errors += 1
                     logger.error(f"Failed to restore {path} from memory backup: {exc}")
             return restored
 
@@ -166,6 +190,7 @@ class PatchTransaction:
                 with open(manifest_file, "r", encoding="utf-8") as f:
                     manifest = json.load(f)
                 if not isinstance(manifest, dict):
+                    self.rollback_errors += 1
                     return restored
                 for orig_path, bak_path in manifest.items():
                     if not isinstance(orig_path, str) or not isinstance(bak_path, str):
@@ -176,18 +201,24 @@ class PatchTransaction:
                     c_bak = os.path.normcase(norm_bak)
 
                     if not c_orig.startswith((c_repo + os.sep, c_sp + os.sep)):
+                        self.rollback_errors += 1
                         logger.error("Security violation: rollback target %s outside permitted boundaries", orig_path)
                         continue
                     if not c_bak.startswith(c_bak_dir + os.sep):
+                        self.rollback_errors += 1
                         logger.error("Security violation: backup file %s outside backup directory", bak_path)
                         continue
 
                     if os.path.exists(norm_bak):
-                        with open(norm_bak, "r", encoding="utf-8") as f:
+                        with open(norm_bak, "r", encoding="utf-8", newline="") as f:
                             content = f.read()
-                        _atomic_write(norm_orig, content, encoding="utf-8", newline="\n")
+                        _atomic_write(norm_orig, content, encoding="utf-8", newline="")
                         restored.append(norm_orig)
+                    else:
+                        self.rollback_errors += 1
+                        logger.error("Backup file missing for %s: %s", orig_path, bak_path)
             except (OSError, json.JSONDecodeError) as exc:
+                self.rollback_errors += 1
                 logger.error(f"Failed to restore from disk backups: {exc}")
         return restored
 
@@ -304,7 +335,8 @@ def _compute_fingerprints() -> dict[str, dict[str, int]]:
     engines_dir = os.path.join(SITE_PACKAGES, "searx", "engines")
     if os.path.isdir(engines_dir):
         try:
-            entries = sorted(e.name for e in os.scandir(engines_dir) if e.name.endswith(".py") or e.is_dir())
+            with os.scandir(engines_dir) as it:
+                entries = sorted(e.name for e in it if e.name.endswith(".py") or e.is_dir())
             dir_st = os.stat(engines_dir)
             fp[_safe_relpath(engines_dir, REPO_ROOT)] = {
                 "mtime_ns": dir_st.st_mtime_ns,
@@ -481,8 +513,10 @@ def update_file(
         )
 
     try:
-        with open(file_path, "r", encoding="utf-8-sig") as f:
-            content = f.read()
+        with open(file_path, "rb") as raw_f:
+            raw_bytes = raw_f.read()
+        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+        content = raw_bytes.decode("utf-8-sig")
     except Exception as exc:
         err = f"Could not read {file_path} for {description}: {exc}"
         if raise_on_failure:
@@ -596,7 +630,10 @@ def update_file(
             # Record original content in transaction for safe rollback before modifying
             if transaction is not None:
                 transaction.record_original(file_path, content)
-            _atomic_write(file_path, result, encoding="utf-8", newline="\n")
+            orig_nl = "\r\n" if "\r\n" in content else "\n"
+            out_encoding = "utf-8-sig" if has_bom else "utf-8"
+            out_content = result.replace("\n", "\r\n") if orig_nl == "\r\n" else result
+            _atomic_write(file_path, out_content, encoding=out_encoding, newline="")
             logger.info(f"Patched: {description}")
         else:
             logger.info(f"[DRY-RUN] Would patch: {description}")
@@ -624,10 +661,22 @@ def patch_valkeydb(content, path):
     if "pwd" not in content:
         return "ALREADY_APPLIED"
 
-    # 1. Wrap Unix-only `import pwd` in try/except
+    # 1. Wrap Unix-only `import pwd` / `from pwd import ...` in try/except
+    def _wrap_pwd_import(m: re.Match[str]) -> str:
+        line = m.group(0)
+        if line.startswith("from pwd import "):
+            names = [
+                part.split(" as ")[-1].strip()
+                for part in line[len("from pwd import ") :].split(",")
+                if part.strip() and part.strip() != "*"
+            ]
+            fallback = "\n".join(f"    {n} = None" for n in names) or "    pass"
+            return f"try:\n    {line}  # Unix only\nexcept ImportError:\n{fallback}"
+        return "try:\n    import pwd  # Unix only\nexcept ImportError:\n    pwd = None"
+
     content = re.sub(
         r"^(?:import pwd\b|from pwd import\b.*)$",
-        "try:\n    import pwd  # Unix only\nexcept ImportError:\n    pwd = None",
+        _wrap_pwd_import,
         content,
         flags=re.MULTILINE,
     )
@@ -664,7 +713,7 @@ def _windows_safe_current_user():
         try:
             _pw = pwd.getpwuid(os.getuid())
             return _pw.pw_name, _pw.pw_uid
-        except Exception:
+        except (KeyError, OSError):
             pass
     # Windows fallback
     username = (
@@ -702,9 +751,6 @@ def _windows_safe_current_user():
 
 # --- Patch 2: settings_defaults.py (register json_lite output format) ---
 def patch_settings_defaults(content, path):
-    if "'json_lite'" in content or '"json_lite"' in content:
-        return "ALREADY_APPLIED"
-
     # Match list [...] or tuple (...) separately with optional type annotations
     match = re.search(
         r"(?ms)(?P<prefix>OUTPUT_FORMATS(?:\s*:\s*[^=]+)?\s*=\s*)(?:\[(?P<list_body>.*?)\]|\((?P<tuple_body>.*?)\))",
@@ -718,7 +764,7 @@ def patch_settings_defaults(content, path):
     body = match.group("list_body") if is_list else match.group("tuple_body")
     closing = "]" if is_list else ")"
 
-    if re.search(r"(?m)^\s*['\"]json_lite['\"]\s*,?\s*$", body):
+    if re.search(r"['\"]json_lite['\"]", body):
         return "ALREADY_APPLIED"
 
     if re.search(r"(?m)^\s*['\"]json['\"]\s*,?\s*$", body):
@@ -741,26 +787,30 @@ def patch_settings_defaults(content, path):
 
 # --- Patch 3: webutils.py (add get_json_lite_response, optimised & hardened) ---
 def patch_webutils(content, path):
+    # Inspect markers strictly inside def get_json_lite_response(...) so symbols
+    # present in get_translated_errors/get_json_response never cause false ALREADY_APPLIED.
+    fn_match = re.search(r"(?ms)^def get_json_lite_response\b.*?(?=\n(?:def |class |\Z)|\Z)", content)
+    fn_body = fn_match.group(0) if fn_match else ""
     if (
-        "def get_json_lite_response" in content
-        and "'score': _clean_score(d.get('score', 0))" in content
-        and "isinstance(v, bool)" in content
-        and "OverflowError" in content
-        and "_get_box" in content
-        and "_format_source" in content
-        and ("hasattr(pub, 'isoformat')" in content or "sq, rc" in content)
-        and ("ensure_ascii=False" in content or "def get_themes" not in content)
-        and "d.get('title') or ''" in content
-        and ("unresponsive_engines" in content or "def get_themes" not in content)
+        fn_body
+        and "'score': _clean_score(d.get('score', 0))" in fn_body
+        and "isinstance(v, bool)" in fn_body
+        and "OverflowError" in fn_body
+        and "_get_box" in fn_body
+        and "_format_source" in fn_body
+        and ("hasattr(pub, 'isoformat')" in fn_body or "sq, rc" in fn_body)
+        and ("ensure_ascii=False" in fn_body or "def get_themes" not in content)
+        and "d.get('title') or ''" in fn_body
+        and ("unresponsive_engines" in fn_body or "def get_themes" not in content)
     ):
         return "ALREADY_APPLIED"
     # Also support mock canonical form in existing unit tests
     if (
-        "def get_json_lite_response" in content
-        and "'score': d.get('score', 0)" in content
-        and "_get_box" in content
-        and "_format_source" in content
-        and "sq, rc" in content
+        fn_body
+        and "'score': d.get('score', 0)" in fn_body
+        and "_get_box" in fn_body
+        and "_format_source" in fn_body
+        and "sq, rc" in fn_body
         and "def get_themes" not in content
     ):
         return "ALREADY_APPLIED"
@@ -890,15 +940,15 @@ def get_json_lite_response(sq: "SearchQuery", rc: "ResultContainer") -> str:
                 [str(u[0]), str(u[1])] if isinstance(u, (tuple, list)) and len(u) >= 2 else [str(u), 'error']
                 for u in sorted(_unresp, key=lambda x: str(x[0]) if isinstance(x, (tuple, list)) and x else str(x))
             ]
-        except Exception:
-            pass
+        except Exception as _ue_exc:
+            logger.debug('unresponsive_engines serialization failed: %s', _ue_exc)
     return json.dumps(data, cls=JSONEncoder, ensure_ascii=False, default=str)
 '''
 
     # If old version exists, remove it first
     if "def get_json_lite_response" in content:
         content = re.sub(
-            r"(?s)\n+def get_json_lite_response.*?return json\.dumps\(data, cls=JSONEncoder.*?\)\n+", "\n", content
+            r"(?s)\n*def get_json_lite_response.*?return json\.dumps\(data, cls=JSONEncoder.*?\)\n*", "\n", content
         )
 
     # Insert before get_themes while preserving a single blank-line boundary.
@@ -923,11 +973,6 @@ def get_json_lite_response(sq: "SearchQuery", rc: "ResultContainer") -> str:
 
 # --- Patch 3b: webutils.py (normalize Windows paths used in URL lookups) ---
 def patch_webutils_windows_paths(content, path):
-    # Pure replace() rewrite: unchanged output == anchors already normalized.
-    # ``setattr`` is required here: ruff B010 asks for a plain attribute
-    # assignment, but the type checker rejects setting an undeclared attribute
-    # on a function object. ``setattr`` with a dynamic target satisfies both.
-    setattr(patch_webutils_windows_paths, "_noop_when_unchanged", True)  # noqa: B010
     required = (
         "file_list.append(str(f.relative_to(static_path)).replace(os.sep, '/'))",
         "result_templates.add(f.replace(os.sep, '/'))",
@@ -1324,7 +1369,7 @@ def patch_webapp_scrape_route(content, path):
         "Fetched response exceeds size limit",
         "Blocked invalid scheme",
         "Redirect without Location header",
-        "verify_ssl = os.environ.get('SEARXNG_SCRAPE_VERIFY_SSL', 'true').lower() in ('true', '1', 'yes')",  # default should be true
+        "verify_ssl = _raw_verify_ssl not in ('false', '0', 'no', 'off')",  # fail-closed default
         "max_keepalive_connections=0",
         "_searxng_original_getaddrinfo",
         "v19-bulletproof-scrape-fix",
@@ -1342,6 +1387,7 @@ def patch_webapp_scrape_route(content, path):
         "import re",
         "import html",
         "import httpx",
+        "import zlib",
         "import idna",
         "import time",
         "trust_env=False",
@@ -1351,7 +1397,7 @@ def patch_webapp_scrape_route(content, path):
         "ip_direct = ipaddress.ip_address(host_clean)",
         "s6to4 = getattr(ip, 'sixtofour', None)",
         "max_duration=15.0",
-        "Invalid port: 0",
+        "Invalid port:",
         "Port mismatch for pinned host",
         "URLs with embedded credentials or backslashes are not allowed",
         "except _ScrapeBlockedError:",
@@ -1362,7 +1408,8 @@ def patch_webapp_scrape_route(content, path):
         "_hop_timeout",
         "isascii",
         "return True  # fail-closed on DNS resolution failure",
-        "v24-retry429-scrape-fix",
+        "v25-hardened-scrape-fix",
+        "v26-decomp-bomb-fix",
     ]
     if all(anchor in content for anchor in required_anchors) and (
         "def pinned_dns(" not in content or "prev_pin = getattr(_thread_local_dns, 'pin', None)" in content
@@ -1524,16 +1571,62 @@ def _read_scrape_response(response, max_duration=15.0):
         if cl_str.isascii() and cl_str.isdigit() and (len(cl_str) > 15 or int(cl_str) > _SCRAPE_MAX_RESPONSE_BYTES):
             raise _ScrapeResponseTooLargeError()
 
+    # v26-decomp-bomb-fix
+    import zlib as _zlib_mod
     start_time = time.monotonic()
     chunks = []
     total = 0
-    for chunk in response.iter_bytes():
-        if time.monotonic() - start_time > max_duration:
-            raise httpx.TimeoutException('Response read stream timed out')
-        total += len(chunk)
+    raw_total = 0
+    content_enc = (response.headers.get('content-encoding') or '').strip().lower()
+    decomp = None
+    if content_enc == 'gzip':
+        decomp = _zlib_mod.decompressobj(16 + _zlib_mod.MAX_WBITS)
+    elif content_enc == 'deflate':
+        decomp = _zlib_mod.decompressobj(_zlib_mod.MAX_WBITS)
+    if decomp is not None and hasattr(response, 'iter_raw'):
+        for raw_chunk in response.iter_raw():
+            if time.monotonic() - start_time > max_duration:
+                raise httpx.TimeoutException('Response read stream timed out')
+            raw_total += len(raw_chunk)
+            if raw_total > _SCRAPE_MAX_RESPONSE_BYTES:
+                raise _ScrapeResponseTooLargeError()
+            rem = (_SCRAPE_MAX_RESPONSE_BYTES - total) + 1
+            try:
+                out_chunk = decomp.decompress(raw_chunk, rem)
+            except _zlib_mod.error:
+                if content_enc == 'deflate' and total == 0:
+                    decomp = _zlib_mod.decompressobj(-_zlib_mod.MAX_WBITS)
+                    out_chunk = decomp.decompress(raw_chunk, rem)
+                else:
+                    raise
+            total += len(out_chunk)
+            if total > _SCRAPE_MAX_RESPONSE_BYTES or decomp.unconsumed_tail:
+                raise _ScrapeResponseTooLargeError()
+            if out_chunk:
+                chunks.append(out_chunk)
+        rem_flush = (_SCRAPE_MAX_RESPONSE_BYTES - total) + 1
+        tail = decomp.flush(rem_flush)
+        total += len(tail)
         if total > _SCRAPE_MAX_RESPONSE_BYTES:
             raise _ScrapeResponseTooLargeError()
-        chunks.append(chunk)
+        if tail:
+            chunks.append(tail)
+    elif hasattr(response, 'iter_raw') and content_enc in ('', 'identity'):
+        for chunk in response.iter_raw():
+            if time.monotonic() - start_time > max_duration:
+                raise httpx.TimeoutException('Response read stream timed out')
+            total += len(chunk)
+            if total > _SCRAPE_MAX_RESPONSE_BYTES:
+                raise _ScrapeResponseTooLargeError()
+            chunks.append(chunk)
+    else:
+        for chunk in response.iter_bytes():
+            if time.monotonic() - start_time > max_duration:
+                raise httpx.TimeoutException('Response read stream timed out')
+            total += len(chunk)
+            if total > _SCRAPE_MAX_RESPONSE_BYTES:
+                raise _ScrapeResponseTooLargeError()
+            chunks.append(chunk)
 
     body = b''.join(chunks)
     encoding = response.encoding or 'utf-8'
@@ -1547,6 +1640,20 @@ _scrape_client = None
 _scrape_clients = {}
 _scrape_client_lock = threading.Lock()
 _scrape_client_verify_ssl = None
+
+
+def _close_scrape_clients() -> None:
+    with _scrape_client_lock:
+        for _c in list(_scrape_clients.values()):
+            try:
+                _c.close()
+            except Exception:
+                pass
+        _scrape_clients.clear()
+
+
+import atexit as _sxng_scrape_atexit
+_sxng_scrape_atexit.register(_close_scrape_clients)
 _thread_local_dns = threading.local()
 if not hasattr(socket, '_searxng_original_getaddrinfo'):
     socket._searxng_original_getaddrinfo = socket.getaddrinfo
@@ -1993,7 +2100,7 @@ def scrape():
             # Accessing .port validates malformed or out-of-range ports.
             p = parsed_url.port
             if p is not None and (p == 0 or p > 65535):
-                raise _ScrapeBlockedError('Invalid port: 0')
+                raise _ScrapeBlockedError(f'Invalid port: {p}')
         except _ScrapeBlockedError:
             raise
         except ValueError as exc:
@@ -2009,7 +2116,8 @@ def scrape():
 
     def _fetch_scrape_url(request_url):
         global _scrape_client, _scrape_client_verify_ssl
-        verify_ssl = os.environ.get('SEARXNG_SCRAPE_VERIFY_SSL', 'true').lower() in ('true', '1', 'yes')
+        _raw_verify_ssl = os.environ.get('SEARXNG_SCRAPE_VERIFY_SSL', 'true').strip().lower()
+        verify_ssl = _raw_verify_ssl not in ('false', '0', 'no', 'off')
         ua = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36')
 
@@ -2165,7 +2273,8 @@ def scrape():
         _redirect_deadline = time.monotonic() + _redirect_budget
         current_url = request_url
         _retried_429 = False
-        for _ in range(5):
+        _redirect_count = 0
+        while _redirect_count < 5:
             if time.monotonic() >= _redirect_deadline:
                 raise httpx.TimeoutException('Scrape redirect deadline exceeded')
 
@@ -2192,7 +2301,7 @@ def scrape():
             )
 
             # Use thread-safe DNS Pinning context manager
-            # v24-retry429-scrape-fix
+            # v25-hardened-scrape-fix
             _retry_wait = None
             with pinned_dns(original_host, safe_ips, port):
                 # current_url was rebuilt with the normalized host, so the
@@ -2205,6 +2314,17 @@ def scrape():
                         _ra_sec = None
                         if _ra_raw.isascii() and _ra_raw.isdigit() and len(_ra_raw) <= 6:
                             _ra_sec = float(_ra_raw)
+                        elif _ra_raw:
+                            try:
+                                import datetime as _dt_ra
+                                import email.utils as _eu_ra
+                                _parsed_ra = _eu_ra.parsedate_to_datetime(_ra_raw)
+                                if _parsed_ra is not None:
+                                    if _parsed_ra.tzinfo is None:
+                                        _parsed_ra = _parsed_ra.replace(tzinfo=_dt_ra.timezone.utc)
+                                    _ra_sec = max(0.0, (_parsed_ra - _dt_ra.datetime.now(_dt_ra.timezone.utc)).total_seconds())
+                            except (ValueError, TypeError, OverflowError):
+                                _ra_sec = None
                         elif not _ra_raw:
                             _ra_sec = 0.6
                         _rem_after = _redirect_deadline - time.monotonic()
@@ -2213,7 +2333,9 @@ def scrape():
                     if _retry_wait is None:
                         if response.status_code not in (301, 302, 303, 307, 308):
                             response.raise_for_status()
-                            remaining_dur = max(0.1, _redirect_deadline - time.monotonic())
+                            remaining_dur = _redirect_deadline - time.monotonic()
+                            if remaining_dur <= 0:
+                                raise httpx.TimeoutException('Scrape redirect deadline exceeded')
                             return _read_scrape_response(response, max_duration=remaining_dur)
 
                         location = response.headers.get('location')
@@ -2223,6 +2345,7 @@ def scrape():
                             current_url = urllib.parse.urljoin(safe_url, location.strip())
                         except ValueError as exc:
                             raise _ScrapeBlockedError(f'Invalid redirect URL: {exc}') from exc
+                        _redirect_count += 1
             if _retry_wait is not None:
                 _retried_429 = True
                 time.sleep(_retry_wait)
@@ -2361,24 +2484,32 @@ def patch_engines_fast_load(content: str, path: str) -> str:
         "            )"
     )
     if (
-        "sxng-fast-engine-load-v1" in content
+        "sxng-fast-engine-load-v2" in content
         and old_log_fmt not in content
         and "engine_data.get('categories', [])" not in content
     ):
         return "ALREADY_APPLIED"
 
     fast_load_code = (
-        "    # sxng-fast-engine-load-v1: skip inactive or unavailable onion engines before import\n"
+        "    # sxng-fast-engine-load-v2: skip inactive or unavailable onion engines before import\n"
         "    if engine_data.get('inactive') is True:\n"
         "        return None\n"
         "    _using_tor = settings['outgoing'].get('using_tor_proxy') or engine_data.get('using_tor_proxy', False)\n"
-        "    if not _using_tor and (\n"
-        "        'onions' in (engine_data.get('categories') or ()) or module_name in ('ahmia', 'torch')\n"
-        "    ):\n"
+        "    _raw_cats = engine_data.get('categories') or ()\n"
+        "    _norm_cats = [c.strip() for c in _raw_cats.split(',')] if isinstance(_raw_cats, str) else list(_raw_cats)\n"
+        "    if not _using_tor and ('onions' in _norm_cats or module_name in ('ahmia', 'torch')):\n"
         "        return None\n"
     )
 
-    if "sxng-fast-engine-load-v1" not in content:
+    if "sxng-fast-engine-load-v1" in content:
+        content = re.sub(
+            r"    # sxng-fast-engine-load-v1:.*?\n    if not _using_tor and \(\n.*?\n    \):\n        return None\n",
+            fast_load_code,
+            content,
+            count=1,
+            flags=re.DOTALL,
+        )
+    elif "sxng-fast-engine-load-v2" not in content:
         target = "    try:\n        engine = load_module(module_name + '.py', ENGINE_DIR)"
         if target in content:
             content = content.replace(target, fast_load_code + target, 1)
@@ -2416,14 +2547,17 @@ def patch_processors_init(content, path):
 
 # --- Patch 8: engines/google.py (fix CAPTCHA false positives) ---
 def patch_google_captcha(content, path):
-    # replace() rewrite; unchanged means upstream no longer has the old block
-    # (either fixed upstream or already patched). Nothing left to do.
-    setattr(patch_google_captcha, "_noop_when_unchanged", True)  # noqa: B010
     if 'loc = (resp.headers.get("Location")' in content and (
         "_exc.response = resp" in content
         or not re.search(r"raise\s+SearxEngine(?:Captcha|AccessDenied|TooManyRequests)Exception\s*\(", content)
     ):
         return "ALREADY_APPLIED"
+    old_detect = '    sorry = resp.url.host == "sorry.google.com" or resp.url.path.startswith("/sorry") or resp.status_code == 302\n'
+    new_detect = (
+        '    loc = (resp.headers.get("Location") or resp.headers.get("location") or "")\n'
+        '    _is_sorry_302 = resp.status_code == 302 and ("/sorry" in loc or "sorry.google.com" in loc or not loc)\n'
+        '    sorry = resp.url.host == "sorry.google.com" or resp.url.path.startswith("/sorry") or _is_sorry_302\n'
+    )
     old = (
         "    if resp.status_code == 302:\n"
         "        raise SearxEngineCaptchaException()\n"
@@ -2440,8 +2574,15 @@ def patch_google_captcha(content, path):
         '    if len(resp.text) < 2000 and "/sorry/" in resp.text:\n'
         "        raise SearxEngineCaptchaException()"
     )
-    if old in content:
-        content = content.replace(old, new)
+    if old_detect in content:
+        content = content.replace(old_detect, new_detect, 1)
+    elif old in content:
+        content = content.replace(old, new, 1)
+    elif "def detect_google_sorry(" in content and "resp.status_code == 302" in content:
+        return content
+    else:
+        content, attached = _attach_response_to_raises(content)
+        return content if attached else "ALREADY_APPLIED"
     content, _ = _attach_response_to_raises(content)
     return content
 
@@ -2533,6 +2674,9 @@ def patch_online_captcha(content, path):
         and "utcnow" not in content
         and ("_ENGINE_SEMAPHORES" in content or "class OnlineProcessor" not in content)
         and ("_progressive_429_suspend" in content or "class OnlineProcessor" not in content)
+        and ("if base <= 0:\n        return 0" in content or "class OnlineProcessor" not in content)
+        and ("if not _acquired:" in content or "class OnlineProcessor" not in content)
+        and ("with self.suspended_status.lock:" in content or "class OnlineProcessor" not in content)
     ):
         return "ALREADY_APPLIED"
 
@@ -2640,6 +2784,8 @@ def patch_online_captcha(content, path):
             "\n"
             "def _progressive_429_suspend(configured: int | None, continuous_errors: int) -> int:\n"
             "    base = int(configured) if configured is not None else 600\n"
+            "    if base <= 0:\n"
+            "        return 0\n"
             "    if continuous_errors <= 0:\n"
             "        return _jitter_suspend_seconds(min(base, 60))\n"
             "    if continuous_errors == 1:\n"
@@ -2654,19 +2800,20 @@ def patch_online_captcha(content, path):
         old_basic_call = "            search_results = self._search_basic(query, params)\n"
         new_basic_call = (
             "            _eng_sem = _get_engine_semaphore(self.engine.name)\n"
-            "            _acquired = _eng_sem.acquire(timeout=max(0.1, min(2.0, timeout_limit)))\n"
+            "            _sem_wait = max(0.1, min(2.0, timeout_limit)) if isinstance(timeout_limit, (int, float)) and not isinstance(timeout_limit, bool) and timeout_limit > 0 else 1.0\n"
+            "            _acquired = _eng_sem.acquire(timeout=_sem_wait)\n"
+            "            if not _acquired:\n"
+            "                raise Timeout('Engine concurrency slot timed out')\n"
             "            try:\n"
-            "                if _acquired:\n"
-            "                    _now_t = _sxng_time.monotonic()\n"
-            "                    with _ENGINE_SEM_LOCK:\n"
-            "                        _prev_t = _ENGINE_LAST_REQ.get(self.engine.name, 0.0)\n"
-            "                        _ENGINE_LAST_REQ[self.engine.name] = _now_t\n"
-            "                    if (_now_t - _prev_t) < 0.12:\n"
-            "                        _sxng_time.sleep(_sxng_random.uniform(0.08, 0.16))\n"
+            "                _now_t = _sxng_time.monotonic()\n"
+            "                with _ENGINE_SEM_LOCK:\n"
+            "                    _prev_t = _ENGINE_LAST_REQ.get(self.engine.name, 0.0)\n"
+            "                    _ENGINE_LAST_REQ[self.engine.name] = _now_t\n"
+            "                if (_now_t - _prev_t) < 0.12:\n"
+            "                    _sxng_time.sleep(_sxng_random.uniform(0.08, 0.16))\n"
             "                search_results = self._search_basic(query, params)\n"
             "            finally:\n"
-            "                if _acquired:\n"
-            "                    _eng_sem.release()\n"
+            "                _eng_sem.release()\n"
         )
         if old_basic_call in content:
             content = content.replace(old_basic_call, new_basic_call, 1)
@@ -2733,7 +2880,57 @@ def patch_online_captcha(content, path):
                 content = pattern.sub(new_split, content, count=1)
 
     # Upgrade 429 & 403 handlers on real OnlineProcessor to use jittered Retry-After & progressive 429 suspension
+    # Upgrade existing online_captcha v1 installations cleanly
     if "_progressive_429_suspend" in content:
+        content = content.replace(
+            "def _progressive_429_suspend(configured: int | None, continuous_errors: int) -> int:\n"
+            "    base = int(configured) if configured is not None else 600\n"
+            "    if continuous_errors <= 0:\n",
+            "def _progressive_429_suspend(configured: int | None, continuous_errors: int) -> int:\n"
+            "    base = int(configured) if configured is not None else 600\n"
+            "    if base <= 0:\n"
+            "        return 0\n"
+            "    if continuous_errors <= 0:\n",
+            1,
+        )
+        content = content.replace(
+            "            _eng_sem = _get_engine_semaphore(self.engine.name)\n"
+            "            _acquired = _eng_sem.acquire(timeout=max(0.1, min(2.0, timeout_limit)))\n"
+            "            try:\n"
+            "                if _acquired:\n"
+            "                    _now_t = _sxng_time.monotonic()\n"
+            "                    with _ENGINE_SEM_LOCK:\n"
+            "                        _prev_t = _ENGINE_LAST_REQ.get(self.engine.name, 0.0)\n"
+            "                        _ENGINE_LAST_REQ[self.engine.name] = _now_t\n"
+            "                    if (_now_t - _prev_t) < 0.12:\n"
+            "                        _sxng_time.sleep(_sxng_random.uniform(0.08, 0.16))\n"
+            "                search_results = self._search_basic(query, params)\n"
+            "            finally:\n"
+            "                if _acquired:\n"
+            "                    _eng_sem.release()\n",
+            "            _eng_sem = _get_engine_semaphore(self.engine.name)\n"
+            "            _sem_wait = max(0.1, min(2.0, timeout_limit)) if isinstance(timeout_limit, (int, float)) and not isinstance(timeout_limit, bool) and timeout_limit > 0 else 1.0\n"
+            "            _acquired = _eng_sem.acquire(timeout=_sem_wait)\n"
+            "            if not _acquired:\n"
+            "                raise Timeout('Engine concurrency slot timed out')\n"
+            "            try:\n"
+            "                _now_t = _sxng_time.monotonic()\n"
+            "                with _ENGINE_SEM_LOCK:\n"
+            "                    _prev_t = _ENGINE_LAST_REQ.get(self.engine.name, 0.0)\n"
+            "                    _ENGINE_LAST_REQ[self.engine.name] = _now_t\n"
+            "                if (_now_t - _prev_t) < 0.12:\n"
+            "                    _sxng_time.sleep(_sxng_random.uniform(0.08, 0.16))\n"
+            "                search_results = self._search_basic(query, params)\n"
+            "            finally:\n"
+            "                _eng_sem.release()\n",
+            1,
+        )
+        content = content.replace(
+            "                _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n",
+            "                with self.suspended_status.lock:\n"
+            "                    _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n",
+            1,
+        )
         old_429_handler = (
             "        except SearxEngineTooManyRequestsException as e:\n"
             "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
@@ -2749,7 +2946,8 @@ def patch_online_captcha(content, path):
             "                _jit = _jitter_suspend_seconds(retry_after)\n"
             "                e.suspended_time = _jit if e.suspended_time is None else min(e.suspended_time, _jit)\n"
             "            else:\n"
-            "                _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n"
+            "                with self.suspended_status.lock:\n"
+            "                    _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n"
             "                e.suspended_time = _progressive_429_suspend(e.suspended_time, _cont)\n"
             "            self.handle_exception(result_container, e, suspend=True)\n"
             "            self.logger.warning('429 %s suspended for %ss: %s', self.engine.name, e.suspended_time, e.message)\n"
@@ -3047,13 +3245,23 @@ def patch_simple_index_ai_webui(content, path):
     )
 
     if 'class="sxng-ai-home-bar"' in patched:
-        patched = re.sub(
-            r'\s*<div class="sxng-ai-home-bar"[^>]*>.*?</div>',
-            "\n" + new_home_bar,
-            patched,
-            count=1,
-            flags=re.DOTALL,
-        )
+        marker_start = patched.find('<div class="sxng-ai-home-bar"')
+        if marker_start != -1:
+            line_start = patched.rfind("\n", 0, marker_start)
+            replace_from = line_start if line_start != -1 else marker_start
+            depth = 0
+            scan = marker_start
+            replace_to = -1
+            for tag_m in re.finditer(r"<(/?)div\b[^>]*>", patched[scan:], flags=re.IGNORECASE):
+                if tag_m.group(1) == "/":
+                    depth -= 1
+                else:
+                    depth += 1
+                if depth == 0:
+                    replace_to = scan + tag_m.end()
+                    break
+            if replace_to != -1:
+                patched = patched[:replace_from] + "\n" + new_home_bar + patched[replace_to:]
     elif "{% include 'simple/simple_search.html' %}" in patched:
         patched = patched.replace(
             "{% include 'simple/simple_search.html' %}",
@@ -3308,9 +3516,40 @@ def patch_webapp_lightweight_runtime(content: str, path: str) -> str:
 # --- Patch 20: network/network.py (429/503 smart retry, TLS fingerprint rotation & rate pacing) ---
 def patch_network_resilience(content: str, path: str) -> str:
     """Add bounded 429/503 retry with curl_cffi browser profile rotation and cooldown pacing."""
-    marker = "# --- SXNG Network 429 Resilience ---"
+    marker_v1 = "# --- SXNG Network 429 Resilience ---"
+    marker = "# --- SXNG Network 429 Resilience v2 ---"
     if marker in content:
         return "ALREADY_APPLIED"
+    if marker_v1 in content:
+        content = content.replace(marker_v1, marker, 1)
+        content = content.replace(
+            '        if "__cf_chl_jschl_tk__=" in txt or "__cf_chl_captcha_tk__=" in txt:\n            return True\n',
+            '        if "__cf_chl_jschl_tk__=" in txt or "__cf_chl_captcha_tk__=" in txt:\n            return True\n'
+            '        if "/cdn-cgi/challenge-platform/" in txt and "orchestrate/jsch/v1" in txt and "window._cf_chl_enter(" in txt:\n            return True\n',
+            1,
+        )
+        content = content.replace(
+            "                        and _cur_imp != 'none'\n",
+            "                        and _cur_imp not in ('none', '')\n",
+            1,
+        )
+        content = content.replace(
+            "                            _did_429_retry = True\n                            await client.aclose()\n",
+            "                            _did_429_retry = True\n",
+            1,
+        )
+        content = content.replace(
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        if _ra is None or _ra <= 2.5:\n",
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        _req_to = kwargs.get('timeout')\n"
+            "                        _to_ok = True\n"
+            "                        if isinstance(_req_to, (int, float)) and not isinstance(_req_to, bool) and _req_to > 0:\n"
+            "                            _to_ok = (_req_to - (response.elapsed.total_seconds() if getattr(response, 'elapsed', None) is not None else 0.0)) > (float(_ra if _ra is not None else 0.4) + 0.8)\n"
+            "                        if _to_ok and (_ra is None or _ra <= 2.5):\n",
+            1,
+        )
+        return content
 
     helper_block = f"""
 
@@ -3371,6 +3610,8 @@ def _is_hard_challenge_response(response: t.Any) -> bool:
         if '<span class="cf-error-code">1020</span>' in txt or '"https://www.google.com/recaptcha/' in txt:
             return True
         if "__cf_chl_jschl_tk__=" in txt or "__cf_chl_captcha_tk__=" in txt:
+            return True
+        if "/cdn-cgi/challenge-platform/" in txt and "orchestrate/jsch/v1" in txt and "window._cf_chl_enter(" in txt:
             return True
     except Exception:
         pass
@@ -3441,15 +3682,18 @@ def _is_hard_challenge_response(response: t.Any) -> bool:
         "                    _cur_imp = kwargs_clients.get('impersonate')\n"
         "                    if (\n"
         "                        not _did_429_retry\n"
-        "                        and _cur_imp != 'none'\n"
+        "                        and _cur_imp not in ('none', '')\n"
         "                        and len(_IMPERSONATE_POOL) > 1\n"
         "                        and not _is_hard_challenge_response(response)\n"
         "                    ):\n"
         "                        _ra = _parse_short_retry_after(response)\n"
-        "                        if _ra is None or _ra <= 2.5:\n"
+        "                        _req_to = kwargs.get('timeout')\n"
+        "                        _to_ok = True\n"
+        "                        if isinstance(_req_to, (int, float)) and not isinstance(_req_to, bool) and _req_to > 0:\n"
+        "                            _to_ok = (_req_to - (response.elapsed.total_seconds() if getattr(response, 'elapsed', None) is not None else 0.0)) > (float(_ra if _ra is not None else 0.4) + 0.8)\n"
+        "                        if _to_ok and (_ra is None or _ra <= 2.5):\n"
         "                            _wait_s = min(_ra if _ra is not None else 0.4, 2.0) + _sxng_net_random.uniform(0.1, 0.45)\n"
         "                            _did_429_retry = True\n"
-        "                            await client.aclose()\n"
         "                            _alts = [p for p in _IMPERSONATE_POOL if p != (_cur_imp or DEFAULT_IMPERSONATE)]\n"
         "                            kwargs_clients['impersonate'] = _sxng_net_random.choice(_alts)\n"
         "                            self._logger.debug('Retrying %s after %s with profile %s (wait %.2fs)', url, response.status_code, kwargs_clients['impersonate'], _wait_s)\n"
@@ -3479,9 +3723,30 @@ def patch_search_query_attach(content: str, path: str) -> str:
 
 def patch_results_relevance_boost(content: str, path: str) -> str:
     """Apply fast zero-dep query-relevance multiplier [0.82, 1.35] in ResultContainer.close()."""
-    marker = "# --- SXNG Query Relevance Boost ---"
+    marker_v1 = "# --- SXNG Query Relevance Boost ---"
+    marker = "# --- SXNG Query Relevance Boost v2 ---"
     if marker in content:
         return "ALREADY_APPLIED"
+    if marker_v1 in content:
+        content = content.replace(marker_v1, marker, 1)
+        content = content.replace(
+            '    title = _sxng_rel_ud.normalize("NFKC", str(result.get("title") or "")).lower()\n'
+            '    url_raw = _sxng_rel_ud.normalize("NFKC", str(result.get("url") or "")).lower()\n'
+            '    snippet = _sxng_rel_ud.normalize("NFKC", str(result.get("content") or "")).lower()\n',
+            "    def _rf(_n: str) -> t.Any:\n"
+            '        return (result.get(_n) if isinstance(result, dict) else getattr(result, _n, "")) or ""\n'
+            '    title = _sxng_rel_ud.normalize("NFKC", str(_rf("title"))).lower()\n'
+            '    url_raw = _sxng_rel_ud.normalize("NFKC", str(_rf("url"))).lower()\n'
+            '    snippet = _sxng_rel_ud.normalize("NFKC", str(_rf("content"))).lower()\n',
+            1,
+        )
+        content = content.replace(
+            "                except Exception:\n                    pass\n",
+            "                except Exception as _rel_exc:\n"
+            "                    log.debug('relevance boost failed: %s', _rel_exc)\n",
+            1,
+        )
+        return content
 
     helper = f"""
 
@@ -3526,9 +3791,12 @@ def _compute_result_relevance_multiplier(query: str, result: t.Any) -> float:
     q_tokens = _sxng_rel_tokens(q_norm)
     if not q_tokens:
         return 1.0
-    title = _sxng_rel_ud.normalize("NFKC", str(result.get("title") or "")).lower()
-    url_raw = _sxng_rel_ud.normalize("NFKC", str(result.get("url") or "")).lower()
-    snippet = _sxng_rel_ud.normalize("NFKC", str(result.get("content") or "")).lower()
+    def _rf(_n: str) -> t.Any:
+        return (result.get(_n) if isinstance(result, dict) else getattr(result, _n, "")) or ""
+
+    title = _sxng_rel_ud.normalize("NFKC", str(_rf("title"))).lower()
+    url_raw = _sxng_rel_ud.normalize("NFKC", str(_rf("url"))).lower()
+    snippet = _sxng_rel_ud.normalize("NFKC", str(_rf("content"))).lower()
     path_part = url_raw.split("?", 1)[0].split("#", 1)[0]
     t_tokens = _sxng_rel_tokens(title)
     u_tokens = _sxng_rel_tokens(_sxng_rel_re.sub(r"[/_.-]+", " ", path_part))
@@ -3563,8 +3831,8 @@ def _compute_result_relevance_multiplier(query: str, result: t.Any) -> float:
         "            if _rel_q:\n"
         "                try:\n"
         "                    _base_score *= _compute_result_relevance_multiplier(_rel_q, result)\n"
-        "                except Exception:\n"
-        "                    pass\n"
+        "                except Exception as _rel_exc:\n"
+        "                    log.debug('relevance boost failed: %s', _rel_exc)\n"
         "            result.score = _base_score\n"
     )
     if old_close not in updated:
@@ -4030,7 +4298,7 @@ def main() -> int:
     if args.rollback:
         logger.info("Executing rollback to pre-patch state...")
         restored = transaction.rollback()
-        if restored:
+        if restored and transaction.rollback_errors == 0:
             if os.path.exists(CACHE_FILE):
                 try:
                     os.remove(CACHE_FILE)
@@ -4038,9 +4306,13 @@ def main() -> int:
                     pass
             logger.info(f"Successfully rolled back {len(restored)} file(s):\n  " + "\n  ".join(restored))
             return 0
-        else:
-            logger.warning("No files were rolled back (no backup manifest found or nothing to restore).")
-            return 0
+        if transaction.rollback_errors > 0:
+            logger.error(
+                f"Rollback encountered {transaction.rollback_errors} error(s) (restored {len(restored)} file(s))."
+            )
+            return 1
+        logger.warning("No files were rolled back (no backup manifest found or nothing to restore).")
+        return 1
 
     # Fast-path cache check
     if not args.force and not args.check and is_patch_cache_valid():

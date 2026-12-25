@@ -138,7 +138,7 @@ class QueryProcessor:
 
     COMPARISON_PATTERNS: ClassVar[list[re.Pattern[str]]] = [
         re.compile(
-            r"(?:^|\s|[^\w])['\"「『【]?([a-z0-9_+#.\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f-]+(?:\s+[a-z0-9_+#.\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f-]+){0,3})['\"」』】]?\s*(?:vs\.?|versus|compared\s+to)\s*['\"「『【]?([a-z0-9_+#.\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f-]+(?:\s+[a-z0-9_+#.\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f-]+){0,3})['\"」』】]?(?:\s|[^\w]|$)",
+            r"(?:^|\s|[^\w])['\"「『【]?([a-z0-9_+#.\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f-]+(?:\s+[a-z0-9_+#.\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f-]+){0,3})['\"」』】]?\s+(?<![a-z0-9])(?:vs\.?|versus|compared\s+to)(?![a-z0-9])\s+['\"「『【]?([a-z0-9_+#.\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f-]+(?:\s+[a-z0-9_+#.\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f-]+){0,3})['\"」』】]?(?:\s|[^\w]|$)",
             re.IGNORECASE,
         ),
         re.compile(
@@ -207,8 +207,11 @@ class QueryProcessor:
         # Any plausible 4-digit year 2000-2099; the retrieval service compares
         # it against published dates, so hardcoding 2024-2030 would silently
         # stop matching as time passes.
-        year_match = re.search(r"(?<!\d)(20\d{2})(?!\d)", low)
-        if year_match:
+        for year_match in re.finditer(r"(?<!\d)(20\d{2})(?!\d)", low):
+            prefix = low[: year_match.start()]
+            # Product names like "Windows 2000" / "Office 2000" are not freshness cues.
+            if re.search(r"\b(?:windows|office|server|sql\s+server|exchange|autocad)\s+$", prefix):
+                continue
             return year_match.group(1)
         if any(w in low for w in ("today", "今日", "latest", "最新", "速報")):
             return "week"
@@ -245,7 +248,10 @@ class QueryProcessor:
         nav_matches = {
             w for w in cls.NAVIGATION_KEYWORDS if (w in words if re.fullmatch(r"[a-z0-9_+#.-]+", w) else w in low)
         }
-        is_domain_like = low.endswith((".com", ".org", ".io", ".dev", ".net")) and " " not in low.strip()
+        stripped_low = low.strip()
+        is_domain_like = bool(
+            re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}", stripped_low)
+        ) and not stripped_low.endswith((".py", ".js", ".ts", ".rs", ".go", ".md", ".json", ".yml"))
         if nav_matches or is_domain_like:
             # Do not let generic words like "docs", "login", or "portal" override explicit
             # howto, code error, or research queries.
@@ -276,8 +282,8 @@ class QueryProcessor:
         if has_code_keywords:
             return "code"
 
-        # Check local / geographic
-        if any(w in low for w in ("near me", "近くの", "周辺", "in tokyo", "東京")):
+        # Check local / geographic (avoid matching "周辺機器" as local search)
+        if any(w in low for w in ("near me", "近くの", "in tokyo", "東京")) or bool(re.search(r"周辺(?!機器)", low)):
             return "local"
 
         # Check factual / definitions
@@ -310,46 +316,47 @@ class QueryProcessor:
         norm = re.sub(r"[\u2018\u2019\u201a\u201b\u2032\u2035\uff07‘’′]", "'", norm)
         # Normalize dashes/hyphens
         norm = re.sub(r"[\u2013\u2014\u2015\u2212\uff0d–—]", "-", norm)
-        # Collapse multiple whitespace
+        # Collapse multiple whitespace and re-truncate after NFKC expansion (e.g. "㌀" -> 4 chars).
         norm = re.sub(r"[ \t\u3000]+", " ", norm).strip()
+        if len(norm) > cls.MAX_QUERY_LENGTH:
+            norm = norm[: cls.MAX_QUERY_LENGTH].strip()
 
         # 2. Extract exact phrase quotes: "exact phrase"
         exact_phrases = re.findall(r'"([^"]+)"', norm)
 
-        # 3. Extract operators: site:..., +site:..., -site:..., filetype:...
-        tokens = norm.split()
+        # 3. Quote-aware operator extraction: ignore site:/filetype: inside quoted phrases.
+        raw_segments = re.findall(r'"[^"]*"|\S+', norm)
         clean_tokens: list[str] = []
         inc_domains: list[str] = []
         exc_domains: list[str] = []
         filetype = ""
 
-        def _clean_operator_domain(raw_dom: str) -> str:
-            doms = normalize_domain_list(raw_dom)
-            return doms[0] if doms else ""
-
-        for t in tokens:
+        for t in raw_segments:
+            if t.startswith('"') and t.endswith('"') and len(t) >= 2:
+                clean_tokens.append(t)
+                continue
             t_low = t.lower()
             if t_low.startswith("site:") and len(t) > 5:
-                dom = _clean_operator_domain(t[5:])
-                if dom and dom not in inc_domains:
-                    inc_domains.append(dom)
+                for dom in normalize_domain_list(t[5:]):
+                    if dom and dom not in inc_domains:
+                        inc_domains.append(dom)
             elif t_low.startswith("+site:") and len(t) > 6:
-                dom = _clean_operator_domain(t[6:])
-                if dom and dom not in inc_domains:
-                    inc_domains.append(dom)
+                for dom in normalize_domain_list(t[6:]):
+                    if dom and dom not in inc_domains:
+                        inc_domains.append(dom)
             elif t_low.startswith("-site:") and len(t) > 6:
-                dom = _clean_operator_domain(t[6:])
-                if dom and dom not in exc_domains:
-                    exc_domains.append(dom)
+                for dom in normalize_domain_list(t[6:]):
+                    if dom and dom not in exc_domains:
+                        exc_domains.append(dom)
             elif t_low.startswith("filetype:") and len(t) > 9:
                 filetype = t[9:].strip().strip("\"'").lower()
             else:
                 clean_tokens.append(t)
 
-        clean_text = " ".join(clean_tokens).strip()
+        clean_text = " ".join(clean_tokens).strip()[: cls.MAX_QUERY_LENGTH]
         # Remove surrounding quotes from clean_text if any
         clean_no_quotes = re.sub(r'"([^"]+)"', r"\1", clean_text)
-        clean_no_quotes = re.sub(r"\s+", " ", clean_no_quotes).strip()
+        clean_no_quotes = re.sub(r"\s+", " ", clean_no_quotes).strip()[: cls.MAX_QUERY_LENGTH]
 
         lang = cls.detect_language(clean_no_quotes)
         freshness = cls.detect_freshness(clean_no_quotes)
@@ -446,13 +453,9 @@ class QueryProcessor:
                     expansions.append(f"{base} {suffix}")
 
         elif processed.intent == "howto":
-            if "tutorial" not in low and "guide" not in low:
-                if processed.language == "ja":
-                    expansions.append(f"{base} 使い方")
-                elif processed.language == "zh":
-                    expansions.append(f"{base} 教程")
-                else:
-                    expansions.append(f"{base} tutorial")
+            ht_suffix = "使い方" if processed.language == "ja" else "教程" if processed.language == "zh" else "tutorial"
+            if ht_suffix not in low and "tutorial" not in low and "guide" not in low:
+                expansions.append(f"{base} {ht_suffix}")
             if norm_mode == "deep":
                 ex_suffix = "実装例" if processed.language == "ja" else "example"
                 if ex_suffix not in low:

@@ -28,6 +28,22 @@ if SCRIPT_DIR not in sys.path:
 import searxng_client
 
 
+def _positive_int(raw: str) -> int:
+    val = int(raw)
+    if val < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return val
+
+
+def _positive_timeout(raw: str) -> float:
+    import math
+
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a finite positive number")
+    return val
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build command line argument parser."""
     parser = argparse.ArgumentParser(
@@ -43,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout",
         dest="timeout",
-        type=float,
+        type=_positive_timeout,
         default=None,
         help="Request timeout in seconds (default: 15.0 or SEARXNG_TIMEOUT env var)",
     )
@@ -59,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     search_parser.add_argument(
         "-n",
         "--count",
-        type=int,
+        type=_positive_int,
         default=5,
         help="Number of results to return (default: 5)",
     )
@@ -105,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--page",
         "--pageno",
         dest="page",
-        type=int,
+        type=_positive_int,
         default=1,
         help="Search results page number (default: 1)",
     )
@@ -133,14 +149,14 @@ def build_parser() -> argparse.ArgumentParser:
     search_parser.add_argument(
         "--max-tokens",
         dest="max_tokens",
-        type=int,
+        type=_positive_int,
         default=3000,
         help="Maximum token budget for Markdown context (default: 3000)",
     )
     search_parser.add_argument(
         "--max-chars",
         dest="max_chars",
-        type=int,
+        type=_positive_int,
         default=8000,
         help="Maximum characters when scraping a URL (default: 8000)",
     )
@@ -166,7 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     retrieval_parser.add_argument(
         "-n",
         "--count",
-        type=int,
+        type=_positive_int,
         default=5,
         help="Number of results to return (default: 5)",
     )
@@ -206,7 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--page",
         "--pageno",
         dest="page",
-        type=int,
+        type=_positive_int,
         default=1,
         help="Search results page number (default: 1)",
     )
@@ -227,7 +243,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-m",
         "--max-chars",
         dest="max_chars",
-        type=int,
+        type=_positive_int,
         default=4000,
         help="Maximum characters of extracted text to display (default: 4000)",
     )
@@ -254,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     deep_parser.add_argument(
         "-n",
         "--max-results",
-        type=int,
+        type=_positive_int,
         default=5,
         help="Number of results to return (default: 5)",
     )
@@ -280,7 +296,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--page",
         "--pageno",
         dest="page",
-        type=int,
+        type=_positive_int,
         default=1,
         help="Search results page number (default: 1)",
     )
@@ -308,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     deep_parser.add_argument(
         "--max-tokens",
         dest="max_tokens",
-        type=int,
+        type=_positive_int,
         default=3000,
         help="Maximum token budget for Markdown context (default: 3000)",
     )
@@ -342,21 +358,21 @@ def build_parser() -> argparse.ArgumentParser:
     crawl_parser = subparsers.add_parser("crawl", help="Crawl pages under a seed URL")
     crawl_parser.add_argument("url", help="Seed URL to crawl")
     crawl_parser.add_argument("--instructions", default="", help="Focus instructions")
-    crawl_parser.add_argument("--max-depth", type=int, default=1, help="Max crawl depth (1..3)")
-    crawl_parser.add_argument("--limit", type=int, default=10, help="Max pages to crawl")
+    crawl_parser.add_argument("--max-depth", type=_positive_int, default=1, help="Max crawl depth (1..3)")
+    crawl_parser.add_argument("--limit", type=_positive_int, default=10, help="Max pages to crawl")
     crawl_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
 
     map_parser = subparsers.add_parser("map", help="Discover and rank URLs under a site")
     map_parser.add_argument("url", help="Seed URL to map")
     map_parser.add_argument("--instructions", default="", help="Focus instructions")
-    map_parser.add_argument("--max-depth", type=int, default=1, help="Max map depth (1..3)")
-    map_parser.add_argument("--limit", type=int, default=50, help="Max URLs to discover")
+    map_parser.add_argument("--max-depth", type=_positive_int, default=1, help="Max map depth (1..3)")
+    map_parser.add_argument("--limit", type=_positive_int, default=50, help="Max URLs to discover")
     map_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
 
     # Subcommand: similar
     similar_parser = subparsers.add_parser("similar", help="Find web pages similar to a reference URL")
     similar_parser.add_argument("url", help="Reference URL")
-    similar_parser.add_argument("-n", "--count", type=int, default=10, help="Number of similar results")
+    similar_parser.add_argument("-n", "--count", type=_positive_int, default=10, help="Number of similar results")
     similar_parser.add_argument("--category", default="", help="Optional category filter")
     similar_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
 
@@ -364,14 +380,14 @@ def build_parser() -> argparse.ArgumentParser:
     answer_parser = subparsers.add_parser("answer", help="Get a citation-grounded answer for a question")
     answer_parser.add_argument("query", help="Question to answer")
     answer_parser.add_argument("--mode", choices=["fast", "balanced", "deep"], default="balanced")
-    answer_parser.add_argument("-n", "--count", type=int, default=6)
+    answer_parser.add_argument("-n", "--count", type=_positive_int, default=6)
     answer_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
 
     # Subcommand: research
     research_parser = subparsers.add_parser("research", help="Run multi-round iterative research with citations")
     research_parser.add_argument("query", help="Research topic or instructions")
-    research_parser.add_argument("--rounds", type=int, default=2, help="Max search rounds (1..3)")
-    research_parser.add_argument("-n", "--count", type=int, default=8)
+    research_parser.add_argument("--rounds", type=_positive_int, default=2, help="Max search rounds (1..3)")
+    research_parser.add_argument("-n", "--count", type=_positive_int, default=8)
     research_parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON")
 
     return parser
@@ -403,12 +419,15 @@ def _resolve_effective_mode(mode: str, depth: str | None, query: str) -> str:
 
 
 def _print_output(text: str) -> None:
-    """Safely print text to stdout, falling back to character replacement if the encoding cannot represent it."""
+    """Safely print text to stdout, falling back to character replacement and ignoring broken pipes."""
     try:
-        print(text)
+        print(text, flush=True)
     except UnicodeEncodeError:
         encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-        print(text.encode(encoding, errors="replace").decode(encoding))
+        with contextlib.suppress(BrokenPipeError, OSError):
+            print(text.encode(encoding, errors="replace").decode(encoding), flush=True)
+    except BrokenPipeError:
+        pass
 
 
 def _print_json(data: Any) -> None:
@@ -443,6 +462,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             time_range=args.time_range,
             include_domains=inc_domains or None,
             exclude_domains=exc_domains or None,
+            max_tokens=getattr(args, "max_tokens", 3000),
             pageno=getattr(args, "page", 1),
             base_url=args.base_url,
             timeout=args.timeout,
@@ -590,7 +610,7 @@ def cmd_health(args: argparse.Namespace) -> int:
         out = {
             "healthy": is_healthy,
             "status": status_msg,
-            "base_url": (args.base_url or searxng_client.get_base_url()),
+            "base_url": (args.base_url or searxng_client.get_base_url()).strip().rstrip("/"),
         }
         _print_json(out)
     else:
@@ -613,7 +633,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     else:
         results = res.get("results") or []
         failed = res.get("failed_results") or []
-        blocks = [f"## {r.get('url')}\n\n{r.get('raw_content', '')}" for r in results]
+        blocks = [f"## {r.get('url')}\n\n{r.get('raw_content', '')}" for r in results if isinstance(r, dict)]
         if failed:
             fail_lines = [
                 f"- {f.get('url') or '(unknown)'}: {f.get('error') or 'extraction failed'}"
@@ -644,7 +664,7 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     elif res.get("error"):
         _print_output(f"Error: {res['error']}")
     else:
-        rows = res.get("results") or []
+        rows = [r for r in (res.get("results") or []) if isinstance(r, dict)]
         blocks = [f"### {r.get('url')}\n\n{str(r.get('raw_content') or '')[:1500]}" for r in rows]
         _print_output(f"## Crawl: {args.url} ({len(rows)} pages)\n\n" + "\n\n---\n\n".join(blocks))
     return 1 if res.get("error") else 0
@@ -682,7 +702,7 @@ def cmd_similar(args: argparse.Namespace) -> int:
     elif res.get("error"):
         _print_output(f"Error: {res['error']}")
     else:
-        rows = res.get("results") or []
+        rows = [r for r in (res.get("results") or []) if isinstance(r, dict)]
         _print_output("\n".join(f"- [{r.get('title') or r.get('url')}]({r.get('url')})" for r in rows) or "No results.")
     return 1 if res.get("error") else 0
 
@@ -702,7 +722,9 @@ def cmd_answer(args: argparse.Namespace) -> int:
     else:
         _print_output(
             f"{res.get('answer', '')}\n\nSources:\n"
-            + "\n".join(f"- [{c.get('id')}] {c.get('url')}" for c in res.get("citations") or [])
+            + "\n".join(
+                f"- [{c.get('id')}] {c.get('url')}" for c in (res.get("citations") or []) if isinstance(c, dict)
+            )
         )
     return 1 if res.get("error") else 0
 
@@ -722,7 +744,7 @@ def cmd_research(args: argparse.Namespace) -> int:
     else:
         _print_output(
             f"## Research: {args.query}\n\n{res.get('report', '')}\n\nSources:\n"
-            + "\n".join(f"- [{s.get('id')}] {s.get('url')}" for s in res.get("sources") or [])
+            + "\n".join(f"- [{s.get('id')}] {s.get('url')}" for s in (res.get("sources") or []) if isinstance(s, dict))
         )
     return 1 if res.get("error") else 0
 

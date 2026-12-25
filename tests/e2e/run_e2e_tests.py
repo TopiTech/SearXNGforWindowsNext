@@ -30,6 +30,8 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
         reconfig_out = getattr(sys.stdout, "reconfigure", None)
         if callable(reconfig_out):
             reconfig_out(encoding="utf-8", errors="replace")
+if sys.stderr.encoding and sys.stderr.encoding.lower() not in ("utf-8", "utf8"):
+    with contextlib.suppress(Exception):
         reconfig_err = getattr(sys.stderr, "reconfigure", None)
         if callable(reconfig_err):
             reconfig_err(encoding="utf-8", errors="replace")
@@ -150,8 +152,8 @@ def run_e2e_tests(
                 "skipped": skipped_count,
                 "unexpected_successes": unexpected_count,
                 "duration_seconds": round(tier_elapsed, 3),
-                "failures": [{"test": f[0].id(), "message": f[1].strip()[:200]} for f in result.failures],
-                "error_details": [{"test": e[0].id(), "message": e[1].strip()[:200]} for e in result.errors],
+                "failures": [{"test": f[0].id(), "message": f[1].strip()[-500:]} for f in result.failures],
+                "error_details": [{"test": e[0].id(), "message": e[1].strip()[-500:]} for e in result.errors],
             }
             tier_results.append(tier_info)
 
@@ -163,6 +165,9 @@ def run_e2e_tests(
                     + (f" ({skipped_count} skipped)" if skipped_count else "")
                     + f" in {tier_elapsed:.2f}s"
                 )
+
+            if failfast and (failed_count > 0 or error_count > 0 or unexpected_count > 0):
+                break
 
         total_elapsed = time.time() - start_time
         all_passed = total_tests > 0 and total_failed == 0 and total_errors == 0 and total_unexpected == 0

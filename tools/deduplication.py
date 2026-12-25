@@ -23,7 +23,7 @@ from url_normalizer import extract_domain, get_dedup_key, normalize_url
 try:
     _rf_fuzz: Any = importlib.import_module("rapidfuzz.fuzz")
     _HAS_RAPIDFUZZ = True
-except ImportError, ModuleNotFoundError:
+except ImportError:
     _rf_fuzz = None
     _HAS_RAPIDFUZZ = False
 
@@ -76,6 +76,47 @@ class DedupConfig:
     max_fuzzy_input_chars: int = 256
 
 
+_NON_BRAND_SUFFIX_WORDS: frozenset[str] = frozenset(
+    {
+        "release",
+        "notes",
+        "fixes",
+        "fix",
+        "security",
+        "changelog",
+        "chapter",
+        "part",
+        "section",
+        "guide",
+        "tutorial",
+        "overview",
+        "introduction",
+        "intro",
+        "faq",
+        "api",
+        "reference",
+        "summary",
+        "update",
+        "updates",
+        "patch",
+        "issue",
+        "issues",
+        "manual",
+        "handbook",
+        "migration",
+        "install",
+        "installation",
+        "configuration",
+        "setup",
+        "quickstart",
+        "benchmarks",
+        "benchmark",
+        "architecture",
+        "internals",
+    }
+)
+
+
 def normalize_title(title: str) -> str:
     """Normalize title for comparison: NFKC, lowercase, strip site suffixes like ' - Example'."""
     if not title:
@@ -84,28 +125,29 @@ def normalize_title(title: str) -> str:
     base = norm
     # Remove bracketed editorial prefixes like 【最新】, [更新], etc.
     norm = re.sub(r"^[\[【][^\]】]+[\]】]\s*", "", norm)
-    # Remove common site name suffixes often appended by CMS: "Title - SiteName", "Title | SiteName"
-    norm = re.sub(r"\s+[-–—|:]\s+[^-–—|:]+$", "", norm)
+    # Remove common site name suffixes often appended by CMS: "Title - SiteName", "Title | SiteName",
+    # but keep descriptive subtitles like "Python 3.12 - Release Notes" / "Security Fixes".
+    m_suf = re.search(r"\s+([-–—|:])\s+([^-–—|:]+)$", norm)
+    if m_suf:
+        sep = m_suf.group(1)
+        tail = m_suf.group(2).strip()
+        tail_words = re.findall(r"[a-z0-9]+", tail)
+        is_section_subtitle = any(w in _NON_BRAND_SUFFIX_WORDS for w in tail_words)
+        is_brand_like = len(tail) <= 24 and len(tail_words) <= 3 and not is_section_subtitle
+        if is_brand_like and (sep in ("|", "—", "–") or len(tail) <= 20):
+            norm = norm[: m_suf.start()]
     # Remove excessive whitespace and punctuation
     norm = re.sub(r"[\s_]+", " ", norm).strip()
     return norm or base
 
 
-def levenshtein_ratio(s1: str, s2: str, max_chars: int = _FUZZY_INPUT_CAP) -> float:
+def levenshtein_ratio(s1: str, s2: str, max_chars: int = _FUZZY_INPUT_CAP, *, min_ratio: float = 0.0) -> float:
     """Calculate normalized Levenshtein similarity ratio between 0.0 and 1.0.
 
-    Uses rapidfuzz if available; otherwise uses an optimized pure-Python dynamic programming approach.
-
-    Inputs are truncated to ``max_chars`` characters: the DP fallback is
-    O(len1*len2), so untrusted multi-KB strings would take seconds per pair
-    (CPU DoS via crafted SERP titles/snippets). Truncation only affects inputs
-    that are far beyond any realistic title length and never flips a
-    duplicate verdict for strings that differ within the capped prefix.
+    Uses rapidfuzz if available; otherwise uses an optimized pure-Python dynamic programming approach
+    with length-ratio upper-bound pruning when ``min_ratio`` is provided.
     """
     cap = max(1, max_chars)
-    if _HAS_RAPIDFUZZ and _rf_fuzz is not None:
-        return float(_rf_fuzz.ratio(s1[:cap], s2[:cap]) / 100.0)
-
     s1 = s1[:cap]
     s2 = s2[:cap]
     if s1 == s2:
@@ -113,6 +155,12 @@ def levenshtein_ratio(s1: str, s2: str, max_chars: int = _FUZZY_INPUT_CAP) -> fl
     len1, len2 = len(s1), len(s2)
     if len1 == 0 or len2 == 0:
         return 0.0
+    max_len = max(len1, len2)
+    # Edit distance is at least |len1 - len2|, so ratio cannot exceed 1 - |len1 - len2| / max_len.
+    if min_ratio > 0.0 and (1.0 - abs(len1 - len2) / max_len) < min_ratio:
+        return 0.0
+    if _HAS_RAPIDFUZZ and _rf_fuzz is not None:
+        return float(_rf_fuzz.ratio(s1, s2) / 100.0)
 
     # Ensure s1 is shorter to minimize space
     if len1 > len2:
@@ -120,21 +168,29 @@ def levenshtein_ratio(s1: str, s2: str, max_chars: int = _FUZZY_INPUT_CAP) -> fl
         len1, len2 = len2, len1
 
     prev_row = list(range(len1 + 1))
+    max_allowed_dist = int((1.0 - min_ratio) * max_len + 1e-9) if min_ratio > 0.0 else max_len
     for i, c2 in enumerate(s2):
         curr_row = [i + 1] * (len1 + 1)
+        row_min = curr_row[0]
         for j, c1 in enumerate(s1):
             insertions = prev_row[j + 1] + 1
             deletions = curr_row[j] + 1
             substitutions = prev_row[j] + (c1 != c2)
-            curr_row[j + 1] = min(insertions, deletions, substitutions)
+            val = min(insertions, deletions, substitutions)
+            curr_row[j + 1] = val
+            row_min = min(row_min, val)
         prev_row = curr_row
+        if min_ratio > 0.0 and row_min > max_allowed_dist:
+            return 0.0
 
     dist = prev_row[len1]
-    return 1.0 - (dist / max(len1, len2))
+    return 1.0 - (dist / max_len)
 
 
 def ngram_jaccard_similarity(s1: str, s2: str, n: int = 2, max_chars: int = _FUZZY_INPUT_CAP) -> float:
     """Compute character N-gram Jaccard similarity (well-suited for Japanese/CJK text)."""
+    if n <= 0:
+        return 0.0
     cap = max(1, max_chars)
     s1 = s1[:cap]
     s2 = s2[:cap]
@@ -153,16 +209,24 @@ def ngram_jaccard_similarity(s1: str, s2: str, n: int = 2, max_chars: int = _FUZ
     return intersection / union
 
 
-def text_similarity(s1: str, s2: str, max_chars: int = _FUZZY_INPUT_CAP) -> float:
+def text_similarity(s1: str, s2: str, max_chars: int = _FUZZY_INPUT_CAP, *, min_threshold: float = 0.0) -> float:
     """Blended similarity metric combining Levenshtein ratio and character bi-gram Jaccard."""
     if not s1 or not s2:
         return 0.0
     cap = max(1, max_chars)
-    lev = levenshtein_ratio(s1, s2, max_chars=cap)
-    # If high Levenshtein, return immediately
-    if lev >= 0.90:
-        return lev
-    jac = ngram_jaccard_similarity(s1, s2, n=2, max_chars=cap)
+    a = s1[:cap]
+    b = s2[:cap]
+    if a == b:
+        return 1.0
+    # Compute cheap O(L) bigram Jaccard first so high matches or obvious mismatches skip DP.
+    jac = ngram_jaccard_similarity(a, b, n=2, max_chars=cap)
+    if jac >= 0.90 or (min_threshold > 0.0 and jac >= min_threshold):
+        return jac
+    max_len = max(len(a), len(b))
+    upper_lev = 1.0 - abs(len(a) - len(b)) / max_len if max_len else 0.0
+    if min_threshold > 0.0 and upper_lev < min_threshold:
+        return jac
+    lev = levenshtein_ratio(a, b, max_chars=cap, min_ratio=max(min_threshold, jac))
     return max(lev, jac)
 
 
@@ -260,7 +324,35 @@ class ResultDeduplicator:
 
         clusters: list[DeduplicatedCluster] = []
         url_index: dict[str, DeduplicatedCluster] = {}
+        exact_title_index: dict[str, list[DeduplicatedCluster]] = {}
+        title_bg_index: dict[str, list[int]] = {}
+        snip_bg_index: dict[str, list[int]] = {}
+        cluster_snip_bg_len: list[int] = []
         fuzzy_cap = max(1, self.config.max_fuzzy_input_chars)
+
+        def _bigrams(text: str) -> set[str]:
+            if len(text) < 2:
+                return set()
+            return {text[i : i + 2] for i in range(len(text) - 1)}
+
+        def _index_cluster(idx: int, c: DeduplicatedCluster) -> None:
+            if c.norm_title:
+                exact_title_index.setdefault(c.norm_title, []).append(c)
+            if len(c.norm_title) >= self.config.min_title_length_for_fuzzy:
+                for bg in _bigrams(c.norm_title[:fuzzy_cap]):
+                    postings = title_bg_index.setdefault(bg, [])
+                    if len(postings) < 256:
+                        postings.append(idx)
+            s_bgs = (
+                _bigrams(c.norm_snippet[: min(300, fuzzy_cap)])
+                if len(c.norm_snippet) >= self.config.min_snippet_length_for_fuzzy
+                else set()
+            )
+            cluster_snip_bg_len.append(len(s_bgs))
+            for bg in s_bgs:
+                postings = snip_bg_index.setdefault(bg, [])
+                if len(postings) < 256:
+                    postings.append(idx)
 
         for item in items:
             if not isinstance(item, dict):
@@ -280,7 +372,7 @@ class ResultDeduplicator:
 
             raw_snippet = str(item.get("content") or item.get("snippet") or "").strip()
             norm_snip = unicodedata.normalize("NFKC", raw_snippet).strip().lower()
-            dom1 = str(item.get("domain") or extract_domain(url))
+            dom1 = str(item.get("domain") or "").strip().lower().removeprefix("www.") or extract_domain(url)
 
             item_engines: list[str] = []
             eng = item.get("engine") or item.get("source")
@@ -320,25 +412,60 @@ class ResultDeduplicator:
                 matched_cluster = url_index[canonical_key]
                 match_reason = "canonical_url"
 
-            if matched_cluster is None:
-                is_cross_domain_title_eligible = (len(norm_tit) >= 28 and len(norm_tit.split()) >= 4) or (
-                    _is_cjk_spaceless(norm_tit) and len(norm_tit) >= 14
-                )
-                for cluster in clusters:
+            is_cross_domain_title_eligible = (len(norm_tit) >= 28 and len(norm_tit.split()) >= 4) or (
+                _is_cjk_spaceless(norm_tit) and len(norm_tit) >= 14
+            )
+            if matched_cluster is None and norm_tit:
+                # 3. Exact normalized title match via O(1) index
+                for cluster in exact_title_index.get(norm_tit, ()):
+                    dom2 = cluster.domain
+                    if dom1 and dom2 and dom1 == dom2:
+                        matched_cluster = cluster
+                        match_reason = "exact_title_same_domain"
+                        break
+                    if is_cross_domain_title_eligible:
+                        matched_cluster = cluster
+                        match_reason = "exact_title_cross_domain"
+                        break
+
+            if matched_cluster is None and clusters:
+                # Build candidate cluster set via bigram inverted indices to avoid O(n^2) DP DoS.
+                tit_hits: dict[int, int] = {}
+                snip_hits: dict[int, int] = {}
+                if len(norm_tit) >= self.config.min_title_length_for_fuzzy:
+                    tit_bgs = _bigrams(norm_tit[:fuzzy_cap])
+                    for bg in tit_bgs:
+                        for c_idx in title_bg_index.get(bg, ()):
+                            tit_hits[c_idx] = tit_hits.get(c_idx, 0) + 1
+                snip_bgs: set[str] = set()
+                if len(norm_snip) >= self.config.min_snippet_length_for_fuzzy:
+                    snip_bgs = _bigrams(norm_snip[: min(300, fuzzy_cap)])
+                    for bg in snip_bgs:
+                        for c_idx in snip_bg_index.get(bg, ()):
+                            snip_hits[c_idx] = snip_hits.get(c_idx, 0) + 1
+
+                cand_scores: dict[int, int] = {}
+                tit_bg_len = max(1, len(norm_tit[:fuzzy_cap]) - 1)
+                for c_idx, hit in tit_hits.items():
+                    c_len = max(1, len(clusters[c_idx].norm_title[:fuzzy_cap]) - 1)
+                    if hit >= max(1, int(0.45 * min(tit_bg_len, c_len))):
+                        cand_scores[c_idx] = cand_scores.get(c_idx, 0) + hit * 2
+                snip_bg_len = len(snip_bgs)
+                for c_idx, hit in snip_hits.items():
+                    c_s_len = cluster_snip_bg_len[c_idx]
+                    if c_s_len and snip_bg_len and hit >= max(1, int(0.75 * min(snip_bg_len, c_s_len))):
+                        cand_scores[c_idx] = cand_scores.get(c_idx, 0) + hit
+
+                # Bound fuzzy candidates per item while checking highest-overlap clusters first.
+                top_candidates = sorted(cand_scores, key=lambda idx: cand_scores[idx], reverse=True)[:64]
+                snip_sim_cache: dict[int, float] = {}
+                norm_snip_300 = norm_snip[:300]
+
+                for c_idx in top_candidates:
+                    cluster = clusters[c_idx]
                     c_norm_tit = cluster.norm_title
                     c_snip = cluster.norm_snippet
                     dom2 = cluster.domain
-
-                    # 3. Exact normalized title match
-                    if norm_tit and c_norm_tit and norm_tit == c_norm_tit:
-                        if dom1 and dom2 and dom1 == dom2:
-                            matched_cluster = cluster
-                            match_reason = "exact_title_same_domain"
-                            break
-                        elif is_cross_domain_title_eligible:
-                            matched_cluster = cluster
-                            match_reason = "exact_title_cross_domain"
-                            break
 
                     # 4. Near-duplicate title match
                     if (
@@ -351,7 +478,7 @@ class ResultDeduplicator:
                             if same_domain
                             else self.config.title_similarity_threshold
                         )
-                        sim = text_similarity(norm_tit, c_norm_tit, max_chars=fuzzy_cap)
+                        sim = text_similarity(norm_tit, c_norm_tit, max_chars=fuzzy_cap, min_threshold=threshold)
                         if sim >= threshold:
                             # If domains differ, never merge short/generic titles across different sites
                             if not same_domain and not is_cross_domain_title_eligible:
@@ -364,19 +491,33 @@ class ResultDeduplicator:
                             ):
                                 if not (norm_snip and len(norm_snip) >= 20 and c_snip and len(c_snip) >= 20):
                                     continue
-                                snip_chk_sim = text_similarity(norm_snip[:300], c_snip[:300], max_chars=fuzzy_cap)
+                                snip_chk_sim = snip_sim_cache.get(c_idx)
+                                if snip_chk_sim is None:
+                                    snip_chk_sim = text_similarity(
+                                        norm_snip_300,
+                                        c_snip[:300],
+                                        max_chars=fuzzy_cap,
+                                        min_threshold=self.config.snippet_similarity_threshold,
+                                    )
+                                    snip_sim_cache[c_idx] = snip_chk_sim
                                 if snip_chk_sim < self.config.snippet_similarity_threshold:
                                     continue
                                 if (
-                                    _min_coverage_ratio(norm_snip[:300], c_snip[:300], max_chars=fuzzy_cap)
+                                    _min_coverage_ratio(norm_snip_300, c_snip[:300], max_chars=fuzzy_cap)
                                     < self.config.snippet_min_jaccard
                                 ):
                                     continue
 
                             # Extra validation: check if snippets are also somewhat aligned
                             if norm_snip and len(norm_snip) >= 20 and c_snip and len(c_snip) >= 20:
-                                snip_sim = text_similarity(norm_snip[:150], c_snip[:150], max_chars=fuzzy_cap)
-                                if snip_sim >= 0.40 or same_domain:
+                                snip_sim = (
+                                    0.0
+                                    if same_domain
+                                    else text_similarity(
+                                        norm_snip[:150], c_snip[:150], max_chars=fuzzy_cap, min_threshold=0.40
+                                    )
+                                )
+                                if same_domain or snip_sim >= 0.40:
                                     matched_cluster = cluster
                                     match_reason = f"fuzzy_title(sim={sim:.2f})"
                                     break
@@ -390,9 +531,17 @@ class ResultDeduplicator:
                         len(norm_snip) >= self.config.min_snippet_length_for_fuzzy
                         and len(c_snip) >= self.config.min_snippet_length_for_fuzzy
                     ):
-                        snip_sim = text_similarity(norm_snip[:300], c_snip[:300], max_chars=fuzzy_cap)
+                        snip_sim = snip_sim_cache.get(c_idx)
+                        if snip_sim is None:
+                            snip_sim = text_similarity(
+                                norm_snip_300,
+                                c_snip[:300],
+                                max_chars=fuzzy_cap,
+                                min_threshold=self.config.snippet_similarity_threshold,
+                            )
+                            snip_sim_cache[c_idx] = snip_sim
                         if snip_sim >= self.config.snippet_similarity_threshold:
-                            coverage = _min_coverage_ratio(norm_snip[:300], c_snip[:300], max_chars=fuzzy_cap)
+                            coverage = _min_coverage_ratio(norm_snip_300, c_snip[:300], max_chars=fuzzy_cap)
                             if coverage >= self.config.snippet_min_jaccard:
                                 matched_cluster = cluster
                                 match_reason = f"fuzzy_snippet(sim={snip_sim:.2f})"
@@ -424,6 +573,8 @@ class ResultDeduplicator:
                 p_snip_len = len(str(p_item.get("content") or p_item.get("snippet") or ""))
                 if len(raw_snippet) > p_snip_len:
                     p_item["content"] = raw_snippet
+                    if "snippet" in p_item:
+                        p_item["snippet"] = raw_snippet
                     matched_cluster.norm_snippet = norm_snip
             else:
                 # Create a new cluster
@@ -443,6 +594,7 @@ class ResultDeduplicator:
                 new_cluster.primary_item["normalized_url"] = norm_url
                 if norm_canonical:
                     new_cluster.primary_item["canonical_url"] = norm_canonical
+                _index_cluster(len(clusters), new_cluster)
                 clusters.append(new_cluster)
                 if dedup_url_key:
                     url_index.setdefault(dedup_url_key, new_cluster)
@@ -504,14 +656,15 @@ def deduplicate_scraped_mirrors(
     kept_hashes: list[tuple[int, dict[str, Any]]] = []
 
     for item in items:
-        body = str(item.get("raw_content") or item.get("content") or "").strip()
+        item_copy = dict(item)
+        body = str(item_copy.get("raw_content") or item_copy.get("content") or "").strip()
         if len(body) < min_chars:
-            kept.append(item)
+            kept.append(item_copy)
             continue
 
         fp = compute_simhash(body)
         if fp == 0:
-            kept.append(item)
+            kept.append(item_copy)
             continue
 
         matched_primary: dict[str, Any] | None = None
@@ -521,21 +674,23 @@ def deduplicate_scraped_mirrors(
                 break
 
         if matched_primary is None:
-            kept.append(item)
-            kept_hashes.append((fp, item))
+            if isinstance(item_copy.get("duplicate_urls"), list):
+                item_copy["duplicate_urls"] = list(item_copy["duplicate_urls"])
+            kept.append(item_copy)
+            kept_hashes.append((fp, item_copy))
         else:
-            dup_url = str(item.get("url") or "").strip()
+            dup_url = str(item_copy.get("url") or "").strip()
             p_url = str(matched_primary.get("url") or "").strip()
             dups = list(matched_primary.get("duplicate_urls") or [])
             if dup_url and dup_url != p_url and dup_url not in dups:
                 dups.append(dup_url)
-            for extra_dup in item.get("duplicate_urls") or []:
+            for extra_dup in item_copy.get("duplicate_urls") or []:
                 if extra_dup and extra_dup != p_url and extra_dup not in dups:
                     dups.append(extra_dup)
             matched_primary["duplicate_urls"] = dups
 
             merged_engines = sorted(
-                set(_engine_name_list(matched_primary.get("engines")) + _engine_name_list(item.get("engines")))
+                set(_engine_name_list(matched_primary.get("engines")) + _engine_name_list(item_copy.get("engines")))
             )
             if merged_engines:
                 matched_primary["engines"] = merged_engines

@@ -11,9 +11,9 @@ Disabled by default unless the user explicitly configures their own API key.
 
 from __future__ import annotations
 
-import contextlib
 import http.client
 import json
+import logging
 import math
 import os
 import time
@@ -24,13 +24,15 @@ from collections.abc import Callable
 from typing import Any
 
 from callable_compat import run_daemon_tasks
+from searxng_client import _safe_urlopen
 
+logger = logging.getLogger(__name__)
 _HTTP_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError)
 
 
 def _http_get_json(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _safe_urlopen(req, timeout=timeout) as resp:
         raw = resp.read(2_000_000)
     data = json.loads(raw.decode("utf-8", errors="replace"))
     return data if isinstance(data, dict) else {}
@@ -39,7 +41,7 @@ def _http_get_json(url: str, headers: dict[str, str], timeout: float) -> dict[st
 def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _safe_urlopen(req, timeout=timeout, allow_redirects=False) as resp:
         raw = resp.read(2_000_000)
     data = json.loads(raw.decode("utf-8", errors="replace"))
     return data if isinstance(data, dict) else {}
@@ -55,9 +57,9 @@ def has_official_apis_configured() -> bool:
 
 
 def _sanitize_country_code(country: Any) -> str:
-    raw = str(country).strip() if isinstance(country, str) else ""
-    if len(raw) >= 2 and raw[:2].isascii() and raw[:2].isalpha():
-        return raw[:2]
+    raw = country.strip() if isinstance(country, str) else ""
+    if len(raw) == 2 and raw.isascii() and raw.isalpha():
+        return raw
     return ""
 
 
@@ -75,9 +77,9 @@ def fetch_official_api_results(
         return []
 
     eff_count = 10
-    if not isinstance(count, bool) and count is not None:
+    if not isinstance(count, bool):
         try:
-            eff_count = max(1, min(int(count), 20))
+            eff_count = max(1, min(count, 20))
         except TypeError, ValueError, OverflowError:
             eff_count = 10
 
@@ -110,7 +112,7 @@ def fetch_official_api_results(
                 params["country"] = clean_country.upper()
             url = f"https://api.search.brave.com/res/v1/web/search?{urllib.parse.urlencode(params)}"
             items_out: list[dict[str, Any]] = []
-            with contextlib.suppress(*_HTTP_ERRORS):
+            try:
                 data = _http_get_json(
                     url,
                     headers={"Accept": "application/json", "X-Subscription-Token": brave_key},
@@ -120,11 +122,11 @@ def fetch_official_api_results(
                 raw_web_results = web_obj.get("results") if isinstance(web_obj, dict) else None
                 web_results = raw_web_results if isinstance(raw_web_results, list) else []
                 for rank_i, row in enumerate(web_results, start=1):
-                    if not isinstance(row, dict) or not row.get("url"):
+                    if not isinstance(row, dict) or not isinstance(row.get("url"), str) or not row["url"]:
                         continue
                     items_out.append(
                         {
-                            "url": str(row["url"]),
+                            "url": row["url"],
                             "title": str(row.get("title") or ""),
                             "content": str(row.get("description") or ""),
                             "engine": "brave_api",
@@ -132,6 +134,11 @@ def fetch_official_api_results(
                             "published_date": row.get("page_age") or row.get("age"),
                         }
                     )
+            except _HTTP_ERRORS as exc:
+                status = getattr(exc, "code", None)
+                logger.warning(
+                    "brave_api request failed (%s%s)", type(exc).__name__, f" status={status}" if status else ""
+                )
             return items_out
 
         provider_tasks.append(("brave_api", _fetch_brave))
@@ -143,7 +150,7 @@ def fetch_official_api_results(
 
         def _fetch_gcse() -> list[dict[str, Any]]:
             rem = max(0.2, deadline - time.monotonic())
-            params: dict[str, Any] = {"key": gcse_key, "cx": gcse_cx, "q": clean_query, "num": min(eff_count, 10)}
+            params: dict[str, Any] = {"cx": gcse_cx, "q": clean_query, "num": min(eff_count, 10)}
             dr_map = {"day": "d1", "week": "w1", "month": "m1", "year": "y1"}
             if clean_time_range in dr_map:
                 params["dateRestrict"] = dr_map[clean_time_range]
@@ -151,22 +158,31 @@ def fetch_official_api_results(
                 params["gl"] = clean_country.lower()
             url = f"https://www.googleapis.com/customsearch/v1?{urllib.parse.urlencode(params)}"
             items_out: list[dict[str, Any]] = []
-            with contextlib.suppress(*_HTTP_ERRORS):
-                data = _http_get_json(url, headers={"Accept": "application/json"}, timeout=rem)
+            try:
+                data = _http_get_json(
+                    url,
+                    headers={"Accept": "application/json", "X-Goog-Api-Key": gcse_key},
+                    timeout=rem,
+                )
                 raw_items = data.get("items")
                 items_list = raw_items if isinstance(raw_items, list) else []
                 for rank_i, row in enumerate(items_list, start=1):
-                    if not isinstance(row, dict) or not row.get("link"):
+                    if not isinstance(row, dict) or not isinstance(row.get("link"), str) or not row["link"]:
                         continue
                     items_out.append(
                         {
-                            "url": str(row["link"]),
+                            "url": row["link"],
                             "title": str(row.get("title") or ""),
                             "content": str(row.get("snippet") or ""),
                             "engine": "google_cse",
                             "rank": rank_i,
                         }
                     )
+            except _HTTP_ERRORS as exc:
+                status = getattr(exc, "code", None)
+                logger.warning(
+                    "google_cse request failed (%s%s)", type(exc).__name__, f" status={status}" if status else ""
+                )
             return items_out
 
         provider_tasks.append(("google_cse", _fetch_gcse))
@@ -184,7 +200,7 @@ def fetch_official_api_results(
             if clean_country:
                 payload["gl"] = clean_country.lower()
             items_out: list[dict[str, Any]] = []
-            with contextlib.suppress(*_HTTP_ERRORS):
+            try:
                 data = _http_post_json(
                     "https://google.serper.dev/search",
                     payload=payload,
@@ -194,11 +210,11 @@ def fetch_official_api_results(
                 raw_organic = data.get("organic")
                 organic_list = raw_organic if isinstance(raw_organic, list) else []
                 for rank_i, row in enumerate(organic_list, start=1):
-                    if not isinstance(row, dict) or not row.get("link"):
+                    if not isinstance(row, dict) or not isinstance(row.get("link"), str) or not row["link"]:
                         continue
                     items_out.append(
                         {
-                            "url": str(row["link"]),
+                            "url": row["link"],
                             "title": str(row.get("title") or ""),
                             "content": str(row.get("snippet") or ""),
                             "engine": "serper_api",
@@ -206,6 +222,11 @@ def fetch_official_api_results(
                             "published_date": row.get("date"),
                         }
                     )
+            except _HTTP_ERRORS as exc:
+                status = getattr(exc, "code", None)
+                logger.warning(
+                    "serper_api request failed (%s%s)", type(exc).__name__, f" status={status}" if status else ""
+                )
             return items_out
 
         provider_tasks.append(("serper_api", _fetch_serper))
@@ -215,12 +236,16 @@ def fetch_official_api_results(
     if len(provider_tasks) == 1:
         return provider_tasks[0][1]()
 
-    completed, _errors, _timed_out = run_daemon_tasks(
+    completed, errors, timed_out = run_daemon_tasks(
         provider_tasks,
         max_workers=len(provider_tasks),
         timeout=eff_timeout,
         thread_prefix="ext-engine",
     )
+    for err_name, err_exc in errors:
+        logger.warning("External search provider %s failed: %s", err_name, type(err_exc).__name__)
+    if timed_out:
+        logger.warning("External search provider(s) timed out: %s", ", ".join(timed_out))
     out: list[dict[str, Any]] = []
     for _name, batch in completed:
         out.extend(batch)

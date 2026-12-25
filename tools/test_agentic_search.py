@@ -158,7 +158,7 @@ class TestSpeculativeFetcher(unittest.TestCase):
 
         mock_scrape.side_effect = fake_scrape
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=mock_scrape, max_workers=2)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=mock_scrape, max_workers=2, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title="Page 1", url="https://site1.com", domain="site1.com", content="snip1"
@@ -203,7 +203,7 @@ class TestSpeculativeFetcher(unittest.TestCase):
             release.wait(timeout=10.0)
             return {"content": "late"}
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=hung_scrape, max_workers=2)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=hung_scrape, max_workers=2, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title="Slow", url="https://slow.example.com", domain="slow.example.com", content=""
@@ -232,7 +232,7 @@ class TestSpeculativeFetcher(unittest.TestCase):
             seen.set()
             return {"content": "ok"}
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=inspecting_scrape, max_workers=1)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=inspecting_scrape, max_workers=1, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title="t", url="https://ok.example.com", domain="ok.example.com", content=""
@@ -519,7 +519,7 @@ class TestExecuteDeepSearch(unittest.TestCase):
                 return {"content": "Too late"}
             return {"content": "Fast page content"}
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=hung_scrape, max_workers=2)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=hung_scrape, max_workers=2, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title="Fast", url="https://fast.example.com", domain="fast.example.com", content="s1"
@@ -824,12 +824,18 @@ class TestRegressionHardening(unittest.TestCase):
         self.assertIn("(https://example.com/spec%28v2%29)", scrape_md)
 
     def test_speculative_scraper_cancelled_future_resilience(self) -> None:
-        """Verify SpeculativeFetcher daemon workers do not crash when futures are cancelled."""
+        """Verify SpeculativeFetcher handles slow workers and cooperative cancellation deterministically."""
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
 
         def slow_scrape(url: str, **kwargs):
+            started.set()
+            release.wait(timeout=2.0)
             return {"content": "page text", "url": url, "error": None}
 
-        scraper = agentic_search.SpeculativeFetcher(scrape_func=slow_scrape)
+        scraper = agentic_search.SpeculativeFetcher(scrape_func=slow_scrape, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title="Page 1",
@@ -838,9 +844,13 @@ class TestRegressionHardening(unittest.TestCase):
                 content="Page 1 content",
             )
         ]
-        # Scrape with extremely short timeout to trigger future cancellation and test daemon resilience
-        res = scraper.fetch_pages(items, max_fetch=1, timeout=0.01)
+        try:
+            res = scraper.fetch_pages(items, max_fetch=1, timeout=0.05)
+            self.assertTrue(started.wait(timeout=1.0), "Worker thread never started")
+        finally:
+            release.set()
         self.assertEqual(len(res), 1)
+        self.assertFalse(res[0].is_scraped)
 
     def test_media_category_routing_does_not_force_general_engines(self) -> None:
         """Verify explicit category routing (videos, images) in classic mode does not inject general text engines."""
@@ -1267,7 +1277,7 @@ class TestComprehensiveReviewAgenticRegressions(unittest.TestCase):
         huge_code = "```python\n" + ("x = 1\n" * 500) + "```"
         passages = extractor.split_passages(huge_code, max_chars=200)
         self.assertEqual(len(passages), 1)
-        self.assertLessEqual(len(passages[0]), 210)
+        self.assertLessEqual(len(passages[0]), 200)
         self.assertTrue(passages[0].startswith("```python\n"))
         self.assertTrue(passages[0].endswith("```"))
 

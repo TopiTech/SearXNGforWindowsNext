@@ -12,8 +12,12 @@ Every URL visited or returned is strictly validated with ``is_safe_retrieval_url
 from __future__ import annotations
 
 import contextlib
+import html as _html_mod
+import importlib
 import math
 import re
+
+_sre_parser: Any = importlib.import_module("re._parser")
 import time
 import urllib.parse
 from collections import deque
@@ -33,7 +37,14 @@ from passage_chunker import HeadingPassageChunker, SecurityScanner
 from retrieval_models import RetrievalResponse, RetrievalResultItem
 from retrieval_service import RetrievalService
 from semantic_rerank import get_shared_semantic_reranker
-from url_normalizer import extract_domain, is_safe_retrieval_url, normalize_domain_list, normalize_url
+from url_normalizer import (
+    _encode_idna_host,
+    extract_domain,
+    get_dedup_key,
+    is_safe_retrieval_url,
+    normalize_domain_list,
+    normalize_url,
+)
 
 _MAX_SAFE_LIMIT = 100
 _MAX_CRAWL_PAGES = 30
@@ -62,28 +73,129 @@ def _coerce_bounded_float(raw: Any, *, default: float, minimum: float, maximum: 
     return max(minimum, min(parsed, maximum))
 
 
-_REDOS_NESTED_QUANTIFIER_RE = re.compile(r"\([^()]*[+*?][^()]*\)[+*?{]|\([^()]*\{\d+,?\d*\}[^()]*\)[+*?{]")
-_REDOS_BACKREF_RE = re.compile(r"\\[1-9]")
+_REPEAT_OPS = (_sre_parser.MAX_REPEAT, _sre_parser.MIN_REPEAT, _sre_parser.POSSESSIVE_REPEAT)
+_UNSAFE_OPS = (_sre_parser.GROUPREF, _sre_parser.GROUPREF_EXISTS)
+
+
+def _branch_leading_char(branch: Any) -> tuple[bool, int | None]:
+    """Return (is_simple_disjoint_literal_start, ord_char) for the first atom of a branch."""
+    if not branch:
+        return False, None
+    op, av = branch[0]
+    if op is _sre_parser.LITERAL and isinstance(av, int):
+        return True, chr(av).lower().encode("utf-8", errors="ignore")[0] if av < 128 else av
+    return False, None
+
+
+def _ast_has_quantifier(nodes: Any) -> bool:
+    stack: list[Any] = [nodes]
+    while stack:
+        cur = stack.pop()
+        for op, av in cur:
+            if op in _REPEAT_OPS:
+                min_r, max_r, sub = av
+                if max_r == _sre_parser.MAXREPEAT or max_r > 1 or min_r != max_r:
+                    return True
+                stack.append(sub)
+            elif op in (_sre_parser.SUBPATTERN, _sre_parser.ATOMIC_GROUP):
+                stack.append(av[-1])
+            elif op is _sre_parser.BRANCH:
+                stack.extend(av[1])
+            elif op in (_sre_parser.ASSERT, _sre_parser.ASSERT_NOT):
+                stack.append(av[1])
+    return False
+
+
+def _validate_regex_nodes(nodes: Any, *, depth: int, in_repeat: bool, stats: dict[str, int]) -> tuple[bool, int, int]:
+    if depth > 4:
+        return False, 0, 0
+    seq_unbounded = 0
+    seq_variable = 0
+    for op, av in nodes:
+        stats["nodes"] += 1
+        if stats["nodes"] > 200:
+            return False, seq_unbounded, seq_variable
+        if op in _UNSAFE_OPS:
+            return False, seq_unbounded, seq_variable
+        if op in (_sre_parser.ASSERT, _sre_parser.ASSERT_NOT):
+            if in_repeat:
+                return False, seq_unbounded, seq_variable
+            stats["asserts"] += 1
+            if stats["asserts"] > 1:
+                return False, seq_unbounded, seq_variable
+            ok, _, _ = _validate_regex_nodes(av[1], depth=depth + 1, in_repeat=in_repeat, stats=stats)
+            if not ok:
+                return False, seq_unbounded, seq_variable
+        elif op in _REPEAT_OPS:
+            min_r, max_r, sub = av
+            is_unbounded = max_r == _sre_parser.MAXREPEAT
+            is_variable = min_r != max_r
+            if is_unbounded:
+                seq_unbounded += 1
+                if seq_unbounded >= 2:
+                    return False, seq_unbounded, seq_variable
+            if is_variable:
+                seq_variable += 1
+                if seq_variable >= 3:
+                    return False, seq_unbounded, seq_variable
+            if max_r > 1 or is_unbounded:
+                if in_repeat:
+                    return False, seq_unbounded, seq_variable
+                if _ast_has_quantifier(sub):
+                    return False, seq_unbounded, seq_variable
+                ok, _, _ = _validate_regex_nodes(sub, depth=depth + 1, in_repeat=True, stats=stats)
+                if not ok:
+                    return False, seq_unbounded, seq_variable
+            else:
+                ok, _, _ = _validate_regex_nodes(sub, depth=depth + 1, in_repeat=in_repeat, stats=stats)
+                if not ok:
+                    return False, seq_unbounded, seq_variable
+        elif op in (_sre_parser.SUBPATTERN, _sre_parser.ATOMIC_GROUP):
+            ok, sub_unb, sub_var = _validate_regex_nodes(av[-1], depth=depth + 1, in_repeat=in_repeat, stats=stats)
+            if not ok:
+                return False, seq_unbounded, seq_variable
+            # Accumulate unbounded/variable quantifier counts across capturing/atomic groups
+            # so payloads like (.*)(.*)(.*)(.*)x cannot bypass adjacent-quantifier limits.
+            seq_unbounded += sub_unb
+            seq_variable += sub_var
+            if seq_unbounded >= 2 or seq_variable >= 3:
+                return False, seq_unbounded, seq_variable
+        elif op is _sre_parser.BRANCH:
+            branches = av[1]
+            if in_repeat:
+                # Inside a quantifier, allow alternation only if every branch starts with
+                # a distinct single literal char (prevents overlapping alternations like (a|aa)+).
+                seen_starts: set[int] = set()
+                for br in branches:
+                    ok_lit, ch_key = _branch_leading_char(br)
+                    if not ok_lit or ch_key is None or ch_key in seen_starts:
+                        return False, seq_unbounded, seq_variable
+                    seen_starts.add(ch_key)
+            max_br_unb = 0
+            max_br_var = 0
+            for br in branches:
+                ok, br_unb, br_var = _validate_regex_nodes(br, depth=depth + 1, in_repeat=in_repeat, stats=stats)
+                if not ok:
+                    return False, seq_unbounded, seq_variable
+                max_br_unb = max(max_br_unb, br_unb)
+                max_br_var = max(max_br_var, br_var)
+            seq_unbounded += max_br_unb
+            seq_variable += max_br_var
+            if seq_unbounded >= 2 or seq_variable >= 3:
+                return False, seq_unbounded, seq_variable
+    return True, seq_unbounded, seq_variable
 
 
 def _is_safe_path_regex(pattern: str) -> bool:
-    """Reject regex constructs prone to catastrophic backtracking (ReDoS)."""
-    if len(pattern) > 200:
+    """Reject regex constructs prone to catastrophic backtracking (ReDoS) via AST inspection."""
+    if not pattern or len(pattern) > 200:
         return False
-    if _REDOS_BACKREF_RE.search(pattern):
+    try:
+        parsed = _sre_parser.parse(pattern, flags=re.IGNORECASE)
+    except re.error:
         return False
-    if _REDOS_NESTED_QUANTIFIER_RE.search(pattern):
-        return False
-    # Reject deeply nested groups or excessive quantifiers in a single path pattern
-    depth = 0
-    max_depth = 0
-    for ch in pattern:
-        if ch == "(":
-            depth += 1
-            max_depth = max(max_depth, depth)
-        elif ch == ")" and depth > 0:
-            depth -= 1
-    return max_depth <= 4
+    ok, _, _ = _validate_regex_nodes(parsed, depth=0, in_repeat=False, stats={"nodes": 0, "asserts": 0})
+    return ok
 
 
 def _compile_path_patterns(raw_patterns: list[str] | str | None) -> list[re.Pattern[str]]:
@@ -100,19 +212,34 @@ def _compile_path_patterns(raw_patterns: list[str] | str | None) -> list[re.Patt
     return compiled
 
 
+def _dns_cache_key(candidate_url: str) -> str:
+    """Return normalized FQDN host:port preserving subdomains such as ``www.``."""
+    try:
+        parsed = urllib.parse.urlsplit(candidate_url)
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").strip("[]").rstrip(".").lower()
+    if not host:
+        return ""
+    idna_host = _encode_idna_host(host)
+    norm_host = (idna_host or host).strip("[]").rstrip(".").lower()
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    return f"{norm_host}:{port}"
+
+
 def _is_safe_url_cached(candidate_url: str, host_dns_cache: dict[str, bool] | None = None) -> bool:
     if not is_safe_retrieval_url(candidate_url, resolve_dns=False):
         return False
     if host_dns_cache is None:
         return is_safe_retrieval_url(candidate_url, resolve_dns=True)
-    dom = extract_domain(candidate_url).lower()
-    if not dom:
+    key = _dns_cache_key(candidate_url)
+    if not key:
         return False
-    cached = host_dns_cache.get(dom)
+    cached = host_dns_cache.get(key)
     if cached is not None:
         return cached
     ok = is_safe_retrieval_url(candidate_url, resolve_dns=True)
-    host_dns_cache[dom] = ok
+    host_dns_cache[key] = ok
     return ok
 
 
@@ -158,9 +285,11 @@ def _extract_sitemap_urls(sitemap_text: str, limit: int = 50) -> list[str]:
     if not sitemap_text:
         return []
     urls: list[str] = []
+    seen: set[str] = set()
     for m in re.finditer(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", sitemap_text[:300_000], re.IGNORECASE):
-        u = m.group(1).strip()
-        if is_safe_retrieval_url(u) and u not in urls:
+        u = _html_mod.unescape(m.group(1).strip())
+        if u not in seen and is_safe_retrieval_url(u):
+            seen.add(u)
             urls.append(u)
             if len(urls) >= limit:
                 break
@@ -184,7 +313,8 @@ def map_site(
 ) -> dict[str, Any]:
     """Discover and rank safe URLs under ``url`` via bounded BFS + optional sitemap hints."""
     t0 = time.perf_counter()
-    clean_seed = (url or "").strip()
+    clean_seed = url.strip() if isinstance(url, str) else ""
+    clean_instructions = instructions.strip() if isinstance(instructions, str) else ""
     if not clean_seed or not is_safe_retrieval_url(clean_seed, resolve_dns=True):
         return {
             "base_url": clean_seed,
@@ -202,7 +332,8 @@ def map_site(
 
     seed_norm = normalize_url(clean_seed) or clean_seed
     seed_dom = extract_domain(seed_norm)
-    host_dns_cache: dict[str, bool] = {seed_dom.lower(): True} if seed_dom else {}
+    seed_cache_key = _dns_cache_key(seed_norm)
+    host_dns_cache: dict[str, bool] = {seed_cache_key: True} if seed_cache_key else {}
     sel_paths = _compile_path_patterns(select_paths)
     exc_paths = _compile_path_patterns(exclude_paths)
     sel_doms = normalize_domain_list(select_domains)
@@ -232,21 +363,19 @@ def map_site(
         with contextlib.suppress(Exception):
             sm_res = _fetch(sitemap_url)
             sm_body = str(sm_res.get("raw_html") or sm_res.get("content") or "")
-            for sm_u in _extract_sitemap_urls(sm_body, limit=eff_limit):
+            for sm_u in _extract_sitemap_urls(sm_body, limit=max(eff_limit * 5, 200)):
                 norm_sm = normalize_url(sm_u) or sm_u
-                if (
-                    norm_sm not in discovered
-                    and len(discovered) < eff_limit
-                    and _url_matches_filters(
-                        norm_sm,
-                        seed_domain=seed_dom,
-                        allow_external=allow_external,
-                        select_paths=sel_paths,
-                        exclude_paths=exc_paths,
-                        select_domains=sel_doms,
-                        exclude_domains=exc_doms,
-                        host_dns_cache=host_dns_cache,
-                    )
+                if len(discovered) >= eff_limit:
+                    break
+                if norm_sm not in discovered and _url_matches_filters(
+                    norm_sm,
+                    seed_domain=seed_dom,
+                    allow_external=allow_external,
+                    select_paths=sel_paths,
+                    exclude_paths=exc_paths,
+                    select_domains=sel_doms,
+                    exclude_domains=exc_doms,
+                    host_dns_cache=host_dns_cache,
                 ):
                     discovered[norm_sm] = {"url": norm_sm, "depth": 1, "score": 0.6}
 
@@ -301,9 +430,9 @@ def map_site(
             break
 
     links_list = list(discovered.values())
-    if instructions and instructions.strip() and len(links_list) > 1:
+    if clean_instructions and len(links_list) > 1:
         reranker = get_shared_semantic_reranker()
-        scores = reranker.score_texts(instructions, [item["url"] for item in links_list])
+        scores = reranker.score_texts(clean_instructions, [item["url"] for item in links_list])
         for item, sc in zip(links_list, scores, strict=True):
             item["score"] = round(0.4 * item["score"] + 0.6 * sc, 4)
         links_list.sort(key=lambda x: float(x["score"]), reverse=True)
@@ -371,8 +500,10 @@ def crawl_site(
     exc_paths = _compile_path_patterns(exclude_paths)
     sel_doms = normalize_domain_list(select_domains)
     exc_doms = normalize_domain_list(exclude_domains)
-    seed_dom = extract_domain(mapped.get("base_url") or url)
-    crawl_dns_cache: dict[str, bool] = {seed_dom.lower(): True} if seed_dom else {}
+    base_url_norm = str(mapped.get("base_url") or url)
+    seed_dom = extract_domain(base_url_norm)
+    seed_cache_key = _dns_cache_key(base_url_norm)
+    crawl_dns_cache: dict[str, bool] = {seed_cache_key: True} if seed_cache_key else {}
     if sel_paths or exc_paths or sel_doms or exc_doms:
         filtered_targets = [
             u
@@ -391,23 +522,26 @@ def crawl_site(
         target_urls = filtered_targets[:eff_limit]
     prefetched: dict[str, dict[str, Any]] = dict(mapped.get("_prefetched_pages") or {})
     missing_urls = [u for u in target_urls if u not in prefetched and _is_safe_url_cached(u, crawl_dns_cache)]
+    warnings: list[str] = []
+    partial = False
 
     if missing_urls and time.monotonic() < deadline:
         rem = max(0.5, deadline - time.monotonic())
 
         def _make_scrape_task(target_u: str) -> Callable[[], dict[str, Any]]:
             def _run() -> dict[str, Any]:
+                task_rem = max(0.5, deadline - time.monotonic())
                 res = call_with_supported_kwargs(
                     scrape_func,
                     target_u,
                     max_length=eff_max_length,
-                    timeout=min(8.0, rem),
+                    timeout=min(8.0, task_rem),
                 )
                 return res if isinstance(res, dict) else {"error": "invalid scrape response"}
 
             return _run
 
-        completed, errors, _timed_out = run_daemon_tasks(
+        completed, errors, timed_out = run_daemon_tasks(
             [(u, _make_scrape_task(u)) for u in missing_urls],
             max_workers=min(4, len(missing_urls)),
             timeout=rem,
@@ -417,11 +551,18 @@ def crawl_site(
             prefetched[u_res] = p_res
         for u_res, exc in errors:
             prefetched[u_res] = {"error": str(exc)}
+        if timed_out:
+            partial = True
+            warnings.append("Crawl timed out before fetching all discovered pages.")
+    elif missing_urls:
+        partial = True
+        warnings.append("Crawl deadline reached before fetching remaining pages.")
 
     chunker = HeadingPassageChunker()
     reranker = get_shared_semantic_reranker()
     seen_hashes: list[int] = []
     crawled_results: list[dict[str, Any]] = []
+    score_bodies: list[str] = []
 
     for u in target_urls:
         raw_p = prefetched.get(u) or {}
@@ -432,7 +573,12 @@ def crawl_site(
         parsed_html = (
             extract_html_content(raw_html, url=u, output_format=output_format, include_links=True, include_images=True)
             if raw_html
-            else {"content": raw_content, "markdown": raw_content, "images": [], "favicon": ""}
+            else {
+                "content": raw_content,
+                "markdown": str(raw_p.get("markdown") or raw_content),
+                "images": list(raw_p.get("images") or []),
+                "favicon": str(raw_p.get("favicon") or ""),
+            }
         )
         body = str(parsed_html.get("content") or raw_content).strip()
         if not body:
@@ -453,7 +599,7 @@ def crawl_site(
             max_passages=eff_chunks_per_source,
         )
         sec_flags = SecurityScanner.scan_for_injection(body[:20000])
-        rel_score = reranker.score_texts(focus, [body[:1500]])[0] if clean_instructions else 0.8
+        score_bodies.append(body[:1500])
 
         crawled_results.append(
             {
@@ -463,19 +609,28 @@ def crawl_site(
                 "images": list(parsed_html.get("images") or []),
                 "favicon": str(parsed_html.get("favicon") or ""),
                 "chunks": [p.to_dict() for p in passages],
-                "score": round(float(rel_score), 4),
+                "score": 0.8,
                 "security_flags": sec_flags,
             }
         )
 
-    if clean_instructions:
+    if clean_instructions and crawled_results:
+        # Score all crawled bodies in one batch so IDF reflects the whole crawl corpus.
+        batch_scores = reranker.score_texts(clean_instructions, score_bodies)
+        for item, rel_score in zip(crawled_results, batch_scores, strict=True):
+            item["score"] = round(float(rel_score), 4)
         crawled_results.sort(key=lambda r: float(r.get("score") or 0.0), reverse=True)
 
-    return {
-        "base_url": mapped.get("base_url") or url,
+    result_payload: dict[str, Any] = {
+        "base_url": base_url_norm,
         "results": crawled_results,
         "response_time": round(time.perf_counter() - t0, 3),
     }
+    if partial:
+        result_payload["partial"] = True
+    if warnings:
+        result_payload["warnings"] = warnings
+    return result_payload
 
 
 def _extract_seed_signature(text: str, title: str = "", url: str = "") -> str:
@@ -492,7 +647,8 @@ def _extract_seed_signature(text: str, title: str = "", url: str = "") -> str:
         if len(t) >= 3 and not t.isdigit():
             freq[t] = freq.get(t, 0) + 1
     top_terms = [k for k, _ in sorted(freq.items(), key=lambda kv: kv[1], reverse=True)[:8]]
-    sig = " ".join(base_parts + [t for t in top_terms if t.lower() not in " ".join(base_parts).lower()])
+    base_tokens = {t.lower() for t in MultilingualTokenizer.tokenize(" ".join(base_parts))}
+    sig = " ".join(base_parts + [t for t in top_terms if t.lower() not in base_tokens])
     return sig.strip()[:180] or url
 
 
@@ -530,6 +686,8 @@ def find_similar(
         seed_scrape_error = str(exc)
     seed_body = str(seed_scrape.get("content") or "") if isinstance(seed_scrape, dict) else ""
     seed_title = str(seed_scrape.get("title") or "") if isinstance(seed_scrape, dict) else ""
+    if not seed_scrape_error and isinstance(seed_scrape, dict) and seed_scrape.get("error"):
+        seed_scrape_error = str(seed_scrape["error"])
     if not seed_title and isinstance(seed_scrape, dict) and seed_scrape.get("raw_html"):
         seed_title = extract_html_title(str(seed_scrape["raw_html"]))
 
@@ -554,8 +712,11 @@ def find_similar(
     )
 
     # Filter out the seed URL itself & re-rank by semantic similarity to seed document
+    seed_key = get_dedup_key(seed_norm) or seed_norm
     seed_ref = f"{seed_title}\n{seed_body[:1500]}".strip() or seed_query
-    filtered: list[RetrievalResultItem] = [r for r in resp.results if normalize_url(r.url) != seed_norm]
+    filtered: list[RetrievalResultItem] = [
+        r for r in resp.results if (get_dedup_key(r.url) or normalize_url(r.url)) != seed_key
+    ]
     if filtered:
         reranker = get_shared_semantic_reranker()
         cand_texts = [f"{r.title}\n{r.snippet}\n{r.raw_content[:1200]}" for r in filtered]
@@ -566,7 +727,11 @@ def find_similar(
 
     capped = filtered[:eff_num_results]
     for idx, item in enumerate(capped, start=1):
-        item.id = f"src_{idx:02d}"
+        new_id = f"src_{idx:02d}"
+        item.id = new_id
+        for ev_idx, ev in enumerate(item.evidence, start=1):
+            ev.source_id = new_id
+            ev.id = f"{new_id}_ev_{ev_idx:02d}"
     resp.results = capped
     if seed_scrape_error and seed_scrape_error not in resp.warnings:
         resp.warnings.append(f"Seed page extraction failed: {seed_scrape_error[:200]}")

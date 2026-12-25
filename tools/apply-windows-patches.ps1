@@ -34,18 +34,29 @@ if ($exitCode -eq 0) {
     exit 0
 }
 elseif ($exitCode -eq 2 -and -not ($Strict -or ($patchArgs -contains "--strict"))) {
+    $isCheckOnly = ($patchArgs -contains "--check") -or ($patchArgs -contains "--dry-run")
     Write-Host ""
     Write-Host "[WARN] Some non-critical patches could not be applied due to upstream changes." -ForegroundColor Yellow
     Write-Host "  The SearXNG server will run, but some optional features or tweaks may be inactive." -ForegroundColor Yellow
-    Write-Host "  Check diagnostic report at: python\.patches_report.json" -ForegroundColor Yellow
+    if (-not $isCheckOnly) {
+        Write-Host "  Check diagnostic report at: python\.patches_report.json" -ForegroundColor Yellow
+    }
     Write-Host "  To diagnose, run: .\python\python.exe tools\apply-patches.py --check" -ForegroundColor Yellow
     exit 0
 }
 else {
+    $isCheckOnly = ($patchArgs -contains "--check") -or ($patchArgs -contains "--dry-run")
+    $isStrict = $Strict -or ($patchArgs -contains "--strict")
     Write-Host ""
-    Write-Host "[ERROR] Critical Windows patch failure detected (exit code: $exitCode)." -ForegroundColor Red
+    if ($isStrict) {
+        Write-Host "[ERROR] Windows patch verification failed under --strict (exit code: $exitCode)." -ForegroundColor Red
+    } else {
+        Write-Host "[ERROR] Critical Windows patch failure detected (exit code: $exitCode)." -ForegroundColor Red
+    }
     Write-Host "  Upstream SearXNG code has likely undergone breaking changes." -ForegroundColor Red
-    Write-Host "  Detailed failure analysis saved to: python\.patches_report.json" -ForegroundColor Red
+    if (-not $isCheckOnly) {
+        Write-Host "  Detailed failure analysis saved to: python\.patches_report.json" -ForegroundColor Red
+    }
     Write-Host "  To inspect failure details, run:" -ForegroundColor Yellow
     Write-Host "    .\python\python.exe tools\apply-patches.py --check" -ForegroundColor Yellow
     Write-Host "  To roll back files to their pre-patch state, run:" -ForegroundColor Yellow

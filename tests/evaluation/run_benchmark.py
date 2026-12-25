@@ -31,6 +31,7 @@ TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
+from lexical_rerank import MultilingualTokenizer
 from llm_layer import OptionalLLMLayer
 from retrieval_models import RetrievalResponse, RetrievalResultItem
 from retrieval_service import RetrievalService
@@ -85,6 +86,62 @@ def calculate_ndcg(
     return min(1.0, dcg / idcg)
 
 
+def compute_citation_support(
+    answer_text: str,
+    cited_ids: list[str],
+    result_by_id: dict[str, RetrievalResultItem],
+) -> float:
+    """Measure fraction of cited claims whose content is lexically grounded in valid cited sources."""
+    if not answer_text or not cited_ids:
+        return 0.0
+    cite_re = re.compile(r"\[([A-Za-z0-9_,-]+(?:\s*,\s*[A-Za-z0-9_-]+)*)\]")
+    segments = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+|\n+", answer_text) if s.strip()]
+    claim_scores: list[float] = []
+    for seg in segments:
+        ids_in_seg: list[str] = []
+        for grp in cite_re.findall(seg):
+            for tok in grp.split(","):
+                cid = tok.strip()
+                if cid:
+                    ids_in_seg.append(cid)
+        if not ids_in_seg:
+            continue
+        clean_claim = cite_re.sub("", seg).strip()
+        claim_tokens = {t.lower() for t in MultilingualTokenizer.tokenize(clean_claim) if len(t) >= 2}
+        valid_texts: list[str] = []
+        for cid in ids_in_seg:
+            item = result_by_id.get(cid)
+            if item is not None:
+                valid_texts.append(" ".join([item.title, item.snippet, *(e.text for e in item.evidence)]))
+        if not valid_texts:
+            claim_scores.append(0.0)
+            continue
+        if not claim_tokens:
+            claim_scores.append(1.0 if len(valid_texts) == len(ids_in_seg) else 0.0)
+            continue
+        src_tokens = {t.lower() for t in MultilingualTokenizer.tokenize(" ".join(valid_texts)) if len(t) >= 2}
+        id_ratio = len(valid_texts) / len(ids_in_seg)
+        overlap = len(claim_tokens & src_tokens) / len(claim_tokens)
+        claim_scores.append(id_ratio * min(1.0, overlap / 0.4))
+    if claim_scores:
+        return round(sum(claim_scores) / len(claim_scores), 4)
+    # Fallback when cited_ids are provided without inline bracket markers
+    valid_count = sum(1 for cid in cited_ids if cid in result_by_id)
+    if valid_count == 0:
+        return 0.0
+    claim_tokens = {t.lower() for t in MultilingualTokenizer.tokenize(answer_text) if len(t) >= 2}
+    if not claim_tokens:
+        return round(valid_count / len(cited_ids), 4)
+    src_blob = " ".join(
+        " ".join([result_by_id[cid].title, result_by_id[cid].snippet, *(e.text for e in result_by_id[cid].evidence)])
+        for cid in cited_ids
+        if cid in result_by_id
+    )
+    src_tokens = {t.lower() for t in MultilingualTokenizer.tokenize(src_blob) if len(t) >= 2}
+    overlap = len(claim_tokens & src_tokens) / len(claim_tokens)
+    return round((valid_count / len(cited_ids)) * min(1.0, overlap / 0.4), 4)
+
+
 def compute_extract_success_rate(results: list[RetrievalResultItem]) -> float:
     """Fraction of attempted page scrapes that produced usable body text."""
     attempts = sum(1.0 for r in results if r.is_scraped or r.scrape_error)
@@ -108,6 +165,8 @@ def _compute_groundedness_metrics(
     snippet_and_ev_texts: list[str] = []
     useful_chars = 0
     for r in resp.results:
+        if r.title:
+            snippet_and_ev_texts.append(r.title)
         if r.snippet:
             snippet_and_ev_texts.append(r.snippet)
         for ev in r.evidence:
@@ -118,8 +177,10 @@ def _compute_groundedness_metrics(
     combined_low = "\n".join(snippet_and_ev_texts).lower()
     fact_terms = [f.lower() for f in expected_facts if f]
     if not fact_terms:
-        # Derive fallback terms from query words >= 3 chars
-        fact_terms = [w.lower() for w in re.findall(r"[A-Za-z0-9_+#.-]{3,}", resp.query.original)]
+        # Derive fallback terms via MultilingualTokenizer so CJK queries retain content terms
+        fact_terms = [t.lower() for t in MultilingualTokenizer.tokenize(resp.query.original) if len(t) >= 2]
+        if not fact_terms:
+            fact_terms = [w.lower() for w in re.findall(r"[A-Za-z0-9_+#.-]{3,}", resp.query.original)]
 
     if fact_terms:
         matched_facts = sum(1 for ft in fact_terms if ft in combined_low)
@@ -129,7 +190,9 @@ def _compute_groundedness_metrics(
 
     if all_evidence_texts:
         rel_passages = 0
-        q_words = {w.lower() for w in re.findall(r"[A-Za-z0-9_+#.-]{3,}", resp.query.original)}
+        q_words = {t.lower() for t in MultilingualTokenizer.tokenize(resp.query.original) if len(t) >= 2}
+        if not q_words:
+            q_words = {w.lower() for w in re.findall(r"[A-Za-z0-9_+#.-]{3,}", resp.query.original)}
         for pt in all_evidence_texts:
             p_low = pt.lower()
             if any(ft in p_low for ft in fact_terms) or any(qw in p_low for qw in q_words):
@@ -138,14 +201,13 @@ def _compute_groundedness_metrics(
     else:
         passage_precision = 0.0
 
-    # Citation support: synthesize grounded answer and measure supported citation density
+    # Citation support: verify both citation ID validity AND lexical grounding of cited claims
     synth = (llm_judge or OptionalLLMLayer()).synthesize_answer(resp.query.original, resp.results, depth="basic")
     ans_txt = str(synth.get("answer") or "")
     cited = synth.get("citations") or []
-    valid_ids = {r.id for r in resp.results}
+    result_by_id = {r.id: r for r in resp.results}
     if ans_txt:
-        supported = sum(1 for cid in cited if cid in valid_ids)
-        citation_support = min(1.0, supported / max(len(cited), 1)) if cited else 0.0
+        citation_support = compute_citation_support(ans_txt, cited, result_by_id)
     else:
         citation_support = 0.0
 
@@ -212,8 +274,8 @@ class OfflineRetrievalEvaluator:
             scraped_pages_map = fixture_data.get("scraped_pages", {})
             expected_info = self.expected.get(q_id, {})
 
-            rel_domains = set(expected_info.get("relevant_domains", []))
-            off_domains = set(expected_info.get("official_domains", []))
+            rel_domains: set[str] = {str(d) for d in expected_info.get("relevant_domains", [])}
+            off_domains: set[str] = {str(d) for d in expected_info.get("official_domains", [])}
             expected_facts = list(expected_info.get("expected_facts", []))
 
             def mock_search_func(_raw=raw_search_results, **kwargs: Any) -> dict[str, Any]:
@@ -270,28 +332,31 @@ class OfflineRetrievalEvaluator:
                 if matched_off:
                     relevance_list.append(2.0)
                     official_found = True
-                    matched_rel_domains.update(matched_rel or matched_off)
+                    # Count only the longest matching domain to avoid double-counting parent/subdomain pairs
+                    best_dom = max(matched_rel or matched_off, key=len)
+                    matched_rel_domains.add(best_dom)
                     if mrr_rank == 0:
                         mrr_rank = idx
                 elif matched_rel:
                     relevance_list.append(1.0)
-                    matched_rel_domains.update(matched_rel)
+                    best_dom = max(matched_rel, key=len)
+                    matched_rel_domains.add(best_dom)
                     if mrr_rank == 0:
                         mrr_rank = idx
                 else:
                     relevance_list.append(0.0)
 
-            p_at_5 = (
-                sum(1.0 for s in relevance_list[:5] if s > 0) / min(5, max(len(relevance_list), 1))
-                if relevance_list
-                else 0.0
-            )
+            # True Precision@5 always uses fixed denominator 5.0
+            p_at_5 = sum(1.0 for s in relevance_list[:5] if s > 0) / 5.0
             recall_at_10 = min(1.0, len(matched_rel_domains) / max(len(rel_domains), 1))
             mrr = 1.0 / mrr_rank if mrr_rank > 0 else 0.0
             ndcg_10 = calculate_ndcg(relevance_list, 10, ideal_scores=fixture_ideal_scores or None)
 
-            raw_len = max(len(raw_search_results), 1)
-            dedup_rate = max(0.0, (raw_len - len(resp.results)) / raw_len)
+            raw_len = len(raw_search_results)
+            raw_dups = max(0, raw_len - len(seen_fixture_urls))
+            returned_norms = {normalize_url(r.url) for r in resp.results if r.url}
+            remaining_dups = max(0, len(resp.results) - len(returned_norms))
+            dedup_rate = max(0.0, (raw_dups - remaining_dups) / raw_dups) if raw_dups > 0 else 0.0
 
             has_evidence_count = sum(1.0 for r in resp.results if len(r.evidence) > 0)
             evidence_rate = has_evidence_count / max(len(resp.results), 1)
@@ -333,7 +398,7 @@ class OfflineRetrievalEvaluator:
 
 
 def evaluate_mcp_tool_routing() -> dict[str, Any]:
-    """Benchmark MCP tool selection clarity across consolidated tool descriptions."""
+    """Score MCP tool descriptions via lexical similarity against routing scenarios (manifest heuristic)."""
     import mcp_server
 
     scenarios: list[tuple[str, str]] = [
@@ -347,24 +412,28 @@ def evaluate_mcp_tool_routing() -> dict[str, Any]:
         ("Discover competitors similar to https://exa.ai", "find_similar"),
     ]
     tool_defs = mcp_server.CONSOLIDATED_TOOLS_DEFINITIONS
-    tool_names = {str(t.get("name") or "") for t in tool_defs}
+    tool_tokens: dict[str, set[str]] = {}
+    for t in tool_defs:
+        name = str(t.get("name") or "")
+        desc = str(t.get("description") or "")
+        text = f"{name.replace('_', ' ')} {desc}"
+        tool_tokens[name] = {tok.lower() for tok in MultilingualTokenizer.tokenize(text) if len(tok) >= 2}
+    tool_names = set(tool_tokens.keys())
     missing_tools = sorted({expected for _, expected in scenarios} - tool_names)
     correct = 0
     for prompt, expected_tool in scenarios:
-        p_low = prompt.lower()
-        has_url = "https://" in p_low or "http://" in p_low
-        if "similar" in p_low or "competitor" in p_low:
-            chosen = "find_similar"
-        elif "crawl" in p_low or "map" in p_low or "all docs" in p_low:
-            chosen = "web_crawl"
-        elif has_url and any(w in p_low for w in ("read", "extract", "scrape", "contents", "markdown from")):
-            chosen = "web_extract"
-        else:
-            chosen = "web_search"
+        p_tokens = {tok.lower() for tok in MultilingualTokenizer.tokenize(prompt) if len(tok) >= 2}
+        # Pick tool whose actual name+description has highest token overlap with scenario prompt
+        scored = sorted(
+            ((len(p_tokens & toks), tname) for tname, toks in tool_tokens.items()),
+            key=lambda pair: (-pair[0], pair[1]),
+        )
+        chosen = scored[0][1] if scored and scored[0][0] > 0 else ""
         if chosen == expected_tool and expected_tool in tool_names:
             correct += 1
 
     return {
+        "evaluation_kind": "description_lexical_overlap_heuristic",
         "consolidated_tool_count": len(tool_defs),
         "scenarios": len(scenarios),
         "correct": correct,
@@ -378,7 +447,7 @@ def _live_compare(
 ) -> dict[str, Any]:
     """Run live comparison against local SearXNG and optionally Tavily / Exa APIs."""
     sample = queries[:limit]
-    report: dict[str, Any] = {"queries_tested": len(sample), "local": [], "tavily": [], "exa": []}
+    report: dict[str, Any] = {"queries_tested": len(sample), "local": [], "tavily": [], "exa": [], "errors": []}
 
     def _post_json(url: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[dict[str, Any], float]:
         t0 = time.perf_counter()
@@ -387,34 +456,43 @@ def _live_compare(
             data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
         return data, round((time.perf_counter() - t0) * 1000.0, 2)
 
+    local_api_key = (os.environ.get("SEARXNG_API_KEY") or "").strip()
+    local_headers: dict[str, str] = {"Content-Type": "application/json"}
+    if local_api_key:
+        local_headers["X-API-Key"] = local_api_key
+
     tavily_key = (os.environ.get("TAVILY_API_KEY") or "").strip()
     exa_key = (os.environ.get("EXA_API_KEY") or "").strip()
 
     for q_entry in sample:
         q = q_entry["query"]
-        with contextlib.suppress(Exception):
+        try:
             loc_data, loc_ms = _post_json(
                 f"{base_url.rstrip('/')}/api/retrieval",
                 {"query": q, "mode": "balanced", "count": 5},
-                {"Content-Type": "application/json"},
+                local_headers,
             )
             report["local"].append(
                 {"id": q_entry["id"], "latency_ms": loc_ms, "count": len(loc_data.get("results") or [])}
             )
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            report["errors"].append({"target": "local", "id": q_entry["id"], "error": type(exc).__name__})
 
         if compare_tavily and tavily_key:
-            with contextlib.suppress(Exception):
+            try:
                 tav_data, tav_ms = _post_json(
                     "https://api.tavily.com/search",
-                    {"api_key": tavily_key, "query": q, "search_depth": "basic", "max_results": 5},
-                    {"Content-Type": "application/json"},
+                    {"query": q, "search_depth": "basic", "max_results": 5},
+                    {"Content-Type": "application/json", "Authorization": f"Bearer {tavily_key}"},
                 )
                 report["tavily"].append(
                     {"id": q_entry["id"], "latency_ms": tav_ms, "count": len(tav_data.get("results") or [])}
                 )
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+                report["errors"].append({"target": "tavily", "id": q_entry["id"], "error": type(exc).__name__})
 
         if compare_exa and exa_key:
-            with contextlib.suppress(Exception):
+            try:
                 exa_data, exa_ms = _post_json(
                     "https://api.exa.ai/search",
                     {"query": q, "numResults": 5, "contents": {"highlights": True}},
@@ -423,6 +501,8 @@ def _live_compare(
                 report["exa"].append(
                     {"id": q_entry["id"], "latency_ms": exa_ms, "count": len(exa_data.get("results") or [])}
                 )
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+                report["errors"].append({"target": "exa", "id": q_entry["id"], "error": type(exc).__name__})
 
     return report
 
@@ -442,9 +522,12 @@ def _load_suite(suite_name: str) -> tuple[list[dict[str, str]], dict[str, Any], 
     expected: dict[str, Any] = {}
 
     packs: list[tuple[str, str, str, str]] = []
-    if suite_name in ("core", "all"):
+    if suite_name == "core":
         packs.append(("queries_ja.jsonl", "queries_en.jsonl", "expected_sources.json", "offline_fixtures.json"))
-    if suite_name in ("expanded", "all"):
+    elif suite_name == "expanded":
+        packs.append(("suite_160_ja.jsonl", "suite_160_en.jsonl", "suite_160_expected.json", "suite_160_fixtures.json"))
+    elif suite_name == "all":
+        packs.append(("queries_ja.jsonl", "queries_en.jsonl", "expected_sources.json", "offline_fixtures.json"))
         packs.append(("suite_160_ja.jsonl", "suite_160_en.jsonl", "suite_160_expected.json", "suite_160_fixtures.json"))
 
     for ja_fn, en_fn, exp_fn, fix_fn in packs:
@@ -505,11 +588,7 @@ def main() -> int:
     if not queries:
         print(f"No benchmark queries found for suite {args.suite!r} in {EVAL_DIR}", file=sys.stderr)
         return 1
-    # Use temp merged evaluator when expanded or all
-    evaluator = OfflineRetrievalEvaluator(
-        os.path.join(EVAL_DIR, "offline_fixtures.json"),
-        os.path.join(EVAL_DIR, "expected_sources.json"),
-    )
+    evaluator = OfflineRetrievalEvaluator.__new__(OfflineRetrievalEvaluator)
     evaluator.fixtures = fixtures
     evaluator.expected = expected
 
@@ -630,7 +709,10 @@ def main() -> int:
         )
 
     if args.save_report:
-        with open(args.save_report, "w", encoding="utf-8") as rf:
+        report_parent = os.path.dirname(os.path.abspath(args.save_report))
+        if report_parent:
+            os.makedirs(report_parent, exist_ok=True)
+        with open(args.save_report, "w", encoding="utf-8", newline="\n") as rf:
             json.dump(summary_data, rf, indent=2, ensure_ascii=False)
 
     if not args.json:
@@ -669,13 +751,30 @@ def main() -> int:
             print(f"REGRESSION: {m} Answerability {d['answerability']} < {args.min_answerability}", file=sys.stderr)
             exit_code = 1
 
-    if args.baseline and os.path.exists(args.baseline):
-        with open(args.baseline, encoding="utf-8") as bf:
-            base_data = json.load(bf)
-        for m in modes_to_test:
-            if m in base_data and summary_data[m]["ndcg_at_10"] + 0.02 < float(base_data[m].get("ndcg_at_10", 0.0)):
-                print(f"BASELINE REGRESSION: {m} nDCG@10 regressed", file=sys.stderr)
-                exit_code = 1
+    if args.baseline:
+        if not os.path.exists(args.baseline):
+            print(f"BASELINE ERROR: baseline file not found: {args.baseline}", file=sys.stderr)
+            exit_code = 1
+        else:
+            with open(args.baseline, encoding="utf-8") as bf:
+                base_data = json.load(bf)
+            for m in modes_to_test:
+                if m not in base_data:
+                    continue
+                for metric_key, tolerance in (
+                    ("ndcg_at_10", 0.02),
+                    ("precision_at_5", 0.02),
+                    ("recall_at_10", 0.02),
+                    ("answerability", 0.02),
+                ):
+                    base_val = float(base_data[m].get(metric_key, 0.0))
+                    curr_val = float(summary_data[m].get(metric_key, 0.0))
+                    if curr_val + tolerance < base_val:
+                        print(
+                            f"BASELINE REGRESSION: {m} {metric_key} {curr_val:.4f} < {base_val:.4f} (tol {tolerance})",
+                            file=sys.stderr,
+                        )
+                        exit_code = 1
 
     return exit_code
 

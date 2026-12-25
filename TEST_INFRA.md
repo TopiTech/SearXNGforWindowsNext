@@ -41,13 +41,15 @@ tests/e2e/
 ├── __init__.py
 ├── client.py                                 # Opaque-box client & server manager
 ├── run_e2e_tests.py                          # Unified CLI test runner
-├── test_tier1_feature_coverage.py            # Tier 1: 37 Feature Coverage tests
-├── test_tier2_boundary_corner_cases.py       # Tier 2: 34 Boundary & Corner Case tests
-├── test_tier3_cross_feature.py               # Tier 3: 9 Cross-Feature Interaction tests
-└── test_tier4_real_world_scenarios.py        # Tier 4: 5 Real-World Workflow tests
+├── test_tier1_feature_coverage.py            # Tier 1: Feature Coverage tests
+├── test_tier2_boundary_corner_cases.py       # Tier 2: Boundary & Corner Case tests
+├── test_tier3_cross_feature.py               # Tier 3: Cross-Feature Interaction tests
+└── test_tier4_real_world_scenarios.py        # Tier 4: Real-World Workflow tests
 ```
 
-### Tier 1: Feature Coverage (37 Tests)
+> **Note**: When running E2E tests against an already-started server, ensure it runs with `SEARXNG_RATE_LIMIT=false` to avoid HTTP 429 from rapid test requests.
+
+### Tier 1: Feature Coverage
 Validates primary functional behavior across all public API endpoints and CLI utilities:
 - **/search**: HTML UI rendering, standard SearXNG JSON schema, GenAI `json_lite` schema, category filtering (`categories=it`), time range filtering (`time_range=month`), engine selection (`engines=duckduckgo`), and autocompletion (`/autocompleter`).
 - **/scrape**: HTTP GET query extraction, form POST (`application/x-www-form-urlencoded`), JSON POST (`application/json`), client-side `max_length` truncation, focus keyword analysis (`/api/scrape_analyze`), and missing URL rejection (400).

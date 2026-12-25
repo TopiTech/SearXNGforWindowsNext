@@ -57,9 +57,15 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
         # Step 4: Agent constructs synthesized RAG prompt using agentic_search utilities
         import agentic_search
 
-        context_text = scrape_resp.json().get("content", "") if scrape_resp.status_code == 200 else "Fallback text"
+        if scrape_resp.status_code == 200:
+            context_text = scrape_resp.json().get("content", "")
+            self.assertTrue(len(context_text) > 0, "Expected non-empty content on HTTP 200 scrape")
+        else:
+            context_text = "Fallback text"
         rag_prompt = agentic_search.build_rag_prompt("FastAPI lifespan async contextmanager", context_text)
         self.assertIn("FastAPI lifespan async contextmanager", rag_prompt)
+        self.assertIn("<user_query>", rag_prompt)
+        self.assertIn("<sources>", rag_prompt)
         self.assertIn(context_text[:20], rag_prompt)
 
     def test_scenario_multi_engine_aggregation_and_deduplication(self) -> None:
@@ -90,9 +96,25 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
 
     def test_scenario_complete_maintenance_lifecycle(self) -> None:
         """Scenario 3: Complete maintenance lifecycle (secret -> patches -> health -> settings -> CLI)."""
-        # 1. Verify instance secret key
-        key_proc = E2ECLIRunner.run_ensure_secret_key()
-        self.assertEqual(key_proc.returncode, 0)
+        import tempfile
+
+        from tests.e2e.client import PYTHON_EXE, TOOLS_DIR
+
+        # 1. Verify instance secret key in isolated temp directory (do not touch real config/)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            code = (
+                "import importlib.util, os, sys; "
+                f"cfg = {tmpdir!r}; "
+                "ex = os.path.join(cfg, 'settings.yml.example'); "
+                "open(ex, 'w', encoding='utf-8').write('server:\\n  secret_key: \"ultrasecretkey\"\\n'); "
+                f"spec = importlib.util.spec_from_file_location('esk', {os.path.join(TOOLS_DIR, 'ensure-secret-key.py')!r}); "
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                "mod.CONFIG_DIR = cfg; mod.SETTINGS_PATH = os.path.join(cfg, 'settings.yml'); "
+                "mod.SETTINGS_EXAMPLE_PATH = ex; mod.SECRET_KEY_PATH = os.path.join(cfg, 'secret.key'); "
+                "sys.exit(mod.main())"
+            )
+            key_proc = E2ECLIRunner.run_cmd([PYTHON_EXE, "-c", code])
+        self.assertEqual(key_proc.returncode, 0, key_proc.stderr)
 
         # 2. Verify patch status
         patch_proc = E2ECLIRunner.run_apply_patches(["--check", "--json"])

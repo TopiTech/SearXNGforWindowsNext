@@ -36,6 +36,8 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import zlib
+from collections import OrderedDict
 from collections.abc import Callable
 from html.parser import HTMLParser
 from typing import Any
@@ -225,9 +227,17 @@ def _scrape_url_direct(
 
     Falls back to searxng_client.scrape when webapp_mod is unavailable.
     """
-    clean_url = (url or "").strip()
-    if not clean_url:
+    # Reject control/whitespace chars BEFORE stripping so trailing \x1f etc. cannot slip through.
+    if not isinstance(url, str) or not url.strip():
         return {"url": "", "content": "", "error": "URL が指定されていません。"}
+    if url_normalizer.contains_forbidden_url_chars(url):
+        return {
+            "url": url.strip(),
+            "content": "",
+            "error": "スクレイピング拒否 (400): Invalid URL: contains control characters or whitespace",
+            "error_code": "blocked",
+        }
+    clean_url = url.strip()
 
     if (
         webapp_mod is None
@@ -342,7 +352,9 @@ def _scrape_url_direct(
 
     try:
         parsed = _parse_url(clean_url)
-    except (ValueError, RuntimeError, blocked_exc_cls) as exc:
+    except blocked_exc_cls as exc:
+        return {"url": clean_url, "content": "", "error": f"スクレイピング拒否 (400): {exc}", "error_code": "blocked"}
+    except (ValueError, RuntimeError) as exc:
         return {"url": clean_url, "content": "", "error": f"スクレイピング拒否 (400): {exc}", "error_code": "blocked"}
 
     if parsed.scheme not in ("http", "https") or _is_static_host_blocked(parsed.hostname):
@@ -398,7 +410,8 @@ def _scrape_url_direct(
 
     try:
         httpx_mod = webapp_mod.httpx
-        verify_ssl = os.environ.get("SEARXNG_SCRAPE_VERIFY_SSL", "true").lower() in ("true", "1", "yes")
+        raw_verify = (os.environ.get("SEARXNG_SCRAPE_VERIFY_SSL", "true") or "").strip().lower()
+        verify_ssl = raw_verify not in ("false", "0", "no", "off")
         ua = (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
@@ -453,23 +466,70 @@ def _scrape_url_direct(
         resp_last_modified = ""
 
         def _read_stream_bytes_bounded(resp_obj: Any, read_dur: float) -> bytes:
-            cl_hdr = resp_obj.headers.get("content-length") if hasattr(resp_obj, "headers") else None
+            max_bytes = 5 * 1024 * 1024
+            r_headers = getattr(resp_obj, "headers", None) or {}
+            cl_hdr = r_headers.get("content-length")
             if cl_hdr:
                 cl_str = str(cl_hdr).strip()
-                if cl_str.isascii() and cl_str.isdigit() and (len(cl_str) > 15 or int(cl_str) > 5 * 1024 * 1024):
+                if cl_str.isascii() and cl_str.isdigit() and (len(cl_str) > 15 or int(cl_str) > max_bytes):
                     raise too_large_exc_cls()
             st = time.monotonic()
             chunks_b: list[bytes] = []
             tot_b = 0
-            for ch in resp_obj.iter_bytes():
+            raw_tot_b = 0
+            content_enc = str(r_headers.get("content-encoding") or "").strip().lower()
+            decomp: Any = None
+            if content_enc == "gzip":
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            elif content_enc == "deflate":
+                decomp = zlib.decompressobj(zlib.MAX_WBITS)
+            if decomp is not None and hasattr(resp_obj, "iter_raw"):
+                for raw_ch in resp_obj.iter_raw():
+                    if time.monotonic() - st > read_dur:
+                        raise TimeoutError("Response read timed out")
+                    raw_tot_b += len(raw_ch)
+                    if raw_tot_b > max_bytes:
+                        raise too_large_exc_cls()
+                    rem_b = (max_bytes - tot_b) + 1
+                    try:
+                        out_ch = decomp.decompress(raw_ch, rem_b)
+                    except zlib.error:
+                        if content_enc == "deflate" and tot_b == 0:
+                            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                            out_ch = decomp.decompress(raw_ch, rem_b)
+                        else:
+                            raise
+                    tot_b += len(out_ch)
+                    if tot_b > max_bytes or decomp.unconsumed_tail:
+                        raise too_large_exc_cls()
+                    if out_ch:
+                        chunks_b.append(out_ch)
+                tail_b = decomp.flush((max_bytes - tot_b) + 1)
+                tot_b += len(tail_b)
+                if tot_b > max_bytes:
+                    raise too_large_exc_cls()
+                if tail_b:
+                    chunks_b.append(tail_b)
+                return b"".join(chunks_b)
+            if content_enc in ("br", "zstd"):
+                raise ValueError(f"Unsupported compressed Content-Encoding: {content_enc}")
+            iterator = (
+                resp_obj.iter_raw()
+                if (hasattr(resp_obj, "iter_raw") and content_enc in ("", "identity"))
+                else resp_obj.iter_bytes()
+            )
+            for ch in iterator:
                 if time.monotonic() - st > read_dur:
-                    raise TimeoutError("PDF response read timed out")
+                    raise TimeoutError("Response read timed out")
                 tot_b += len(ch)
-                if tot_b > 5 * 1024 * 1024:
+                if tot_b > max_bytes:
                     raise too_large_exc_cls()
                 chunks_b.append(ch)
             return b"".join(chunks_b)
 
+        cur_etag = etag
+        cur_last_modified = last_modified
+        final_url = clean_url
         for _ in range(5):
             remaining_s = redirect_deadline - time.monotonic()
             if remaining_s <= 0:
@@ -484,11 +544,12 @@ def _scrape_url_direct(
             if (cur_parsed.scheme or "").lower() not in ("http", "https"):
                 raise blocked_exc_cls(f"Blocked invalid scheme during redirect: {cur_parsed.scheme}")
             safe_ips, original_host, port, safe_url = _resolve_safe_ip(current_url)
-            headers = {"User-Agent": ua}
-            if etag:
-                headers["If-None-Match"] = etag
-            if last_modified:
-                headers["If-Modified-Since"] = last_modified
+            final_url = safe_url
+            headers = {"User-Agent": ua, "Accept-Encoding": "gzip, deflate, identity"}
+            if cur_etag:
+                headers["If-None-Match"] = cur_etag
+            if cur_last_modified:
+                headers["If-Modified-Since"] = cur_last_modified
             with (
                 webapp_mod.pinned_dns(original_host, safe_ips, port),
                 active_client.stream("GET", safe_url, headers=headers, timeout=hop_timeout) as response,
@@ -502,15 +563,23 @@ def _scrape_url_direct(
                     resp_content_type = str(resp_headers.get("content-type") or "").lower()
                     resp_etag = str(resp_headers.get("etag") or "")
                     resp_last_modified = str(resp_headers.get("last-modified") or "")
+                    resp_enc_hint = str(resp_headers.get("content-encoding") or "").strip().lower()
                     is_pdf_hint = (
                         "application/pdf" in resp_content_type
                         or "application/x-pdf" in resp_content_type
+                        or "application/octet-stream" in resp_content_type
                         or current_url.split("?", 1)[0].split("#", 1)[0].lower().endswith(".pdf")
                     )
-                    if is_pdf_hint and hasattr(response, "iter_bytes"):
+                    if (is_pdf_hint or resp_enc_hint in ("gzip", "deflate")) and (
+                        hasattr(response, "iter_raw") or hasattr(response, "iter_bytes")
+                    ):
                         raw_bytes_payload = _read_stream_bytes_bounded(response, min(read_budget, 15.0))
                         if not content_extractor.is_pdf_payload(raw_bytes_payload, resp_content_type, current_url):
-                            downloaded = raw_bytes_payload.decode("utf-8", errors="replace")
+                            resp_charset = getattr(response, "encoding", None) or "utf-8"
+                            try:
+                                downloaded = raw_bytes_payload.decode(resp_charset, errors="replace")
+                            except LookupError, ValueError:
+                                downloaded = raw_bytes_payload.decode("utf-8", errors="replace")
                             raw_bytes_payload = None
                     else:
                         downloaded = webapp_mod._read_scrape_response(response, max_duration=min(read_budget, 15.0))
@@ -519,7 +588,7 @@ def _scrape_url_direct(
                 if not location or not location.strip():
                     raise RuntimeError(f"Redirect without Location header (status {response.status_code})")
                 try:
-                    current_url = urllib.parse.urljoin(safe_url, location.strip())
+                    next_url = urllib.parse.urljoin(safe_url, location.strip())
                 except ValueError as exc:
                     return {
                         "url": clean_url,
@@ -527,11 +596,14 @@ def _scrape_url_direct(
                         "error": f"リダイレクト先URLが不正です: {exc}",
                         "error_code": "blocked",
                     }
+                # Strip conditional cache headers on cross-origin redirects.
+                if searxng_client._origin_tuple(next_url) != searxng_client._origin_tuple(current_url):
+                    cur_etag = ""
+                    cur_last_modified = ""
+                current_url = next_url
         else:
             raise RuntimeError("Too many redirects")
 
-        # Handle PDF payloads cleanly
-        final_url = current_url or clean_url
         if raw_bytes_payload is not None:
             pdf_text = content_extractor.extract_pdf_text(raw_bytes_payload, max_chars=max(50000, max_length or 50000))
             if not pdf_text:
@@ -586,10 +658,9 @@ def _scrape_url_direct(
             except ValueError, RuntimeError, TypeError, AttributeError:
                 content_text = None
 
-        if downloaded and content_extractor.looks_like_spa_shell(downloaded, content_text or ""):
-            rendered = content_extractor.render_js_page_if_needed(
-                final_url, timeout_sec=max(2.0, min(8.0, redirect_deadline - time.monotonic()))
-            )
+        spa_rem = redirect_deadline - time.monotonic()
+        if downloaded and spa_rem > 0 and content_extractor.looks_like_spa_shell(downloaded, content_text or ""):
+            rendered = content_extractor.render_js_page_if_needed(final_url, timeout_sec=min(8.0, spa_rem))
             if rendered:
                 downloaded = rendered
                 parsed_rendered = content_extractor.extract_html_content(
@@ -622,7 +693,7 @@ def _scrape_url_direct(
             sample_html = downloaded[:1_000_000]
             raw_text = _strip_html_to_text(sample_html)
             if raw_text:
-                content_text = raw_text[:5000]
+                content_text = raw_text[: max(5000, max_length or 0)]
 
         if not content_text:
             return {
@@ -638,12 +709,15 @@ def _scrape_url_direct(
         if max_length and max_length > 0 and orig_len > max_length:
             content_text = content_text[:max_length]
             is_truncated = True
+        final_md = md_text or content_text
+        if max_length and max_length > 0 and len(final_md) > max_length:
+            final_md = final_md[:max_length]
 
         return {
             "url": clean_url,
             "final_url": final_url,
             "content": content_text,
-            "markdown": (md_text or content_text)[:max_length] if is_truncated else (md_text or content_text),
+            "markdown": final_md,
             "raw_html": downloaded,
             "images": assets.get("images", []) if include_images else [],
             "favicon": assets.get("favicon", ""),
@@ -668,12 +742,21 @@ def _scrape_url_direct(
             "error": f"スクレイピング拒否: {str(exc)[:120]}",
             "error_code": "blocked",
         }
-    except Exception as exc:  # noqa: BLE001
+    except TimeoutError:
+        logger.warning("Direct scrape timed out for %s", clean_url[:120])
         return {
             "url": clean_url,
             "content": "",
             "error_code": "fetch_error",
-            "error": f"取得失敗: {str(exc)[:120]}",
+            "error": "取得失敗: タイムアウトしました (deadline exceeded)。",
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Direct scrape failed for %s (%s)", clean_url[:120], type(exc).__name__)
+        return {
+            "url": clean_url,
+            "content": "",
+            "error_code": "fetch_error",
+            "error": "取得失敗: リモートページの取得中にエラーが発生しました。",
         }
 
 
@@ -743,10 +826,19 @@ def _capture_request_snapshot(webapp_mod: Any) -> dict[str, Any] | None:
         safe_env["wsgi.multithread"] = True
         safe_env["wsgi.multiprocess"] = False
         safe_env["wsgi.run_once"] = False
+        prefs_copy = prefs
+        with contextlib.suppress(Exception):
+            import copy
+
+            prefs_copy = copy.copy(prefs)
+            if hasattr(prefs, "engines"):
+                prefs_copy.engines = copy.copy(prefs.engines)
+            if hasattr(prefs, "key_value_settings") and isinstance(prefs.key_value_settings, dict):
+                prefs_copy.key_value_settings = dict(prefs.key_value_settings)
         return {
             "app": app_obj,
             "environ": safe_env,
-            "preferences": prefs,
+            "preferences": prefs_copy,
             "user_plugins": list(getattr(sxng_req, "user_plugins", []) or []),
         }
     except RuntimeError, ImportError, AttributeError:
@@ -783,7 +875,11 @@ def _search_in_process(
     def _run_with_resolved_req(sxng_req: Any, prefs: Any, plugins: list[Any]) -> dict[str, Any]:
         def _run_form(form_dict: dict[str, str]) -> dict[str, Any]:
             sq, _, _, _, _ = webapp_mod.get_search_query_from_webapp(prefs, form_dict)
-            if not getattr(sq, "engineref_list", None) and ("categories" in form_dict or "engines" in form_dict):
+            if (
+                not no_fallback
+                and not getattr(sq, "engineref_list", None)
+                and ("categories" in form_dict or "engines" in form_dict)
+            ):
                 fallback_form = {"q": clean_query}
                 if time_range.strip():
                     fallback_form["time_range"] = time_range.strip()
@@ -1378,7 +1474,10 @@ def get_engines_settings_data(
 
     for name, e in sorted(all_engines.items(), key=lambda kv: kv[0]):
         cats = list(getattr(e, "categories", None) or [])
-        def_disabled = bool(getattr(e, "disabled", False))
+        if not hasattr(e, "_sxng_default_disabled"):
+            with contextlib.suppress(AttributeError, TypeError):
+                e._sxng_default_disabled = bool(getattr(e, "disabled", False))
+        def_disabled = bool(getattr(e, "_sxng_default_disabled", getattr(e, "disabled", False)))
 
         # Determine enabled state
         if name in enabled_set:
@@ -1411,6 +1510,7 @@ def get_engines_settings_data(
             with contextlib.suppress(Exception):
                 rel_val = float(str(rel_pct))
                 if math.isfinite(rel_val):
+                    rel_pct = round(rel_val, 1)
                     total_reliability += rel_val
                     rel_count += 1
 
@@ -1620,7 +1720,7 @@ def sync_engines_to_settings_file_result(
     # each other's updates.
     with _SETTINGS_YML_LOCK:
         try:
-            with open(settings_path, "r", encoding="utf-8") as f:
+            with open(settings_path, "r", encoding="utf-8", newline="") as f:
                 content = f.read()
 
             lines = content.splitlines(keepends=True)
@@ -1628,10 +1728,11 @@ def sync_engines_to_settings_file_result(
             engines_start_idx: int | None = None
             engines_indent = 0
             for idx, line in enumerate(lines):
-                eng_m = re.match(r"^([ \t]*)engines[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?)?(?:\r?\n)?$", line)
+                # Anchor strictly to column 0 so nested `engines:` keys under other sections never match.
+                eng_m = re.match(r"^engines[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?)?(?:\r?\n)?$", line)
                 if eng_m:
                     engines_start_idx = idx + 1
-                    engines_indent = len(eng_m.group(1))
+                    engines_indent = 0
                     break
 
             section_end = len(lines)
@@ -1651,7 +1752,7 @@ def sync_engines_to_settings_file_result(
             found_engines: set[str] = set()
             if engines_start_idx is not None:
                 item_pat = re.compile(r"^(?P<indent>[ \t]*)-[ \t]*(?P<rest>[^\r\n]*)(?P<eol>\r?\n)?$")
-                dis_value_re = r"(?:true|false|yes|no|on|off|0|1)(?=$|[ \t]+#|[ \t]*$)"
+                dis_value_re = r"""(?:"(?:true|false|yes|no|on|off|0|1)"|'(?:true|false|yes|no|on|off|0|1)'|true|false|yes|no|on|off|0|1)(?=$|[ \t]+#|[ \t]*\r?$)"""
                 root_item_indent: int | None = None
                 out_lines: list[str] = list(lines[:engines_start_idx])
                 cursor = engines_start_idx
@@ -1822,6 +1923,7 @@ def sync_engines_to_settings_file_result(
                         suffix=".tmp",
                         delete=False,
                         encoding="utf-8",
+                        newline="",
                     ) as temp_file:
                         temp_path = temp_file.name
                         temp_file.write(new_content)
@@ -1889,15 +1991,15 @@ def apply_settings_cookies(response: Any, payload: dict[str, Any]) -> None:
     # from injected script.
     cookie_kwargs = {"max_age": cookie_max_age, "path": "/", "samesite": "Lax", "httponly": True}
     if payload.get("reset_preferences") is True:
-        for pref_cookie in ("safesearch", "autocomplete"):
+        for pref_cookie in ("safesearch", "autocomplete", "sxng_pref_mode"):
             if hasattr(response, "delete_cookie"):
                 response.delete_cookie(pref_cookie, path="/", samesite="Lax", httponly=True)
             else:
                 response.set_cookie(pref_cookie, "", max_age=0, path="/", samesite="Lax", httponly=True)
-    if "disabled_engines" in payload:
+    if "disabled_engines" in payload and isinstance(payload.get("disabled_engines"), list):
         clean_dis = _clean_engine_names(payload.get("disabled_engines"))
         response.set_cookie("disabled_engines", ",".join(clean_dis), **cookie_kwargs)
-    if "enabled_engines" in payload:
+    if "enabled_engines" in payload and isinstance(payload.get("enabled_engines"), list):
         clean_en = _clean_engine_names(payload.get("enabled_engines"))
         response.set_cookie("enabled_engines", ",".join(clean_en), **cookie_kwargs)
     if "safesearch" in payload:
@@ -1910,6 +2012,11 @@ def apply_settings_cookies(response: Any, payload: dict[str, Any]) -> None:
             ac_val = "off"
         if re.fullmatch(r"[a-z0-9_-]{1,32}", ac_val):
             response.set_cookie("autocomplete", ac_val, **cookie_kwargs)
+
+    if "default_mode" in payload:
+        dm_val = str(payload["default_mode"]).strip().lower()
+        if dm_val in ("deep", "balanced", "classic", "scrape"):
+            response.set_cookie("sxng_pref_mode", dm_val, **cookie_kwargs)
 
 
 def save_engines_settings_data(
@@ -1942,14 +2049,6 @@ def save_engines_settings_data(
     clean_dis = [name for name in clean_dis if name not in en_set]
     sync_error: str | None = None
     with _SETTINGS_YML_LOCK:
-        if has_engine_changes or not has_general_prefs:
-            sync_result = sync_engines_to_settings_file_result(clean_en, clean_dis)
-            synced_yml = sync_result.persisted
-            sync_error = sync_result.error
-        else:
-            synced_yml = True
-
-        # 2. Live in-memory update for the running process (keep engine state aligned)
         se = None
         if webapp_mod is not None:
             searx_pkg = getattr(webapp_mod, "searx", None)
@@ -1957,13 +2056,53 @@ def save_engines_settings_data(
                 se = getattr(searx_pkg, "engines", None)
         if se is None:
             se = sys.modules.get("searx.engines")
-        if se and hasattr(se, "engines"):
+        if se is not None and hasattr(se, "engines") and isinstance(se.engines, dict) and se.engines:
+            unknown_names = [n for n in (*clean_en, *clean_dis) if n not in se.engines]
+            if unknown_names:
+                return {
+                    "success": False,
+                    "disabled_engines_count": 0,
+                    "enabled_engines_count": 0,
+                    "synced_settings_yml": False,
+                    "error": f"Unknown engine(s): {', '.join(unknown_names[:5])}",
+                    "error_code": "unknown_engine",
+                }
+
+        if has_engine_changes or not has_general_prefs:
+            sync_result = sync_engines_to_settings_file_result(clean_en, clean_dis)
+            synced_yml = sync_result.persisted
+            sync_error = sync_result.error
+        else:
+            synced_yml = True
+
+        # Only mutate live in-memory engine state when persistence succeeded.
+        if synced_yml and se and hasattr(se, "engines"):
             for name in clean_en:
                 if name in se.engines:
-                    se.engines[name].disabled = False
+                    eng_obj = se.engines[name]
+                    if not hasattr(eng_obj, "_sxng_default_disabled"):
+                        with contextlib.suppress(AttributeError, TypeError):
+                            eng_obj._sxng_default_disabled = bool(getattr(eng_obj, "disabled", False))
+                    eng_obj.disabled = False
             for name in clean_dis:
                 if name in se.engines:
-                    se.engines[name].disabled = True
+                    eng_obj = se.engines[name]
+                    if not hasattr(eng_obj, "_sxng_default_disabled"):
+                        with contextlib.suppress(AttributeError, TypeError):
+                            eng_obj._sxng_default_disabled = bool(getattr(eng_obj, "disabled", False))
+                    eng_obj.disabled = True
+
+    if not synced_yml:
+        out_err: dict[str, Any] = {
+            "success": False,
+            "disabled_engines_count": 0,
+            "enabled_engines_count": 0,
+            "synced_settings_yml": False,
+            "error": sync_error or "Failed to persist settings.yml",
+        }
+        if sync_error:
+            out_err["sync_error"] = sync_error
+        return out_err
 
     # 3. Update active request preferences if available
     if webapp_mod is not None:
@@ -2263,11 +2402,16 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
   }
 
   function copyText(text, btn, doneLabel) {
+    if (btn && btn.dataset && btn.dataset.copying === '1') return;
     var orig = btn ? btn.innerHTML : '';
+    if (btn && btn.dataset) btn.dataset.copying = '1';
     var finish = function () {
       if (!btn) return;
       btn.innerHTML = doneLabel || '✅ コピー完了';
-      setTimeout(function () { btn.innerHTML = orig; }, 1600);
+      setTimeout(function () {
+        btn.innerHTML = orig;
+        if (btn.dataset) delete btn.dataset.copying;
+      }, 1600);
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(finish).catch(function () {
@@ -2685,14 +2829,14 @@ _EMBEDDED_AI_WORKSPACE_HTML = r"""<!DOCTYPE html>
   --text-main: #f1f5f9;
   --text-secondary: #94a3b8;
   --text-muted: #8494ac;
-  --accent: #6366f1;
-  --accent-hover: #818cf8;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
   --accent-soft: rgba(99, 102, 241, 0.14);
   --emerald: #10b981;
   --emerald-soft: rgba(16, 185, 129, 0.14);
   --amber: #f59e0b;
   --amber-soft: rgba(245, 158, 11, 0.14);
-  --danger: #ef4444;
+  --danger: #dc2626;
   --danger-soft: rgba(239, 68, 68, 0.14);
   --shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
 }
@@ -2711,7 +2855,7 @@ _EMBEDDED_AI_WORKSPACE_HTML = r"""<!DOCTYPE html>
   --accent-soft: rgba(79, 70, 229, 0.09);
   --emerald: #047857;
   --emerald-soft: rgba(5, 150, 105, 0.10);
-  --amber: #b45309;
+  --amber: #92400e;
   --amber-soft: rgba(180, 83, 9, 0.10);
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, 0.10);
@@ -3084,8 +3228,9 @@ main.workspace {
   padding: 0.32rem 0.6rem;
   font-size: 0.8rem;
 }
-.opt-select:focus, .opt-input:focus {
-  outline: none;
+.opt-select:focus-visible, .opt-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
   border-color: var(--accent);
 }
 .opt-input { min-width: 11rem; }
@@ -3347,7 +3492,7 @@ main.workspace {
   gap: 0.45rem;
   margin-top: 0.25rem;
 }
-.inline-scrape-drawer {
+.inline-scrape-drawer, .scrape-result-content {
   background: var(--bg-input);
   border: 1px solid var(--border-color);
   border-radius: 0.5rem;
@@ -3360,6 +3505,9 @@ main.workspace {
   overflow-wrap: anywhere;
   word-break: break-word;
   margin-top: 0.4rem;
+}
+.scrape-result-content {
+  max-height: none;
 }
 
 /* Skeleton Loading Cards */
@@ -3416,6 +3564,13 @@ main.workspace {
   position: sticky;
   top: 4.5rem;
   max-height: calc(100vh - 5.5rem);
+  min-height: 0;
+  overflow-y: auto;
+}
+.ctx-output-panel {
+  display: flex;
+  flex: 1;
+  min-height: 10rem;
 }
 .context-header {
   display: flex;
@@ -3452,7 +3607,10 @@ main.workspace {
 .ctx-tab:focus-visible { outline: 2px solid var(--accent); }
 .context-textarea {
   width: 100%;
+  flex: 1;
+  min-height: 12rem;
   height: 28rem;
+  max-height: 100%;
   background: var(--bg-input);
   border: 1px solid var(--border-color);
   border-radius: 0.5rem;
@@ -3463,7 +3621,7 @@ main.workspace {
   padding: 0.75rem;
   resize: vertical;
 }
-.context-textarea:focus { outline: none; border-color: var(--accent); }
+.context-textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
 
 /* Context Markdown Preview Container */
 .ctx-preview-container {
@@ -4232,6 +4390,15 @@ main.workspace {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 footer.ws-footer {
   text-align: center;
   padding: 1rem;
@@ -4255,11 +4422,13 @@ footer.ws-footer {
       <span class="status-dot" id="health-dot" role="img" aria-label="Checking server status" title="Checking server status"></span>
     </div>
 
-    <nav class="nav-tabs" role="tablist" aria-label="Workspace Modes">
-      <button type="button" class="nav-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="main-split-view" data-mode="deep" id="tab-deep">Deep Search</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="classic-search-view" data-mode="classic" id="tab-classic">Classic 検索</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="agent-hub-view" data-mode="agent" id="tab-agent">Agent Hub</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="settings-view" data-mode="settings" id="tab-settings">設定</button>
+    <nav aria-label="Workspace Modes">
+      <div class="nav-tabs" role="tablist" aria-label="Workspace Modes">
+        <button type="button" class="nav-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="main-split-view" data-mode="deep" id="tab-deep">Deep Search</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="classic-search-view" data-mode="classic" id="tab-classic">Classic 検索</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="agent-hub-view" data-mode="agent" id="tab-agent">Agent Hub</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="settings-view" data-mode="settings" id="tab-settings">設定</button>
+      </div>
     </nav>
 
     <div class="header-actions">
@@ -4417,8 +4586,8 @@ footer.ws-footer {
     </section>
 
     <!-- Telemetry & Quick Action Ribbon -->
-    <section class="telemetry-bar" id="telemetry-bar" role="status" aria-live="polite">
-      <div class="telemetry-left" id="telemetry-badges"></div>
+    <section class="telemetry-bar" id="telemetry-bar">
+      <div class="telemetry-left" id="telemetry-badges" role="status" aria-live="polite"></div>
       <div class="telemetry-right">
         <button type="button" class="btn btn-primary btn-sm" id="copy-md-main">
           <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></svg>
@@ -4441,7 +4610,7 @@ footer.ws-footer {
     <section class="split-grid" id="main-split-view" role="tabpanel" aria-labelledby="tab-deep">
       <div class="results-list" id="results-container" aria-live="polite" aria-busy="false">
         <div class="empty-state" id="initial-empty-state">
-          <h2>AI-First Unified Search &amp; Context Studio</h2>
+          <h1>AI-First Unified Search &amp; Context Studio</h1>
           <p>検索キーワードを入力すると Deep Search (並列本文抽出 + BM25パッセージ抽出) を実行し、URL を貼り付けると自動で単一ページ本文抽出に切り替わります。</p>
           <div class="sample-queries">
             <button type="button" class="chip sample-q" data-q="FastAPI lifespan context manager syntax">FastAPI lifespan context manager</button>
@@ -4463,14 +4632,16 @@ footer.ws-footer {
           </div>
         </div>
         <div class="context-tabs" role="tablist" aria-label="Context Output Format">
-          <button type="button" class="ctx-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="ctx-output" data-ctx="markdown">Markdown</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="prompt">RAG Prompt</button>
+          <button type="button" class="ctx-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="ctx-output-panel" data-ctx="markdown">Markdown</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="prompt">RAG Prompt</button>
           <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-preview" data-ctx="preview">Preview</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="json">JSON</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="curl">API / CLI</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="json">JSON</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="curl">API / CLI</button>
         </div>
-        <textarea id="ctx-output" class="context-textarea" readonly aria-label="Generated AI Context" placeholder="検索またはURL本文抽出を実行すると、ここにLLM貼り付け用の構造化Markdown・プロンプト・JSONが生成されます。"></textarea>
-        <div id="ctx-preview" class="ctx-preview-container" aria-label="Markdown Preview"></div>
+        <div id="ctx-output-panel" role="tabpanel" class="ctx-output-panel">
+          <textarea id="ctx-output" class="context-textarea" readonly aria-label="Generated AI Context" placeholder="検索またはURL本文抽出を実行すると、ここにLLM貼り付け用の構造化Markdown・プロンプト・JSONが生成されます。"></textarea>
+        </div>
+        <div id="ctx-preview" role="tabpanel" class="ctx-preview-container" aria-label="Markdown Preview"></div>
         <div class="token-progress-wrap">
           <span id="token-usage-label">0 / 3,000 tokens</span>
           <div class="token-bar-bg"><div class="token-bar-fill" id="token-bar-fill"></div></div>
@@ -4709,10 +4880,31 @@ footer.ws-footer {
 
       // AbortController for cancelable requests
       var currentAbortController = null;
+      var activeRequestId = 0;
+      var settingsLoadController = null;
+      var agentHubLoadController = null;
       function cancelPendingRequest() {
+        activeRequestId += 1;
         if (currentAbortController) {
           try { currentAbortController.abort(); } catch (e) {}
           currentAbortController = null;
+        }
+      }
+
+      function clearContextState() {
+        state.lastData = null;
+        state.markdown = '';
+        state.prompt = '';
+        state.jsonStr = '';
+        state.curlStr = '';
+        updateContextView();
+      }
+
+      function prefersReducedMotion() {
+        try {
+          return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+        } catch (e) {
+          return false;
         }
       }
 
@@ -4757,7 +4949,8 @@ footer.ws-footer {
         if (safeGetStorage('sxng_pref_ext_favicon', 'off') === 'on') {
           fav.src = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(domain) + '&sz=32';
         } else {
-          var ch = (String(domain || '?').replace(/^www\./i, '').charAt(0) || '?').toUpperCase();
+          var firstChar = Array.from(String(domain || '?').replace(/^www\./i, ''))[0] || '?';
+          var ch = firstChar.toUpperCase();
           var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
             '<rect width="16" height="16" rx="3" fill="#4b5563"/>' +
             '<text x="8" y="11.5" text-anchor="middle" font-family="system-ui,sans-serif" font-size="10" font-weight="600" fill="#f9fafb">' +
@@ -4771,12 +4964,14 @@ footer.ws-footer {
       function escapeShellDoubleQuoted(str) {
         return String(str == null ? '' : str)
           .replace(/[\r\n]+/g, ' ')
-          .replace(/[\\$"`!]/g, function (ch) { return String.fromCharCode(92) + ch; });
+          .replace(/[\\$"`]/g, function (ch) { return String.fromCharCode(92) + ch; });
       }
 
       function formatMarkdownLink(title, url) {
         var safeTitle = String(title || url || '').replace(/[\r\n]+/g, ' ').split('\\').join('\\\\').split('[').join('\\[').split(']').join('\\]');
-        var safeUrl = String(url || '').trim().split('(').join('%28').split(')').join('%29').replace(/\s+/g, '%20');
+        var checked = safeHttpUrl(url);
+        if (checked === '#') return safeTitle;
+        var safeUrl = checked.split('(').join('%28').split(')').join('%29').replace(/\s+/g, '%20');
         return '[' + safeTitle + '](' + safeUrl + ')';
       }
 
@@ -4827,7 +5022,10 @@ footer.ws-footer {
       function safeSetStorage(key, value) {
         try {
           localStorage.setItem(key, value);
-        } catch (e) {}
+          return true;
+        } catch (e) {
+          return false;
+        }
       }
 
       function safeRemoveStorage(key) {
@@ -5009,14 +5207,20 @@ footer.ws-footer {
         var params = new URLSearchParams();
         var qVal = document.getElementById('q').value.trim();
         if (qVal) params.set('q', qVal);
-        if (state.mode && state.mode !== 'deep') params.set('mode', state.mode);
+        var prefMode = safeGetStorage('sxng_pref_mode', 'deep') || 'deep';
+        var defaultTabMode = (prefMode === 'classic') ? 'classic' : 'deep';
+        var defaultDepth = (prefMode === 'balanced') ? 'balanced' : 'advanced';
+        var defaultCount = safeGetStorage('sxng_pref_count', '5') || '5';
+        var defaultTok = safeGetStorage('sxng_pref_tokens', '3000') || '3000';
+        var defaultClassicCount = safeGetStorage('sxng_pref_count', '10') || '10';
+        if (state.mode && state.mode !== defaultTabMode) params.set('mode', state.mode);
         if (state.mode === 'deep') {
           var depth = document.getElementById('opt-depth').value;
-          if (depth && depth !== 'advanced') params.set('depth', depth);
+          if (depth && depth !== defaultDepth) params.set('depth', depth);
           var countEl = document.getElementById('opt-count');
-          if (countEl && countEl.value && countEl.value !== '5') params.set('count', countEl.value);
+          if (countEl && countEl.value && countEl.value !== defaultCount) params.set('count', countEl.value);
           var tokEl = document.getElementById('opt-tokens');
-          if (tokEl && tokEl.value && tokEl.value !== '3000') params.set('tokens', tokEl.value);
+          if (tokEl && tokEl.value && tokEl.value !== defaultTok) params.set('tokens', tokEl.value);
           var siteInput = document.getElementById('opt-site');
           var siteVal = siteInput ? siteInput.value.trim() : '';
           if (siteVal) params.set('site', siteVal);
@@ -5026,7 +5230,7 @@ footer.ws-footer {
           var trVal = trEl ? trEl.value : '';
           if (trVal) params.set('time_range', trVal);
           var cCountEl = document.getElementById('classic-count');
-          if (cCountEl && cCountEl.value && cCountEl.value !== '10') params.set('count', cCountEl.value);
+          if (cCountEl && cCountEl.value && cCountEl.value !== defaultClassicCount) params.set('count', cCountEl.value);
           if (state.classicPage > 1) params.set('page', String(state.classicPage));
         }
 
@@ -5259,15 +5463,14 @@ footer.ws-footer {
       }
 
       function getActiveAutocompleteBackend() {
-        var ac = safeGetStorage('sxng_pref_autocomplete', null);
-        if (ac) return ac;
-        var sel = document.getElementById('pref-autocomplete');
-        return sel ? sel.value : 'duckduckgo';
+        // Only send explicit user preference; unset leaves server settings.yml in charge.
+        return safeGetStorage('sxng_pref_autocomplete', null);
       }
 
       function fetchSuggestions(query) {
         var backend = getActiveAutocompleteBackend();
-        if (!query || query.length < 2 || isUrlText(query) || backend === 'off') {
+        var isCjk = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/.test(query || '');
+        if (!query || (query.length < 2 && !isCjk) || isUrlText(query) || backend === 'off') {
           closeSuggest();
           return;
         }
@@ -5425,6 +5628,7 @@ footer.ws-footer {
         var prevMode = state.mode;
         closeSuggest();
         if (mode !== prevMode && (!skipHistory || mode === 'agent' || mode === 'settings')) {
+          activeRequestContainer = null;
           cancelPendingRequest();
         }
         state.mode = mode;
@@ -5545,7 +5749,7 @@ footer.ws-footer {
         });
 
         // 3. Normalize single-newline block transitions so packed markdown renders headings, lists, and blockquotes cleanly
-        text = text.replace(/^(#{1,3} .*)$/gm, '\n\n$1\n\n');
+        text = text.replace(/^(#{1,6} .*)$/gm, '\n\n$1\n\n');
         text = text.replace(/^(-{3,})$/gm, '\n\n$1\n\n');
         text = text.replace(/^(?!&gt;)(.+)\n(?=&gt;)/gm, '$1\n\n');
         text = text.replace(/^(&gt;.*)\n(?!&gt;|\n)/gm, '$1\n\n');
@@ -5614,7 +5818,8 @@ footer.ws-footer {
         // 4. Tokenize links BEFORE bold/italic so URLs containing '*' cannot be corrupted
         var linkTokens = [];
         fullHtml = fullHtml.replace(/\[((?:\\.|[^\]\\])+)\]\((https?:\/\/[^\s\)\"\'\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
-          var cleanUrl = safeHttpUrl(rawUrl.replace(/&amp;/g, '&'));
+          var strippedRaw = rawUrl.split('&quot;')[0].split('&#39;')[0];
+          var cleanUrl = safeHttpUrl(strippedRaw.replace(/&amp;/g, '&'));
           var displayLabel = label.replace(/\\([\\\[\]])/g, '$1')
             .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
             .replace(/\*([^*]+)\*/g, '<em>$1</em>');
@@ -5630,16 +5835,19 @@ footer.ws-footer {
         fullHtml = fullHtml.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
         fullHtml = fullHtml.replace(/\*([^*]+)\*/g, '<em>$1</em>');
 
-        // 6. Restore links, inline code, and fenced code blocks (prevents token substitution inside code)
-        for (var l = 0; l < linkTokens.length; l++) {
-          fullHtml = fullHtml.replace('\u0001@@LINK_' + l + '@@\u0001', function () { return linkTokens[l]; });
-        }
-        for (var j = 0; j < inlineCodes.length; j++) {
-          fullHtml = fullHtml.replace('\u0002@@INLINE_CODE_' + j + '@@\u0002', function () { return inlineCodes[j]; });
-        }
-        for (var k = 0; k < codeBlocks.length; k++) {
-          fullHtml = fullHtml.replace('\u0001@@CODE_BLOCK_' + k + '@@\u0001', function () { return codeBlocks[k]; });
-        }
+        // 6. Single-pass linear restore for links, inline code, and fenced code blocks
+        fullHtml = fullHtml.replace(/\u0001@@LINK_(\d+)@@\u0001/g, function (m, idx) {
+          var i = parseInt(idx, 10);
+          return i < linkTokens.length ? linkTokens[i] : m;
+        });
+        fullHtml = fullHtml.replace(/\u0002@@INLINE_CODE_(\d+)@@\u0002/g, function (m, idx) {
+          var i = parseInt(idx, 10);
+          return i < inlineCodes.length ? inlineCodes[i] : m;
+        });
+        fullHtml = fullHtml.replace(/\u0001@@CODE_BLOCK_(\d+)@@\u0001/g, function (m, idx) {
+          var i = parseInt(idx, 10);
+          return i < codeBlocks.length ? codeBlocks[i] : m;
+        });
 
         return fullHtml;
       }
@@ -5980,12 +6188,14 @@ footer.ws-footer {
           scrapedCount: scrapedCount,
           estimatedTokens: (res && res.estimated_tokens != null) ? res.estimated_tokens : estimateTokens(md),
           elapsedMs: (res && res.elapsed_ms != null) ? res.elapsed_ms : (searchMeta.elapsed_ms || 0),
-          partial: Boolean((res && res.partial) || searchMeta.partial)
+          partial: Boolean((res && res.partial) || searchMeta.partial),
+          warnings: Array.isArray(res && res.warnings) ? res.warnings : []
         };
       }
 
       function runUnifiedSearch(query) {
         cancelPendingRequest();
+        var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
 
@@ -6020,10 +6230,11 @@ footer.ws-footer {
 
         fetchJson(url, { signal: signal })
           .then(function (res) {
-            if (signal.aborted) return;
+            if (signal.aborted || reqId !== activeRequestId) return;
             container.setAttribute('aria-busy', 'false');
             var telBar = document.getElementById('telemetry-bar');
             if (res.error && (!res.results || !res.results.length)) {
+              clearContextState();
               if (telBar) telBar.classList.remove('visible');
               container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
               return;
@@ -6038,20 +6249,27 @@ footer.ws-footer {
             if (telBar && state.mode === 'deep') telBar.classList.add('visible');
             if (badges) {
               var partialBadge = norm.partial ? '<span class="pill" style="color:var(--amber);">部分結果</span>' : '';
+              var warnBadge = (norm.warnings && norm.warnings.length)
+                ? '<span class="pill pill-amber" title="' + escapeHtml(norm.warnings.join(' / ')) + '">警告 ' + norm.warnings.length + '件</span>'
+                : '';
               badges.innerHTML =
                 '<span class="pill pill-accent">' + escapeHtml(norm.depthLabel) + ' (' + escapeHtml(norm.intentLabel) + ')</span>' +
                 '<span class="pill pill-emerald">' + escapeHtml(norm.resultsCount) + '件 (本文抽出: ' + escapeHtml(norm.scrapedCount) + '件)</span>' +
                 partialBadge +
+                warnBadge +
                 '<span class="pill">~' + escapeHtml(norm.estimatedTokens) + ' tokens</span>' +
                 '<span class="pill">' + escapeHtml(norm.elapsedMs) + ' ms</span>';
             }
 
             renderSearchResults(norm.items, query);
+            if (!norm.items.length && norm.warnings && norm.warnings.length) {
+              container.innerHTML = '<div class="empty-state"><h2>検索結果なし</h2><p>' + escapeHtml(norm.warnings.join(' / ')) + '</p></div>';
+            }
             updateContextView();
             if (state.mode === 'deep') updateUrlState(false);
           })
           .catch(function (err) {
-            if (err.name === 'AbortError') {
+            if (signal.aborted || reqId !== activeRequestId) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (container.querySelector('.skeleton-card') && initialResultsEmptyHtml) {
@@ -6062,6 +6280,7 @@ footer.ws-footer {
               return;
             }
             container.setAttribute('aria-busy', 'false');
+            clearContextState();
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
             var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
@@ -6076,20 +6295,21 @@ footer.ws-footer {
         var pagBar = document.getElementById('classic-pagination-bar');
         if (!pagBar) return;
         pagBar.style.display = 'flex';
-        var maxPages = 10;
+        var cCountEl = document.getElementById('classic-count');
+        var pageSize = cCountEl ? (parseInt(cCountEl.value, 10) || 10) : 10;
         var hasItems = Boolean(items && items.length > 0);
-        var isLastPage = !hasItems || (page >= maxPages);
-        var totalPages = isLastPage ? Math.max(page, 1) : Math.max(page, maxPages);
+        var hasMore = Boolean(items && items.length >= pageSize);
+        var isLastPage = !hasItems || !hasMore;
 
         var indicator = document.getElementById('classic-page-indicator');
         if (indicator) {
-          indicator.textContent = 'ページ ' + page + ' / ' + totalPages;
+          indicator.textContent = hasMore ? ('ページ ' + page + ' (次あり)') : ('ページ ' + page);
         }
 
         var prevBtn = document.getElementById('classic-prev-btn');
         if (prevBtn) prevBtn.disabled = (page <= 1);
         var nextBtn = document.getElementById('classic-next-btn');
-        if (nextBtn) document.getElementById('classic-next-btn').disabled = isLastPage;
+        if (nextBtn) nextBtn.disabled = isLastPage;
       }
 
       function renderClassicSearchResults(items, query, page) {
@@ -6229,9 +6449,21 @@ footer.ws-footer {
             thumbWrap.title = item.title || '';
 
             var videoThumb = item.thumbnail || item.thumbnail_src || item.img_src;
-            if (!videoThumb) {
-              var yt = (item.url || '').match(/(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
-              if (yt) videoThumb = 'https://i.ytimg.com/vi/' + yt[1] + '/hqdefault.jpg';
+            if (!videoThumb && item.url) {
+              try {
+                var parsedYt = new URL(item.url);
+                var ytHost = (parsedYt.hostname || '').toLowerCase();
+                var ytId = '';
+                if (ytHost === 'youtu.be') {
+                  ytId = (parsedYt.pathname || '').replace(/^\/+/, '').split('/')[0];
+                } else if (ytHost === 'youtube.com' || ytHost === 'www.youtube.com' || ytHost === 'm.youtube.com') {
+                  if (parsedYt.pathname === '/watch') ytId = parsedYt.searchParams.get('v') || '';
+                  else if (parsedYt.pathname.indexOf('/shorts/') === 0) ytId = parsedYt.pathname.slice(8).split('/')[0];
+                }
+                if (/^[a-zA-Z0-9_-]{11}$/.test(ytId)) {
+                  videoThumb = 'https://i.ytimg.com/vi/' + ytId + '/hqdefault.jpg';
+                }
+              } catch (e) {}
             }
             var safeVideoSrc = videoThumb ? safeImageUrl(videoThumb) : '';
 
@@ -6483,6 +6715,7 @@ footer.ws-footer {
 
       function runClassicSearch(query, page) {
         cancelPendingRequest();
+        var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
 
@@ -6555,7 +6788,7 @@ footer.ws-footer {
             updateUrlState(false);
           })
           .catch(function (err) {
-            if (err.name === 'AbortError') {
+            if (signal.aborted) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (container.querySelector('.skeleton-card') && initialClassicEmptyHtml) {
@@ -6623,6 +6856,7 @@ footer.ws-footer {
        * ------------------------------------------------------------- */
       function runScrapeMode(targetUrl) {
         cancelPendingRequest();
+        var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
 
@@ -6645,6 +6879,7 @@ footer.ws-footer {
             container.setAttribute('aria-busy', 'false');
             var telBar = document.getElementById('telemetry-bar');
             if (res.error) {
+              clearContextState();
               if (telBar) telBar.classList.remove('visible');
               container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 抽出エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
               return;
@@ -6687,7 +6922,7 @@ footer.ws-footer {
             }
 
             var pre = document.createElement('div');
-            pre.className = 'inline-scrape-drawer';
+            pre.className = 'scrape-result-content';
             pre.style.maxHeight = '34rem';
             pre.textContent = res.content || '';
             card.appendChild(pre);
@@ -6696,7 +6931,7 @@ footer.ws-footer {
             if (state.mode === 'deep') updateUrlState(false);
           })
           .catch(function (err) {
-            if (err.name === 'AbortError') {
+            if (signal.aborted) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (initialResultsEmptyHtml) {
@@ -6706,6 +6941,7 @@ footer.ws-footer {
               }
               return;
             }
+            clearContextState();
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
             var oldBar = document.querySelector('.telemetry-bar:not(#telemetry-bar)');
@@ -6736,9 +6972,20 @@ footer.ws-footer {
       });
 
       addListener('btn-discard-unsaved', 'click', function () {
-        loadSettingsDashboard(true);
-        setUnsavedChanges(false);
-        showToast('変更を破棄しました');
+        var discardBtn = document.getElementById('btn-discard-unsaved');
+        if (discardBtn) discardBtn.disabled = true;
+        Promise.resolve(loadSettingsDashboard(true))
+          .then(function (ok) {
+            if (ok !== false) {
+              setUnsavedChanges(false);
+              showToast('変更を破棄しました');
+            } else {
+              showToast('設定の再読み込みに失敗したため破棄を中止しました', true);
+            }
+          })
+          .finally(function () {
+            if (discardBtn) discardBtn.disabled = false;
+          });
       });
 
       addListener('btn-save-unsaved', 'click', function () {
@@ -6906,13 +7153,20 @@ footer.ws-footer {
         var grid = document.getElementById('settings-engines-grid');
         if (state.settingsEngines.length && !forceReload) {
           renderSettingsEngineCards();
-          return;
+          return Promise.resolve(true);
         }
+
+        if (settingsLoadController) {
+          try { settingsLoadController.abort(); } catch (e) {}
+        }
+        settingsLoadController = new AbortController();
+        var loadSignal = settingsLoadController.signal;
 
         grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;"><span class="ui-spinner"></span> エンジン稼働状況を取得中...</div>';
 
-        fetchJson('/api/settings/engines')
+        return fetchJson('/api/settings/engines', { signal: loadSignal })
           .then(function (res) {
+            if (loadSignal.aborted) return false;
             if (!res.success) throw new Error('Failed to load engines');
             state.settingsEngines = (res.engines || []).map(function (eng) {
               eng._origEnabled = !!eng.enabled;
@@ -6974,7 +7228,9 @@ footer.ws-footer {
             renderSettingsEngineCards();
           })
           .catch(function (err) {
+            if (loadSignal.aborted) return false;
             grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;color:var(--danger);">' + icon('alert') + ' エンジン設定の取得に失敗しました: ' + escapeHtml(err) + '</div>';
+            return false;
           });
       }
 
@@ -7168,26 +7424,28 @@ footer.ws-footer {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ safesearch: ss, default_mode: mode, autocomplete: ac })
         })
-          .then(function (r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.json();
-          })
+          .then(parseJsonResponse)
           .then(function (res) {
             if (res && res.synced_settings_yml === false) {
-              throw new Error('Failed to persist preferences');
+              throw new Error(res.error || 'Failed to persist preferences');
             }
           })
           .then(function () {
-            safeSetStorage('sxng_pref_mode', mode);
-            safeSetStorage('sxng_pref_safesearch', ss);
-            safeSetStorage('sxng_pref_count', count);
-            safeSetStorage('sxng_pref_tokens', tok);
-            safeSetStorage('sxng_pref_autocomplete', ac);
+            var ok = safeSetStorage('sxng_pref_mode', mode)
+              & safeSetStorage('sxng_pref_safesearch', ss)
+              & safeSetStorage('sxng_pref_count', count)
+              & safeSetStorage('sxng_pref_tokens', tok)
+              & safeSetStorage('sxng_pref_autocomplete', ac);
+            state.maxTokens = parseInt(tok, 10) || 3000;
             applySearchPreferenceControls(count, tok);
-            showToast('一般設定を保存しました');
+            if (!ok) {
+              showToast('サーバーに保存しましたがブラウザ記憶域の保存に失敗しました', true);
+            } else {
+              showToast('一般設定を保存しました');
+            }
           })
-          .catch(function () {
-            showToast('一般設定の保存に失敗しました', true);
+          .catch(function (err) {
+            showToast('一般設定の保存に失敗しました' + (err && err.message ? ': ' + err.message : ''), true);
           })
           .finally(function () {
             if (savePrefsBtn) savePrefsBtn.disabled = false;
@@ -7203,10 +7461,7 @@ footer.ws-footer {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ reset_preferences: true })
         })
-          .then(function (r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.json();
-          })
+          .then(parseJsonResponse)
           .then(function (res) {
             var defSs = (res && res.safesearch != null) ? String(res.safesearch) : '1';
             var defAc = (res && res.autocomplete) ? String(res.autocomplete) : 'duckduckgo';
@@ -7239,10 +7494,16 @@ footer.ws-footer {
       function loadAgentHub() {
         var container = document.getElementById('hub-cards-container');
         if (container.dataset.loaded === '1') return;
+        if (agentHubLoadController) {
+          try { agentHubLoadController.abort(); } catch (e) {}
+        }
+        agentHubLoadController = new AbortController();
+        var hubSignal = agentHubLoadController.signal;
         container.innerHTML = '<div class="empty-state"><h2><span class="ui-spinner"></span> 連携情報を取得中...</h2></div>';
 
-        fetchJson('/api/ai_info')
+        fetchJson('/api/ai_info', { signal: hubSignal })
           .then(function (info) {
+            if (hubSignal.aborted) return;
             var snippets = (info && info.snippets) ? info.snippets : {};
             container.dataset.loaded = '1';
             container.innerHTML = '';
@@ -7395,6 +7656,8 @@ footer.ws-footer {
           return;
         }
 
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+
         // Power user j/k card navigation when not editing
         if (!isEditing && (state.mode === 'deep' || state.mode === 'classic')) {
           var containerId = (state.mode === 'deep') ? 'results-container' : 'classic-results-container';
@@ -7412,7 +7675,7 @@ footer.ws-footer {
             if (targetCard) {
               targetCard.setAttribute('tabindex', '-1');
               targetCard.focus({ preventScroll: true });
-              targetCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              targetCard.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
             }
           }
 
@@ -7530,11 +7793,12 @@ _RATE_CAPACITY: float = 15.0  # burst size
 _RATE_REFILL_PER_SEC: float = 0.5  # sustained: 30 requests / minute
 _RATE_MAX_BUCKETS: int = 1024  # bound memory against IP spoof floods
 _RATELOCK = threading.Lock()
-_RATE_BUCKETS: dict[str, _TokenBucket] = {}
+_RATE_BUCKETS: OrderedDict[str, _TokenBucket] = OrderedDict()
 _RATE_LIMITED_PATHS = frozenset(
     {
         "/deep_search",
         "/scrape",
+        "/autocompleter",
         "/api/search",
         "/api/retrieval",
         "/api/scrape_analyze",
@@ -7564,6 +7828,7 @@ _RATE_LIMITED_PATHS = frozenset(
         "/mcp",
     }
 )
+_POST_RATE_LIMITED_PATHS = frozenset({"/api/settings/engines", "/api/cache"})
 
 
 class _TokenBucket:
@@ -7583,10 +7848,10 @@ class _TokenBucket:
 
 
 def _get_rate_capacity() -> float:
-    """Get active rate limit burst capacity (env SEARXNG_RATE_CAPACITY overrides default)."""
+    """Get active rate limit burst capacity (clamped >= 1.0 so one request is always allowed)."""
     try:
         val = float(os.environ.get("SEARXNG_RATE_CAPACITY", _RATE_CAPACITY))
-        return val if math.isfinite(val) and val > 0 else _RATE_CAPACITY
+        return max(1.0, val) if math.isfinite(val) and val > 0 else _RATE_CAPACITY
     except ValueError, TypeError:
         return _RATE_CAPACITY
 
@@ -7620,20 +7885,16 @@ def _rate_limit_check(client_id: str) -> bool:
         bucket = _RATE_BUCKETS.get(client_id)
         if bucket is None:
             if len(_RATE_BUCKETS) >= _RATE_MAX_BUCKETS:
-                # Evict stalest entries (oldest refill timestamps first)
-                # to keep the table bounded under address churn.
                 stale_cutoff = now - (capacity / refill) if refill > 0 else now - 60.0
                 for stale_key in [k for k, v in _RATE_BUCKETS.items() if v.updated < stale_cutoff]:
                     del _RATE_BUCKETS[stale_key]
-                if len(_RATE_BUCKETS) >= _RATE_MAX_BUCKETS:
-                    # Deterministic LRU eviction: remove the oldest entries
-                    # so new clients are not starved when buckets are flooded.
-                    num_to_evict = max(1, len(_RATE_BUCKETS) - _RATE_MAX_BUCKETS + 1)
-                    oldest_keys = sorted(_RATE_BUCKETS.keys(), key=lambda k: _RATE_BUCKETS[k].updated)[:num_to_evict]
-                    for ok in oldest_keys:
-                        del _RATE_BUCKETS[ok]
+                # O(1) LRU eviction via OrderedDict instead of sorting under _RATELOCK.
+                while len(_RATE_BUCKETS) >= _RATE_MAX_BUCKETS:
+                    _RATE_BUCKETS.popitem(last=False)
             bucket = _TokenBucket(capacity, now)
             _RATE_BUCKETS[client_id] = bucket
+        else:
+            _RATE_BUCKETS.move_to_end(client_id)
         elapsed = now - bucket.updated
         bucket.tokens = min(capacity, bucket.tokens + elapsed * refill)
         bucket.updated = now
@@ -7666,7 +7927,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     orig_open_metrics: Callable[..., Any] | None = app.view_functions.get("stats_open_metrics")
 
     def unified_autocompleter_view() -> Any:
-        q = (request.args.get("q") or request.form.get("q") or "").strip()
+        q = (request.args.get("q") or request.form.get("q") or "").strip()[:200]
         if not q or len(q) < 1:
             return Response("[]", mimetype="application/json")
 
@@ -7683,7 +7944,8 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
         effective_backend = req_backend or cookie_ac
         results: list[str] = []
-        if orig_autocompleter is not None:
+        # Skip orig_autocompleter when caller explicitly requested a backend override.
+        if orig_autocompleter is not None and not req_backend:
             with contextlib.suppress(Exception):
                 upstream_resp = orig_autocompleter()
                 if isinstance(upstream_resp, tuple) and upstream_resp:
@@ -7704,7 +7966,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                 cfg_ac = ""
                 if webapp_mod is not None:
                     w_searx = getattr(webapp_mod, "searx", None)
-                    w_settings = getattr(w_searx, "settings", None) if w_searx else None
+                    w_settings = (
+                        getattr(w_searx, "settings", None) if w_searx else getattr(webapp_mod, "settings", None)
+                    )
                     if isinstance(w_settings, dict):
                         cfg_ac = str((w_settings.get("search") or {}).get("autocomplete") or "").strip().lower()
 
@@ -7716,14 +7980,17 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                     if fb not in fallback_backends and fb in backends_dict:
                         fallback_backends.append(fb)
 
-                ac_locale = (
+                raw_locale = (
                     request.args.get("locale") or request.args.get("lang") or request.cookies.get("language") or ""
                 ).strip()
+                if raw_locale and not re.fullmatch(r"[A-Za-z0-9_-]{1,16}", raw_locale):
+                    raw_locale = ""
+                ac_locale = raw_locale.replace("_", "-")
                 if not ac_locale:
                     accept_lang = (
                         (request.headers.get("Accept-Language") or "").split(",", 1)[0].split(";", 1)[0].strip()
                     )
-                    if accept_lang and all(ch.isalnum() or ch in ("-", "_") for ch in accept_lang):
+                    if accept_lang and re.fullmatch(r"[A-Za-z0-9_-]{1,16}", accept_lang):
                         ac_locale = accept_lang.replace("_", "-")
                 ac_locale = ac_locale or "all"
 
@@ -7781,7 +8048,15 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         """
         raw_addr = request.remote_addr or "unknown"
         clean_addr = _clean_ip_address(raw_addr)
-        return ipaddress.ip_address(clean_addr).compressed if _is_valid_ip(clean_addr) else clean_addr
+        if _is_valid_ip(clean_addr):
+            ip_obj = ipaddress.ip_address(clean_addr)
+            if isinstance(ip_obj, ipaddress.IPv6Address):
+                if ip_obj.ipv4_mapped is not None:
+                    return str(ip_obj.ipv4_mapped)
+                # Group IPv6 clients by /64 subnet to prevent bucket exhaustion across IIDs.
+                return str(ipaddress.IPv6Network(f"{ip_obj}/64", strict=False))
+            return ip_obj.compressed
+        return clean_addr
 
     def _is_valid_ip(addr: str) -> bool:
         with contextlib.suppress(ValueError):
@@ -7813,6 +8088,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             "/api/crawl",
             "/api/map",
             "/api/settings/engines",
+            "/api/ai_info",
             "/api/cache",
             "/api/metrics",
             "/api/metrics/prometheus",
@@ -7842,6 +8118,8 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             name_part, port_part = h.rsplit(":", 1)
             p = _parse_valid_port(port_part)
             return (name_part, p) if p is not None else ("", None)
+        if ":" in h:
+            return "", None
         return h, None
 
     def _configured_base_origin() -> tuple[str, int | None, str]:
@@ -7951,7 +8229,8 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         norm_path = request.path.rstrip("/") or "/"
         # Optional API key guard (active only when SEARXNG_API_KEY / SEARXNG_API_KEYS is set)
         if compat_api.get_configured_api_keys() and (
-            norm_path.startswith(("/api/", "/tavily/", "/exa/")) or norm_path in ("/deep_search", "/scrape", "/mcp")
+            norm_path.startswith(("/api/", "/tavily/", "/exa/"))
+            or norm_path in ("/deep_search", "/scrape", "/mcp", "/metrics")
         ):
             payload = request.get_json(silent=True) if request.is_json else None
             ok_auth, auth_msg = compat_api.verify_api_key(
@@ -7962,7 +8241,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             if not ok_auth:
                 return jsonify({"error": auth_msg}), 401
 
-        if norm_path in _RATE_LIMITED_PATHS:
+        if norm_path in _RATE_LIMITED_PATHS or (request.method == "POST" and norm_path in _POST_RATE_LIMITED_PATHS):
             client_id = _rate_limit_client_id()
             if not _rate_limit_check(client_id):
                 refill_rate = _get_rate_refill()
@@ -8003,9 +8282,50 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                 return unified_autocompleter_view()
         return None
 
+    @app.after_request
+    def sxng_security_headers(response: Any) -> Any:
+        headers = response.headers
+        headers.setdefault("X-Content-Type-Options", "nosniff")
+        headers.setdefault("X-Frame-Options", "DENY")
+        headers.setdefault("Referrer-Policy", "no-referrer")
+        headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https: http:; connect-src 'self'; font-src 'self' data:; "
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        )
+        return response
+
+    @app.errorhandler(413)
+    def sxng_payload_too_large(_err: Any) -> Any:
+        norm_path = request.path.rstrip("/") or "/"
+        if norm_path.startswith(("/api/", "/tavily/", "/exa/")) or norm_path in ("/deep_search", "/scrape", "/mcp"):
+            return jsonify({"error": "Request payload too large (max 2 MiB)"}), 413
+        return Response("Request Entity Too Large", status=413, mimetype="text/plain")
+
     # --- Tier B: app.view_functions replacement ---
 
     def unified_index_view() -> Any:
+        if request.method == "POST" and request.form.get("q"):
+            arg_items = (
+                list(request.args.items(multi=True)) if hasattr(request.args, "getlist") else list(request.args.items())
+            )
+            form_items = request.form.items(multi=True) if hasattr(request.form, "getlist") else request.form.items()
+            existing_keys = {k for k, _ in arg_items}
+            for k, v in form_items:
+                if k not in existing_keys and k in (
+                    "q",
+                    "categories",
+                    "engines",
+                    "language",
+                    "time_range",
+                    "pageno",
+                    "format",
+                    "safesearch",
+                ):
+                    arg_items.append((k, v))
+            qs = urllib.parse.urlencode(arg_items, doseq=True)
+            return redirect(f"/search?{qs}" if qs else "/search", code=308)
         return Response(AI_WORKSPACE_HTML, mimetype="text/html")
 
     def unified_search_view() -> Any:
@@ -8094,10 +8414,15 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     def settings_engines_route() -> Any:
         """Endpoint to query and persist engine health, latency, reliability, and enablement."""
         if request.method == "POST":
+            if not request.is_json:
+                return jsonify({"success": False, "error": "Content-Type must be application/json"}), 400
             payload, json_err = _parse_optional_json_object()
             if json_err is not None:
                 return json_err
             data = save_engines_settings_data(webapp_mod, payload)
+            if not data.get("success", False):
+                err_status = 400 if data.get("error_code") == "unknown_engine" else 500
+                return jsonify(data), err_status
             if payload.get("enabled_engines") is not None or payload.get("disabled_engines") is not None:
                 srv_cache = _active_server_cache()
                 if srv_cache is not None:
@@ -8279,8 +8604,8 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         inc_domains = _extract_domain_param(payload, "include_domains", "site")
         exc_domains = _extract_domain_param(payload, "exclude_domains", "exclude_site")
 
-        if out_fmt in ("json_ai", "evidence_json", "ai") or mode in ("balanced", "retrieval"):
-            ret_mode = "balanced" if mode in ("balanced", "retrieval", "auto") else mode
+        if out_fmt in ("json_ai", "evidence_json", "ai") or mode in ("balanced", "retrieval") or depth == "balanced":
+            ret_mode = "balanced" if mode in ("balanced", "retrieval", "auto") or depth == "balanced" else mode
             res = execute_server_retrieval_search(
                 query=query.strip(),
                 webapp_mod=webapp_mod,
@@ -8314,18 +8639,19 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             time_range=time_range,
             max_tokens=max_tokens,
             mode=mode,
-            focus_query=str(focus_query),
+            focus_query=focus_query if isinstance(focus_query, str) else "",
             max_scrape_length=max_scrape_length,
             pageno=pageno,
             base_url=base_url,
             timeout=timeout,
             no_fallback=no_fallback,
         )
+        res_status = 400 if res.get("error_code") == "blocked" else 200
 
         if out_fmt in ("markdown", "md"):
-            return Response(res.get("markdown", ""), status=200, mimetype="text/markdown")
+            return Response(res.get("markdown", ""), status=res_status, mimetype="text/markdown")
 
-        return jsonify(res), 200
+        return jsonify(res), res_status
 
     @app.route("/api/retrieval", methods=["GET", "POST"])
     def retrieval_api_route() -> Any:
@@ -8382,13 +8708,18 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             .strip()
             .lower()
         )
-        topic = str(_first_present(request.values.get("topic"), payload.get("topic")) or "").strip()
-        category = str(_first_present(request.values.get("category"), payload.get("category")) or "").strip()
-        country = str(_first_present(request.values.get("country"), payload.get("country")) or "").strip()
-        start_date = _first_present(request.values.get("start_date"), payload.get("start_date"))
-        end_date = _first_present(request.values.get("end_date"), payload.get("end_date"))
+        raw_topic = _first_present(request.values.get("topic"), payload.get("topic"))
+        topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
+        raw_cat = _first_present(request.values.get("category"), payload.get("category"))
+        category = raw_cat.strip() if isinstance(raw_cat, str) else ""
+        raw_country = _first_present(request.values.get("country"), payload.get("country"))
+        country = raw_country.strip() if isinstance(raw_country, str) else ""
+        raw_start = _first_present(request.values.get("start_date"), payload.get("start_date"))
+        start_date = raw_start.strip() if isinstance(raw_start, str) and raw_start.strip() else None
+        raw_end = _first_present(request.values.get("end_date"), payload.get("end_date"))
+        end_date = raw_end.strip() if isinstance(raw_end, str) and raw_end.strip() else None
         raw_max_tokens = _first_present(request.values.get("max_tokens"), payload.get("max_tokens"))
-        max_tokens = _parse_int(raw_max_tokens, 0, 100, 32000) if raw_max_tokens is not None else None
+        max_tokens = _parse_int(raw_max_tokens, 0, 500, 20000) if raw_max_tokens is not None else None
         raw_chunks = _first_present(request.values.get("chunks_per_source"), payload.get("chunks_per_source"))
         chunks_per_source = _parse_int(raw_chunks, 0, 1, 8) if raw_chunks is not None else None
         inc_raw = _parse_bool(
@@ -8425,9 +8756,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         if country:
             ret_kwargs["country"] = country
         if start_date:
-            ret_kwargs["start_date"] = str(start_date)
+            ret_kwargs["start_date"] = start_date
         if end_date:
-            ret_kwargs["end_date"] = str(end_date)
+            ret_kwargs["end_date"] = end_date
         if max_tokens is not None:
             ret_kwargs["max_tokens"] = max_tokens
         if chunks_per_source is not None:
@@ -8605,7 +8936,8 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
     def unified_metrics_view() -> Any:
         if orig_open_metrics is not None and webapp_mod is not None:
-            w_settings = getattr(webapp_mod, "settings", None)
+            w_searx = getattr(webapp_mod, "searx", None)
+            w_settings = getattr(w_searx, "settings", None) if w_searx else getattr(webapp_mod, "settings", None)
             if isinstance(w_settings, dict):
                 general_cfg = w_settings.get("general") or {}
                 if general_cfg.get("enable_metrics") and general_cfg.get("open_metrics"):
@@ -8665,7 +8997,13 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
         toolset = (request.args.get("toolset") or "consolidated").strip().lower()
         use_consolidated = toolset != "legacy"
-        resp = mcp_server.process_message(raw_body, consolidated=use_consolidated)
+        resp = mcp_server.process_message(
+            raw_body,
+            consolidated=use_consolidated,
+            search_func=_build_compat_search_fn(),
+            scrape_func=_compat_scrape_fn,
+            cache=_active_server_cache(),
+        )
         if resp is None:
             return Response("", status=202, mimetype="application/json")
         return Response(

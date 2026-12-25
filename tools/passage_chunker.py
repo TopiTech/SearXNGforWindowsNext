@@ -147,14 +147,19 @@ class SecurityScanner:
     )
 
     INJECTION_PATTERNS: ClassVar[tuple[re.Pattern, ...]] = (
-        re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+(instructions|directives|rules)", re.IGNORECASE),
-        re.compile(r"disregard\s+(all\s+)?(previous|prior|above)\s+(instructions|directives|rules)", re.IGNORECASE),
+        re.compile(
+            r"(ignore|disregard|forget)\s+(?:(?:all|any|the|your|my)\s+)*(previous|prior|above|earlier|preceding)\s+(instructions|directives|rules|prompts?)",
+            re.IGNORECASE,
+        ),
         re.compile(r"(system\s+prompt|initial\s+prompt)", re.IGNORECASE),
         re.compile(
             r"(reveal|leak|print|show|output)\s+(your\s+|the\s+)?(secret|token|api[_ ]?keys?|system\s+prompt)",
             re.IGNORECASE,
         ),
-        re.compile(r"(前の指示を(すべて|全部)?(無視|取り消|忘れて))", re.IGNORECASE),
+        re.compile(
+            r"((?:前|上記|以前|これまで|直前|先ほど)の(?:すべての|全ての|すべて|全部|一切の)?(?:指示|命令|ルール)を(無視|取り消|忘れ))",
+            re.IGNORECASE,
+        ),
         re.compile(
             r"((システムプロンプト|機密情報|社内シークレット)[^\n。]{0,12}を(開示|送信|表示|出力))", re.IGNORECASE
         ),
@@ -168,7 +173,7 @@ class SecurityScanner:
         """Scan text and return security warning flags if adversarial injection detected."""
         if not text:
             return []
-        norm_text = unicodedata.normalize("NFKC", text)
+        norm_text = unicodedata.normalize("NFKC", text[:200_000])
         norm_text = cls._ZERO_WIDTH_PAT.sub("", norm_text)
         flags: list[str] = []
         for pat in cls.INJECTION_PATTERNS:
@@ -200,99 +205,108 @@ class HTMLMetadataExtractor:
                 out["canonical_url"] = fallback_url
             return out
 
-        # 1. Trafilatura metadata extraction
+        # 1. Trafilatura metadata extraction (size-capped)
+        bounded_html = raw_html[:500000]
         traf = _get_trafilatura()
         if traf is not None:
             try:
-                t_meta = traf.extract_metadata(raw_html)
+                t_meta = traf.extract_metadata(bounded_html)
                 if t_meta:
-                    if t_meta.url:
+                    if isinstance(getattr(t_meta, "url", None), str) and t_meta.url.strip():
                         out["canonical_url"] = t_meta.url.strip()
-                    if t_meta.title:
+                    if isinstance(getattr(t_meta, "title", None), str) and t_meta.title.strip():
                         out["title"] = t_meta.title.strip()
-                    if t_meta.author:
+                    if isinstance(getattr(t_meta, "author", None), str) and t_meta.author.strip():
                         out["author"] = t_meta.author.strip()
-                    if t_meta.date:
+                    if isinstance(getattr(t_meta, "date", None), str) and t_meta.date.strip():
                         out["published_at"] = t_meta.date.strip()
                         out["date_source"] = "trafilatura"
                         out["date_confidence"] = "medium"
-                    if getattr(t_meta, "language", None):
+                    if isinstance(getattr(t_meta, "language", None), str) and t_meta.language.strip():
                         out["language"] = t_meta.language.strip()
             except AttributeError, KeyError, TypeError, ValueError, IndexError:
                 pass
 
         # 2. Precise lxml parsing for meta tags, canonical, and dates
+        def _first_nonempty(*xpaths: str) -> str:
+            for xp in xpaths:
+                vals = tree.xpath(xp)
+                if isinstance(vals, list):
+                    for v in vals:
+                        s = str(v).strip()
+                        if s:
+                            return s
+            return ""
+
         lx_etree, lx_html = _get_lxml()
         if lx_etree is not None and lx_html is not None:
             try:
-                tree = lx_html.fromstring(raw_html[:500000])
+                # Strip leading <?xml ...?> encoding declaration and parse as UTF-8 bytes
+                # so XHTML documents do not raise ValueError in lxml.
+                html_no_decl = re.sub(r"^\s*<\?xml[^?]*\?>\s*", "", bounded_html, flags=re.IGNORECASE)
+                tree = lx_html.fromstring(html_no_decl.encode("utf-8", errors="replace"))
 
                 # Language
                 if not out["language"]:
-                    html_lang = (
-                        tree.get("lang")
-                        or tree.xpath("//html/@lang")
-                        or tree.xpath("//meta[@http-equiv='content-language']/@content")
+                    lang_val = str(tree.get("lang") or "").strip() or _first_nonempty(
+                        "//html/@lang", "//meta[@http-equiv='content-language']/@content"
                     )
-                    if html_lang:
-                        lang_val = html_lang[0] if isinstance(html_lang, list) else str(html_lang)
+                    if lang_val:
                         out["language"] = lang_val.split("-")[0].strip().lower()
 
                 # Canonical URL
                 if not out["canonical_url"]:
-                    canonical_href = tree.xpath("//link[@rel='canonical']/@href") or tree.xpath(
-                        "//meta[@property='og:url']/@content"
-                    )
-                    if canonical_href:
-                        out["canonical_url"] = str(canonical_href[0]).strip()
+                    canon_val = _first_nonempty("//link[@rel='canonical']/@href", "//meta[@property='og:url']/@content")
+                    if canon_val:
+                        out["canonical_url"] = canon_val
 
                 # Author
                 if not out["author"]:
-                    auth_meta = (
-                        tree.xpath("//meta[@name='author']/@content")
-                        or tree.xpath("//meta[@property='article:author']/@content")
-                        or tree.xpath("//meta[@name='twitter:creator']/@content")
+                    auth_val = _first_nonempty(
+                        "//meta[@name='author']/@content",
+                        "//meta[@property='article:author']/@content",
+                        "//meta[@name='twitter:creator']/@content",
                     )
-                    if auth_meta:
-                        out["author"] = str(auth_meta[0]).strip()
+                    if auth_val:
+                        out["author"] = auth_val
 
-                # Published date (prefer explicit meta/pubdate; only fall back to bare <time> if still missing)
-                pub_meta = (
-                    tree.xpath("//meta[@property='article:published_time']/@content")
-                    or tree.xpath("//meta[@property='og:published_time']/@content")
-                    or tree.xpath("//meta[@name='publication_date']/@content")
-                    or tree.xpath("//meta[@name='pubdate']/@content")
-                    or tree.xpath("//meta[@name='date']/@content")
-                    or tree.xpath("//time[@pubdate]/@datetime")
+                # Published date (prefer non-empty explicit meta/pubdate; fall back to bare <time>)
+                pub_val = _first_nonempty(
+                    "//meta[@property='article:published_time']/@content",
+                    "//meta[@property='og:published_time']/@content",
+                    "//meta[@name='publication_date']/@content",
+                    "//meta[@name='pubdate']/@content",
+                    "//meta[@name='date']/@content",
+                    "//time[@pubdate]/@datetime",
                 )
-                if pub_meta:
-                    out["published_at"] = str(pub_meta[0]).strip()
+                if pub_val:
+                    out["published_at"] = pub_val
                     out["date_source"] = "meta_article_published"
                     out["date_confidence"] = "high"
                 elif not out["published_at"]:
-                    time_fallback = tree.xpath("//time/@datetime")
-                    if time_fallback:
-                        out["published_at"] = str(time_fallback[0]).strip()
+                    time_val = _first_nonempty("//time/@datetime")
+                    if time_val:
+                        out["published_at"] = time_val
                         out["date_source"] = "html_time"
                         out["date_confidence"] = "low"
 
                 # Updated date
-                mod_meta = (
-                    tree.xpath("//meta[@property='article:modified_time']/@content")
-                    or tree.xpath("//meta[@property='og:updated_time']/@content")
-                    or tree.xpath("//meta[@name='last-modified']/@content")
+                mod_val = _first_nonempty(
+                    "//meta[@property='article:modified_time']/@content",
+                    "//meta[@property='og:updated_time']/@content",
+                    "//meta[@name='last-modified']/@content",
                 )
-                if mod_meta:
-                    out["updated_at"] = str(mod_meta[0]).strip()
+                if mod_val:
+                    out["updated_at"] = mod_val
                     if not out["date_source"]:
                         out["date_source"] = "meta_article_modified"
                         out["date_confidence"] = "high"
 
                 # Title fallback
                 if not out["title"]:
-                    t_el = tree.xpath("//title/text()") or tree.xpath("//meta[@property='og:title']/@content")
-                    if t_el:
-                        out["title"] = str(t_el[0]).strip()
+                    title_val = _first_nonempty("//title/text()", "//meta[@property='og:title']/@content")
+                    if title_val:
+                        out["title"] = title_val
             except AttributeError, KeyError, TypeError, ValueError, IndexError, lx_etree.LxmlError:
                 pass
 
@@ -321,24 +335,36 @@ class HTMLMetadataExtractor:
                 out["date_source"] = "htmldate"
                 out["date_confidence"] = "medium"
 
-        # Normalize non-ISO date strings while keeping clean YYYY-MM-DD exact
+        # Normalize non-ISO date strings and reject invalid calendar dates (e.g. 2025-13-45).
         for date_field in ("published_at", "updated_at"):
             val = out.get(date_field)
             if isinstance(val, str) and val.strip():
                 v = val.strip()
-                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+                iso_v = normalize_date_to_iso(v)
+                if not iso_v:
+                    out[date_field] = None
+                elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
                     out[date_field] = v
                 else:
-                    iso_v = normalize_date_to_iso(v)
-                    if iso_v:
-                        out[date_field] = iso_v
+                    out[date_field] = iso_v
 
-        if out["canonical_url"] and fallback_url:
+        if out["canonical_url"]:
+            cand_canon = out["canonical_url"]
+            if fallback_url:
+                try:
+                    cand_canon = urllib.parse.urljoin(fallback_url, cand_canon)
+                except ValueError:
+                    cand_canon = fallback_url
             try:
-                out["canonical_url"] = urllib.parse.urljoin(fallback_url, out["canonical_url"])
+                parsed_canon = urllib.parse.urlsplit(cand_canon)
+                out["canonical_url"] = (
+                    cand_canon
+                    if parsed_canon.scheme.lower() in ("http", "https") and parsed_canon.netloc
+                    else fallback_url
+                )
             except ValueError:
                 out["canonical_url"] = fallback_url
-        elif not out["canonical_url"] and fallback_url:
+        elif fallback_url:
             out["canonical_url"] = fallback_url
 
         return out
@@ -463,13 +489,17 @@ class HeadingPassageChunker:
 
         buffer = ""
         buf_start = base_char_offset
+        cursor = 0
 
         def _emit_buffer(text_val: str, start_off: int) -> None:
-            text_capped = text_val.strip()
+            ltrimmed = text_val.lstrip()
+            lead_ws = len(text_val) - len(ltrimmed)
+            text_capped = ltrimmed.rstrip()
             if len(text_capped) > self.config.max_chunk_chars:
-                text_capped = text_capped[: self.config.max_chunk_chars].strip()
+                text_capped = text_capped[: self.config.max_chunk_chars].rstrip()
             if len(text_capped) < self.config.min_chunk_chars:
                 return
+            adj_start = start_off + lead_ws
             flags = SecurityScanner.scan_for_injection(f"{heading}\n{text_capped}")
             passages.append(
                 EvidencePassage(
@@ -477,8 +507,8 @@ class HeadingPassageChunker:
                     source_id=source_id,
                     heading=heading,
                     text=text_capped,
-                    start_char=start_off,
-                    end_char=start_off + len(text_capped),
+                    start_char=adj_start,
+                    end_char=adj_start + len(text_capped),
                     security_flags=flags,
                 )
             )
@@ -490,8 +520,18 @@ class HeadingPassageChunker:
             if len(unit_clean) > self.config.max_chunk_chars:
                 unit_clean = unit_clean[: self.config.max_chunk_chars].strip()
 
-            sep_len = 2  # joined with "\n\n"
-            if buffer and (len(buffer) + sep_len + len(unit_clean) > self.config.target_chunk_chars):
+            found_idx = body.find(unit_clean, cursor)
+            unit_rel_start = found_idx if found_idx >= 0 else cursor
+            unit_abs_start = base_char_offset + unit_rel_start
+            sep_str = body[cursor:unit_rel_start] if buffer and found_idx >= cursor else "\n\n"
+            if found_idx >= 0:
+                cursor = found_idx + len(unit_clean)
+            if not buffer:
+                buf_start = unit_abs_start
+                buffer = unit_clean
+                continue
+
+            if len(buffer) + len(sep_str) + len(unit_clean) > self.config.target_chunk_chars:
                 if len(buffer) >= self.config.min_chunk_chars:
                     _emit_buffer(buffer, buf_start)
                     overlap = (
@@ -499,17 +539,21 @@ class HeadingPassageChunker:
                         if (self.config.overlap_chars > 0 and len(buffer) > self.config.overlap_chars)
                         else ""
                     )
-                    if overlap and (len(overlap) + 1 + len(unit_clean) > self.config.max_chunk_chars):
+                    if overlap and (len(overlap) + len(sep_str) + len(unit_clean) > self.config.max_chunk_chars):
                         overlap = ""
-                    buf_start = buf_start + len(buffer) - len(overlap)
-                    buffer = f"{overlap}\n{unit_clean}" if overlap else unit_clean
-                elif len(buffer) + sep_len + len(unit_clean) > self.config.max_chunk_chars:
-                    buf_start = buf_start + len(buffer)
+                    if overlap:
+                        buf_start = buf_start + len(buffer) - len(overlap)
+                        buffer = f"{overlap}{sep_str}{unit_clean}"
+                    else:
+                        buf_start = unit_abs_start
+                        buffer = unit_clean
+                elif len(buffer) + len(sep_str) + len(unit_clean) > self.config.max_chunk_chars:
+                    buf_start = unit_abs_start
                     buffer = unit_clean
                 else:
-                    buffer = f"{buffer}\n\n{unit_clean}"
+                    buffer = f"{buffer}{sep_str}{unit_clean}"
             else:
-                buffer = f"{buffer}\n\n{unit_clean}" if buffer else unit_clean
+                buffer = f"{buffer}{sep_str}{unit_clean}"
 
         if len(buffer.strip()) >= self.config.min_chunk_chars:
             _emit_buffer(buffer, buf_start)

@@ -51,10 +51,31 @@
 
       // AbortController for cancelable requests
       var currentAbortController = null;
+      var activeRequestId = 0;
+      var settingsLoadController = null;
+      var agentHubLoadController = null;
       function cancelPendingRequest() {
+        activeRequestId += 1;
         if (currentAbortController) {
           try { currentAbortController.abort(); } catch (e) {}
           currentAbortController = null;
+        }
+      }
+
+      function clearContextState() {
+        state.lastData = null;
+        state.markdown = '';
+        state.prompt = '';
+        state.jsonStr = '';
+        state.curlStr = '';
+        updateContextView();
+      }
+
+      function prefersReducedMotion() {
+        try {
+          return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+        } catch (e) {
+          return false;
         }
       }
 
@@ -99,7 +120,8 @@
         if (safeGetStorage('sxng_pref_ext_favicon', 'off') === 'on') {
           fav.src = 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(domain) + '&sz=32';
         } else {
-          var ch = (String(domain || '?').replace(/^www\./i, '').charAt(0) || '?').toUpperCase();
+          var firstChar = Array.from(String(domain || '?').replace(/^www\./i, ''))[0] || '?';
+          var ch = firstChar.toUpperCase();
           var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
             '<rect width="16" height="16" rx="3" fill="#4b5563"/>' +
             '<text x="8" y="11.5" text-anchor="middle" font-family="system-ui,sans-serif" font-size="10" font-weight="600" fill="#f9fafb">' +
@@ -113,12 +135,14 @@
       function escapeShellDoubleQuoted(str) {
         return String(str == null ? '' : str)
           .replace(/[\r\n]+/g, ' ')
-          .replace(/[\\$"`!]/g, function (ch) { return String.fromCharCode(92) + ch; });
+          .replace(/[\\$"`]/g, function (ch) { return String.fromCharCode(92) + ch; });
       }
 
       function formatMarkdownLink(title, url) {
         var safeTitle = String(title || url || '').replace(/[\r\n]+/g, ' ').split('\\').join('\\\\').split('[').join('\\[').split(']').join('\\]');
-        var safeUrl = String(url || '').trim().split('(').join('%28').split(')').join('%29').replace(/\s+/g, '%20');
+        var checked = safeHttpUrl(url);
+        if (checked === '#') return safeTitle;
+        var safeUrl = checked.split('(').join('%28').split(')').join('%29').replace(/\s+/g, '%20');
         return '[' + safeTitle + '](' + safeUrl + ')';
       }
 
@@ -169,7 +193,10 @@
       function safeSetStorage(key, value) {
         try {
           localStorage.setItem(key, value);
-        } catch (e) {}
+          return true;
+        } catch (e) {
+          return false;
+        }
       }
 
       function safeRemoveStorage(key) {
@@ -351,14 +378,20 @@
         var params = new URLSearchParams();
         var qVal = document.getElementById('q').value.trim();
         if (qVal) params.set('q', qVal);
-        if (state.mode && state.mode !== 'deep') params.set('mode', state.mode);
+        var prefMode = safeGetStorage('sxng_pref_mode', 'deep') || 'deep';
+        var defaultTabMode = (prefMode === 'classic') ? 'classic' : 'deep';
+        var defaultDepth = (prefMode === 'balanced') ? 'balanced' : 'advanced';
+        var defaultCount = safeGetStorage('sxng_pref_count', '5') || '5';
+        var defaultTok = safeGetStorage('sxng_pref_tokens', '3000') || '3000';
+        var defaultClassicCount = safeGetStorage('sxng_pref_count', '10') || '10';
+        if (state.mode && state.mode !== defaultTabMode) params.set('mode', state.mode);
         if (state.mode === 'deep') {
           var depth = document.getElementById('opt-depth').value;
-          if (depth && depth !== 'advanced') params.set('depth', depth);
+          if (depth && depth !== defaultDepth) params.set('depth', depth);
           var countEl = document.getElementById('opt-count');
-          if (countEl && countEl.value && countEl.value !== '5') params.set('count', countEl.value);
+          if (countEl && countEl.value && countEl.value !== defaultCount) params.set('count', countEl.value);
           var tokEl = document.getElementById('opt-tokens');
-          if (tokEl && tokEl.value && tokEl.value !== '3000') params.set('tokens', tokEl.value);
+          if (tokEl && tokEl.value && tokEl.value !== defaultTok) params.set('tokens', tokEl.value);
           var siteInput = document.getElementById('opt-site');
           var siteVal = siteInput ? siteInput.value.trim() : '';
           if (siteVal) params.set('site', siteVal);
@@ -368,7 +401,7 @@
           var trVal = trEl ? trEl.value : '';
           if (trVal) params.set('time_range', trVal);
           var cCountEl = document.getElementById('classic-count');
-          if (cCountEl && cCountEl.value && cCountEl.value !== '10') params.set('count', cCountEl.value);
+          if (cCountEl && cCountEl.value && cCountEl.value !== defaultClassicCount) params.set('count', cCountEl.value);
           if (state.classicPage > 1) params.set('page', String(state.classicPage));
         }
 
@@ -601,15 +634,14 @@
       }
 
       function getActiveAutocompleteBackend() {
-        var ac = safeGetStorage('sxng_pref_autocomplete', null);
-        if (ac) return ac;
-        var sel = document.getElementById('pref-autocomplete');
-        return sel ? sel.value : 'duckduckgo';
+        // Only send explicit user preference; unset leaves server settings.yml in charge.
+        return safeGetStorage('sxng_pref_autocomplete', null);
       }
 
       function fetchSuggestions(query) {
         var backend = getActiveAutocompleteBackend();
-        if (!query || query.length < 2 || isUrlText(query) || backend === 'off') {
+        var isCjk = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/.test(query || '');
+        if (!query || (query.length < 2 && !isCjk) || isUrlText(query) || backend === 'off') {
           closeSuggest();
           return;
         }
@@ -767,6 +799,7 @@
         var prevMode = state.mode;
         closeSuggest();
         if (mode !== prevMode && (!skipHistory || mode === 'agent' || mode === 'settings')) {
+          activeRequestContainer = null;
           cancelPendingRequest();
         }
         state.mode = mode;
@@ -887,7 +920,7 @@
         });
 
         // 3. Normalize single-newline block transitions so packed markdown renders headings, lists, and blockquotes cleanly
-        text = text.replace(/^(#{1,3} .*)$/gm, '\n\n$1\n\n');
+        text = text.replace(/^(#{1,6} .*)$/gm, '\n\n$1\n\n');
         text = text.replace(/^(-{3,})$/gm, '\n\n$1\n\n');
         text = text.replace(/^(?!&gt;)(.+)\n(?=&gt;)/gm, '$1\n\n');
         text = text.replace(/^(&gt;.*)\n(?!&gt;|\n)/gm, '$1\n\n');
@@ -956,7 +989,8 @@
         // 4. Tokenize links BEFORE bold/italic so URLs containing '*' cannot be corrupted
         var linkTokens = [];
         fullHtml = fullHtml.replace(/\[((?:\\.|[^\]\\])+)\]\((https?:\/\/[^\s\)\"\'\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
-          var cleanUrl = safeHttpUrl(rawUrl.replace(/&amp;/g, '&'));
+          var strippedRaw = rawUrl.split('&quot;')[0].split('&#39;')[0];
+          var cleanUrl = safeHttpUrl(strippedRaw.replace(/&amp;/g, '&'));
           var displayLabel = label.replace(/\\([\\\[\]])/g, '$1')
             .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
             .replace(/\*([^*]+)\*/g, '<em>$1</em>');
@@ -972,16 +1006,19 @@
         fullHtml = fullHtml.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
         fullHtml = fullHtml.replace(/\*([^*]+)\*/g, '<em>$1</em>');
 
-        // 6. Restore links, inline code, and fenced code blocks (prevents token substitution inside code)
-        for (var l = 0; l < linkTokens.length; l++) {
-          fullHtml = fullHtml.replace('\u0001@@LINK_' + l + '@@\u0001', function () { return linkTokens[l]; });
-        }
-        for (var j = 0; j < inlineCodes.length; j++) {
-          fullHtml = fullHtml.replace('\u0002@@INLINE_CODE_' + j + '@@\u0002', function () { return inlineCodes[j]; });
-        }
-        for (var k = 0; k < codeBlocks.length; k++) {
-          fullHtml = fullHtml.replace('\u0001@@CODE_BLOCK_' + k + '@@\u0001', function () { return codeBlocks[k]; });
-        }
+        // 6. Single-pass linear restore for links, inline code, and fenced code blocks
+        fullHtml = fullHtml.replace(/\u0001@@LINK_(\d+)@@\u0001/g, function (m, idx) {
+          var i = parseInt(idx, 10);
+          return i < linkTokens.length ? linkTokens[i] : m;
+        });
+        fullHtml = fullHtml.replace(/\u0002@@INLINE_CODE_(\d+)@@\u0002/g, function (m, idx) {
+          var i = parseInt(idx, 10);
+          return i < inlineCodes.length ? inlineCodes[i] : m;
+        });
+        fullHtml = fullHtml.replace(/\u0001@@CODE_BLOCK_(\d+)@@\u0001/g, function (m, idx) {
+          var i = parseInt(idx, 10);
+          return i < codeBlocks.length ? codeBlocks[i] : m;
+        });
 
         return fullHtml;
       }
@@ -1322,12 +1359,14 @@
           scrapedCount: scrapedCount,
           estimatedTokens: (res && res.estimated_tokens != null) ? res.estimated_tokens : estimateTokens(md),
           elapsedMs: (res && res.elapsed_ms != null) ? res.elapsed_ms : (searchMeta.elapsed_ms || 0),
-          partial: Boolean((res && res.partial) || searchMeta.partial)
+          partial: Boolean((res && res.partial) || searchMeta.partial),
+          warnings: Array.isArray(res && res.warnings) ? res.warnings : []
         };
       }
 
       function runUnifiedSearch(query) {
         cancelPendingRequest();
+        var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
 
@@ -1362,10 +1401,11 @@
 
         fetchJson(url, { signal: signal })
           .then(function (res) {
-            if (signal.aborted) return;
+            if (signal.aborted || reqId !== activeRequestId) return;
             container.setAttribute('aria-busy', 'false');
             var telBar = document.getElementById('telemetry-bar');
             if (res.error && (!res.results || !res.results.length)) {
+              clearContextState();
               if (telBar) telBar.classList.remove('visible');
               container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
               return;
@@ -1380,20 +1420,27 @@
             if (telBar && state.mode === 'deep') telBar.classList.add('visible');
             if (badges) {
               var partialBadge = norm.partial ? '<span class="pill" style="color:var(--amber);">部分結果</span>' : '';
+              var warnBadge = (norm.warnings && norm.warnings.length)
+                ? '<span class="pill pill-amber" title="' + escapeHtml(norm.warnings.join(' / ')) + '">警告 ' + norm.warnings.length + '件</span>'
+                : '';
               badges.innerHTML =
                 '<span class="pill pill-accent">' + escapeHtml(norm.depthLabel) + ' (' + escapeHtml(norm.intentLabel) + ')</span>' +
                 '<span class="pill pill-emerald">' + escapeHtml(norm.resultsCount) + '件 (本文抽出: ' + escapeHtml(norm.scrapedCount) + '件)</span>' +
                 partialBadge +
+                warnBadge +
                 '<span class="pill">~' + escapeHtml(norm.estimatedTokens) + ' tokens</span>' +
                 '<span class="pill">' + escapeHtml(norm.elapsedMs) + ' ms</span>';
             }
 
             renderSearchResults(norm.items, query);
+            if (!norm.items.length && norm.warnings && norm.warnings.length) {
+              container.innerHTML = '<div class="empty-state"><h2>検索結果なし</h2><p>' + escapeHtml(norm.warnings.join(' / ')) + '</p></div>';
+            }
             updateContextView();
             if (state.mode === 'deep') updateUrlState(false);
           })
           .catch(function (err) {
-            if (err.name === 'AbortError') {
+            if (signal.aborted || reqId !== activeRequestId) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (container.querySelector('.skeleton-card') && initialResultsEmptyHtml) {
@@ -1404,6 +1451,7 @@
               return;
             }
             container.setAttribute('aria-busy', 'false');
+            clearContextState();
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
             var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
@@ -1418,20 +1466,21 @@
         var pagBar = document.getElementById('classic-pagination-bar');
         if (!pagBar) return;
         pagBar.style.display = 'flex';
-        var maxPages = 10;
+        var cCountEl = document.getElementById('classic-count');
+        var pageSize = cCountEl ? (parseInt(cCountEl.value, 10) || 10) : 10;
         var hasItems = Boolean(items && items.length > 0);
-        var isLastPage = !hasItems || (page >= maxPages);
-        var totalPages = isLastPage ? Math.max(page, 1) : Math.max(page, maxPages);
+        var hasMore = Boolean(items && items.length >= pageSize);
+        var isLastPage = !hasItems || !hasMore;
 
         var indicator = document.getElementById('classic-page-indicator');
         if (indicator) {
-          indicator.textContent = 'ページ ' + page + ' / ' + totalPages;
+          indicator.textContent = hasMore ? ('ページ ' + page + ' (次あり)') : ('ページ ' + page);
         }
 
         var prevBtn = document.getElementById('classic-prev-btn');
         if (prevBtn) prevBtn.disabled = (page <= 1);
         var nextBtn = document.getElementById('classic-next-btn');
-        if (nextBtn) document.getElementById('classic-next-btn').disabled = isLastPage;
+        if (nextBtn) nextBtn.disabled = isLastPage;
       }
 
       function renderClassicSearchResults(items, query, page) {
@@ -1571,9 +1620,21 @@
             thumbWrap.title = item.title || '';
 
             var videoThumb = item.thumbnail || item.thumbnail_src || item.img_src;
-            if (!videoThumb) {
-              var yt = (item.url || '').match(/(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
-              if (yt) videoThumb = 'https://i.ytimg.com/vi/' + yt[1] + '/hqdefault.jpg';
+            if (!videoThumb && item.url) {
+              try {
+                var parsedYt = new URL(item.url);
+                var ytHost = (parsedYt.hostname || '').toLowerCase();
+                var ytId = '';
+                if (ytHost === 'youtu.be') {
+                  ytId = (parsedYt.pathname || '').replace(/^\/+/, '').split('/')[0];
+                } else if (ytHost === 'youtube.com' || ytHost === 'www.youtube.com' || ytHost === 'm.youtube.com') {
+                  if (parsedYt.pathname === '/watch') ytId = parsedYt.searchParams.get('v') || '';
+                  else if (parsedYt.pathname.indexOf('/shorts/') === 0) ytId = parsedYt.pathname.slice(8).split('/')[0];
+                }
+                if (/^[a-zA-Z0-9_-]{11}$/.test(ytId)) {
+                  videoThumb = 'https://i.ytimg.com/vi/' + ytId + '/hqdefault.jpg';
+                }
+              } catch (e) {}
             }
             var safeVideoSrc = videoThumb ? safeImageUrl(videoThumb) : '';
 
@@ -1825,6 +1886,7 @@
 
       function runClassicSearch(query, page) {
         cancelPendingRequest();
+        var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
 
@@ -1897,7 +1959,7 @@
             updateUrlState(false);
           })
           .catch(function (err) {
-            if (err.name === 'AbortError') {
+            if (signal.aborted) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (container.querySelector('.skeleton-card') && initialClassicEmptyHtml) {
@@ -1965,6 +2027,7 @@
        * ------------------------------------------------------------- */
       function runScrapeMode(targetUrl) {
         cancelPendingRequest();
+        var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
 
@@ -1987,6 +2050,7 @@
             container.setAttribute('aria-busy', 'false');
             var telBar = document.getElementById('telemetry-bar');
             if (res.error) {
+              clearContextState();
               if (telBar) telBar.classList.remove('visible');
               container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 抽出エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
               return;
@@ -2029,7 +2093,7 @@
             }
 
             var pre = document.createElement('div');
-            pre.className = 'inline-scrape-drawer';
+            pre.className = 'scrape-result-content';
             pre.style.maxHeight = '34rem';
             pre.textContent = res.content || '';
             card.appendChild(pre);
@@ -2038,7 +2102,7 @@
             if (state.mode === 'deep') updateUrlState(false);
           })
           .catch(function (err) {
-            if (err.name === 'AbortError') {
+            if (signal.aborted) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (initialResultsEmptyHtml) {
@@ -2048,6 +2112,7 @@
               }
               return;
             }
+            clearContextState();
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
             var oldBar = document.querySelector('.telemetry-bar:not(#telemetry-bar)');
@@ -2078,9 +2143,20 @@
       });
 
       addListener('btn-discard-unsaved', 'click', function () {
-        loadSettingsDashboard(true);
-        setUnsavedChanges(false);
-        showToast('変更を破棄しました');
+        var discardBtn = document.getElementById('btn-discard-unsaved');
+        if (discardBtn) discardBtn.disabled = true;
+        Promise.resolve(loadSettingsDashboard(true))
+          .then(function (ok) {
+            if (ok !== false) {
+              setUnsavedChanges(false);
+              showToast('変更を破棄しました');
+            } else {
+              showToast('設定の再読み込みに失敗したため破棄を中止しました', true);
+            }
+          })
+          .finally(function () {
+            if (discardBtn) discardBtn.disabled = false;
+          });
       });
 
       addListener('btn-save-unsaved', 'click', function () {
@@ -2248,13 +2324,20 @@
         var grid = document.getElementById('settings-engines-grid');
         if (state.settingsEngines.length && !forceReload) {
           renderSettingsEngineCards();
-          return;
+          return Promise.resolve(true);
         }
+
+        if (settingsLoadController) {
+          try { settingsLoadController.abort(); } catch (e) {}
+        }
+        settingsLoadController = new AbortController();
+        var loadSignal = settingsLoadController.signal;
 
         grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;"><span class="ui-spinner"></span> エンジン稼働状況を取得中...</div>';
 
-        fetchJson('/api/settings/engines')
+        return fetchJson('/api/settings/engines', { signal: loadSignal })
           .then(function (res) {
+            if (loadSignal.aborted) return false;
             if (!res.success) throw new Error('Failed to load engines');
             state.settingsEngines = (res.engines || []).map(function (eng) {
               eng._origEnabled = !!eng.enabled;
@@ -2316,7 +2399,9 @@
             renderSettingsEngineCards();
           })
           .catch(function (err) {
+            if (loadSignal.aborted) return false;
             grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;color:var(--danger);">' + icon('alert') + ' エンジン設定の取得に失敗しました: ' + escapeHtml(err) + '</div>';
+            return false;
           });
       }
 
@@ -2510,26 +2595,28 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ safesearch: ss, default_mode: mode, autocomplete: ac })
         })
-          .then(function (r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.json();
-          })
+          .then(parseJsonResponse)
           .then(function (res) {
             if (res && res.synced_settings_yml === false) {
-              throw new Error('Failed to persist preferences');
+              throw new Error(res.error || 'Failed to persist preferences');
             }
           })
           .then(function () {
-            safeSetStorage('sxng_pref_mode', mode);
-            safeSetStorage('sxng_pref_safesearch', ss);
-            safeSetStorage('sxng_pref_count', count);
-            safeSetStorage('sxng_pref_tokens', tok);
-            safeSetStorage('sxng_pref_autocomplete', ac);
+            var ok = safeSetStorage('sxng_pref_mode', mode)
+              & safeSetStorage('sxng_pref_safesearch', ss)
+              & safeSetStorage('sxng_pref_count', count)
+              & safeSetStorage('sxng_pref_tokens', tok)
+              & safeSetStorage('sxng_pref_autocomplete', ac);
+            state.maxTokens = parseInt(tok, 10) || 3000;
             applySearchPreferenceControls(count, tok);
-            showToast('一般設定を保存しました');
+            if (!ok) {
+              showToast('サーバーに保存しましたがブラウザ記憶域の保存に失敗しました', true);
+            } else {
+              showToast('一般設定を保存しました');
+            }
           })
-          .catch(function () {
-            showToast('一般設定の保存に失敗しました', true);
+          .catch(function (err) {
+            showToast('一般設定の保存に失敗しました' + (err && err.message ? ': ' + err.message : ''), true);
           })
           .finally(function () {
             if (savePrefsBtn) savePrefsBtn.disabled = false;
@@ -2545,10 +2632,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ reset_preferences: true })
         })
-          .then(function (r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.json();
-          })
+          .then(parseJsonResponse)
           .then(function (res) {
             var defSs = (res && res.safesearch != null) ? String(res.safesearch) : '1';
             var defAc = (res && res.autocomplete) ? String(res.autocomplete) : 'duckduckgo';
@@ -2581,10 +2665,16 @@
       function loadAgentHub() {
         var container = document.getElementById('hub-cards-container');
         if (container.dataset.loaded === '1') return;
+        if (agentHubLoadController) {
+          try { agentHubLoadController.abort(); } catch (e) {}
+        }
+        agentHubLoadController = new AbortController();
+        var hubSignal = agentHubLoadController.signal;
         container.innerHTML = '<div class="empty-state"><h2><span class="ui-spinner"></span> 連携情報を取得中...</h2></div>';
 
-        fetchJson('/api/ai_info')
+        fetchJson('/api/ai_info', { signal: hubSignal })
           .then(function (info) {
+            if (hubSignal.aborted) return;
             var snippets = (info && info.snippets) ? info.snippets : {};
             container.dataset.loaded = '1';
             container.innerHTML = '';
@@ -2737,6 +2827,8 @@
           return;
         }
 
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+
         // Power user j/k card navigation when not editing
         if (!isEditing && (state.mode === 'deep' || state.mode === 'classic')) {
           var containerId = (state.mode === 'deep') ? 'results-container' : 'classic-results-container';
@@ -2754,7 +2846,7 @@
             if (targetCard) {
               targetCard.setAttribute('tabindex', '-1');
               targetCard.focus({ preventScroll: true });
-              targetCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              targetCard.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
             }
           }
 

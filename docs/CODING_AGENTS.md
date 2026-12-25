@@ -50,7 +50,7 @@ SearXNG for Windows Next は、ローカル環境で動作するプライバシ�
     "searxng": {
       "type": "local",
       "command": [
-        "python",
+        "python\\python.exe",
         "tools/mcp_server.py"
       ],
       "environment": {
@@ -72,8 +72,8 @@ SearXNG for Windows Next は、ローカル環境で動作するプライバシ�
 Anthropic の [Claude Code](https://docs.anthropic.com/en/docs/agents-and-tools/claude-code/overview) では、`claude mcp add` コマンドで簡単に追加できます。
 
 ```bash
-# プロジェクトルートで実行する場合
-claude mcp add searxng -- python tools/mcp_server.py
+# プロジェクトルートで実行する場合（PEP 758 構文のため同梱 python/python.exe または Python 3.14+ が必須）
+claude mcp add searxng -- "python/python.exe" tools/mcp_server.py
 
 # または絶対パスで指定
 claude mcp add searxng -- "C:/path/to/SearXNGforWindowsNext/python/python.exe" "C:/path/to/SearXNGforWindowsNext/tools/mcp_server.py"
@@ -142,21 +142,21 @@ VS Code 拡張機能の **Cline** または **Roo Code** の場合：
 {
   "mcpServers": {
     "searxng": {
-      "command": "python",
+      "command": "C:/path/to/SearXNGforWindowsNext/python/python.exe",
       "args": ["C:/path/to/SearXNGforWindowsNext/tools/mcp_server.py"],
       "env": {
         "SEARXNG_BASE_URL": "http://127.0.0.1:8888"
       },
       "disabled": false,
       "autoApprove": [
-        "searxng_search",
-        "searxng_scrape",
         "searxng_health"
       ]
     }
   }
 }
 ```
+
+> ⚠️ **セキュリティ注意 (`autoApprove`)**: `searxng_search` / `searxng_scrape` / `web_extract` / `web_crawl` を自動承認にすると、プロンプトインジェクション経由で外部サイト取得や情報持ち出し（exfiltration）がノーチェックで実行されるリスクがあります。`autoApprove` は読み取り専用の `searxng_health` 等に留めることを推奨します。
 
 ---
 
@@ -168,18 +168,18 @@ MCP 非対応の環境や、ターミナルコマンド実行能力を持つコ�
 
 ```powershell
 # 統合検索 (既定: json_lite 高速スニペット / --mode deep で並列スクレイプ+BM25 / URL入力で自動スクレイプ)
-python tools/searxng_cli.py search "Next.js 15 breaking changes" -n 5
-python tools/searxng_cli.py search "FastAPI lifespan" --mode deep -d code -n 3
-python tools/searxng_cli.py search "https://docs.searxng.org"
+.\python\python.exe tools/searxng_cli.py search "Next.js 15 breaking changes" -n 5
+.\python\python.exe tools/searxng_cli.py search "FastAPI lifespan" --mode deep -d code -n 3
+.\python\python.exe tools/searxng_cli.py search "https://docs.searxng.org"
 
 # Deep Search 専用サブコマンド
-python tools/searxng_cli.py deep "FastAPI lifespan context manager" -n 3
+.\python\python.exe tools/searxng_cli.py deep "FastAPI lifespan context manager" -n 3
 
 # JSON 形式で結果取得
-python tools/searxng_cli.py search "Python 3.12 syntax" --json
+.\python\python.exe tools/searxng_cli.py search "Python 3.12 syntax" --json
 
 # Web ページの本文抽出 (-q で BM25 ハイライト抽出も同時実行)
-python tools/searxng_cli.py scrape "https://docs.searxng.org" --max-chars 3000 -q "json_lite"
+.\python\python.exe tools/searxng_cli.py scrape "https://docs.searxng.org" --max-chars 3000 -q "json_lite"
 
 # バッチラッパーを使用する場合
 .\tools\searxng.bat search "FastAPI async SQLAlchemy"
@@ -191,10 +191,10 @@ python tools/searxng_cli.py scrape "https://docs.searxng.org" --max-chars 3000 -
 ```markdown
 ### 外部情報の検索ルール
 最新のライブラリ仕様、エラー解決策、公式ドキュメントを調べる必要がある場合は、以下のローカルコマンドを実行して情報を取得してください：
-- 深層検索 (推奨): `python tools/searxng_cli.py deep "<検索キーワード/質問>" -n 5` または `python tools/searxng_cli.py search "<検索キーワード/URL>" --mode deep -n 5`
+- 深層検索 (推奨): `.\python\python.exe tools/searxng_cli.py deep "<検索キーワード/質問>" -n 5` または `.\python\python.exe tools/searxng_cli.py search "<検索キーワード/URL>" --mode deep -n 5`
   (※自動で上位サイトを並列スクレイプし、BM25で最も関連するハイライト段落を抽出して返します)
-- 高速検索 (`json_lite`): `python tools/searxng_cli.py search "<検索キーワード>" -n 5`
-- 個別ページ本文の取得: `python tools/searxng_cli.py scrape "<URL>" --max-chars 3000`
+- 高速検索 (`json_lite`): `.\python\python.exe tools/searxng_cli.py search "<検索キーワード>" -n 5`
+- 個別ページ本文の取得: `.\python\python.exe tools/searxng_cli.py scrape "<URL>" --max-chars 3000`
 ```
 
 ---

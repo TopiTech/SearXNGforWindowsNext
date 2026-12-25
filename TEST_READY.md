@@ -1,5 +1,8 @@
 # Test Readiness Report (`TEST_READY.md`)
 
+> [!NOTE]
+> **Historical Snapshot**: Metrics below reflect the initial E2E suite snapshot (`2026-10-04`). For current authoritative test counts, benchmark gates, and verification commands, run `.\tools\run-tests.ps1 -NoMutate -Offline` and see `TEST_INFRA.md`.
+
 **Timestamp**: 2026-10-04T00:23:00Z  
 **Status**: `TEST_READY` (All Tiers Operational & Passing)  
 **Author**: E2E Test Suite Architect (`test_writer_e2e`)

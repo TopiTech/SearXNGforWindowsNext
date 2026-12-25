@@ -1,4 +1,6 @@
 [botdetection]
+# Note: SearXNG merges list values via .extend(), so `trusted_proxies = []`
+# does NOT clear upstream defaults (['127.0.0.0/8', '::1']).
 trusted_proxies = []
 ipv4_prefix = 32
 ipv6_prefix = 48

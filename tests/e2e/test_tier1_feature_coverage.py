@@ -289,12 +289,30 @@ class TestTier1JsonFormats(unittest.TestCase):
 
         lite_data = resp_lite.json()
         self.assertIn("results", lite_data)
-        if lite_data["results"]:
-            lite_item = lite_data["results"][0]
-            # json_lite must contain only the essential fields
-            expected_keys = {"title", "url", "content", "source"}
-            for k in expected_keys:
+        allowed_lite_keys = {
+            "title",
+            "url",
+            "content",
+            "source",
+            "engine",
+            "engines",
+            "score",
+            "publishedDate",
+            "category",
+            "img_src",
+            "thumbnail",
+            "metadata",
+            "iframe_src",
+            "audio_src",
+            "length",
+            "author",
+        }
+        forbidden_heavy_keys = {"positions", "parsed_url", "template", "pretty_url"}
+        for lite_item in lite_data["results"][:5]:
+            for k in ("title", "url", "content", "source"):
                 self.assertIn(k, lite_item)
+            self.assertEqual(set(lite_item.keys()) & forbidden_heavy_keys, set())
+            self.assertTrue(set(lite_item.keys()).issubset(allowed_lite_keys))
 
     def test_json_lite_empty_query_error_contract(self) -> None:
         """Verify format=json_lite returns 400 on empty query."""
@@ -302,11 +320,14 @@ class TestTier1JsonFormats(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_json_nan_infinity_sanitization(self) -> None:
-        """Verify JSON serialized responses do not contain raw NaN or Infinity tokens."""
+        """Verify JSON serialized responses do not contain raw NaN or Infinity tokens anywhere (including arrays)."""
         resp = self.client.get("/search", params={"q": "SearXNG", "format": "json_lite"})
         self.assertEqual(resp.status_code, 200)
-        # raw text check for unquoted NaN or Infinity
-        self.assertNotRegex(resp.text, r":\s*(NaN|Infinity|-Infinity)\b")
+
+        def _reject_nonfinite(tok: str) -> None:
+            raise ValueError(f"Non-standard JSON constant detected: {tok}")
+
+        json.loads(resp.text, parse_constant=_reject_nonfinite)
 
     def test_api_ai_info_endpoint(self) -> None:
         """Verify /api/ai_info returns valid JSON documentation schema."""
@@ -388,8 +409,24 @@ class TestTier1CLITools(unittest.TestCase):
         self.assertIn("summary", data)
 
     def test_cli_ensure_secret_key(self) -> None:
-        """Verify 'ensure-secret-key.py' prints a valid 64-hex-char key line."""
-        proc = E2ECLIRunner.run_ensure_secret_key()
+        """Verify 'ensure-secret-key.py' prints a valid 64-hex-char key line in an isolated config dir."""
+        import tempfile
+
+        from tests.e2e.client import PYTHON_EXE, TOOLS_DIR
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            code = (
+                "import importlib.util, os, sys; "
+                f"cfg = {tmpdir!r}; "
+                "ex = os.path.join(cfg, 'settings.yml.example'); "
+                "open(ex, 'w', encoding='utf-8').write('server:\\n  secret_key: \"ultrasecretkey\"\\n'); "
+                f"spec = importlib.util.spec_from_file_location('esk', {os.path.join(TOOLS_DIR, 'ensure-secret-key.py')!r}); "
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                "mod.CONFIG_DIR = cfg; mod.SETTINGS_PATH = os.path.join(cfg, 'settings.yml'); "
+                "mod.SETTINGS_EXAMPLE_PATH = ex; mod.SECRET_KEY_PATH = os.path.join(cfg, 'secret.key'); "
+                "sys.exit(mod.main())"
+            )
+            proc = E2ECLIRunner.run_cmd([PYTHON_EXE, "-c", code])
         self.assertEqual(proc.returncode, 0, f"ensure-secret-key failed: {proc.stderr}")
         match = re.search(r"set SEARXNG_SECRET=([0-9a-fA-F]{64})", proc.stdout)
         self.assertIsNotNone(match, f"Invalid SEARXNG_SECRET format: {proc.stdout}")

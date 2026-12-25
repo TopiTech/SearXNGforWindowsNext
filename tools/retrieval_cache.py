@@ -15,9 +15,10 @@ import atexit
 import contextlib
 import hashlib
 import json
+import logging
+import math
 import os
 import sqlite3
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -25,22 +26,57 @@ from typing import Any
 
 from url_normalizer import normalize_url
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_SEARCH_TTL_SEC = 900.0  # 15 minutes
 DEFAULT_SCRAPE_TTL_SEC = 86400.0  # 24 hours
 DEFAULT_MAX_SEARCH_ENTRIES = 2000
 DEFAULT_MAX_PAGE_ENTRIES = 3000
+DEFAULT_MAX_ENGINE_STATS = 500
 DEFAULT_MAX_HTML_BYTES = 256_000
+DEFAULT_MAX_CONTENT_BYTES = 512_000
+DEFAULT_MAX_METADATA_BYTES = 65_536
+DEFAULT_MAX_SEARCH_PAYLOAD_BYTES = 2_000_000
+_CACHE_SCHEMA_VERSION = 1
+
+
+def _coerce_finite_float(
+    val: Any,
+    default: float,
+    *,
+    minimum: float = 0.0,
+    maximum: float | None = None,
+) -> float:
+    """Parse finite non-bool float and clamp cleanly."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = float(val)
+    except ValueError, TypeError, OverflowError:
+        return default
+    if not math.isfinite(parsed):
+        return default
+    out = max(minimum, parsed)
+    if maximum is not None:
+        out = min(maximum, out)
+    return out
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate text to at most ``max_bytes`` UTF-8 bytes without splitting code points."""
+    if not text or max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _env_float(name: str, default: float) -> float:
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
-    try:
-        val = float(raw)
-        return val if val >= 0 else default
-    except ValueError, TypeError:
-        return default
+    return _coerce_finite_float(raw, default, minimum=0.0)
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
@@ -99,12 +135,12 @@ class RetrievalCache:
         self.search_ttl_sec = (
             _env_float("SEARXNG_SEARCH_CACHE_TTL", DEFAULT_SEARCH_TTL_SEC)
             if search_ttl_sec is None
-            else max(0.0, float(search_ttl_sec))
+            else _coerce_finite_float(search_ttl_sec, DEFAULT_SEARCH_TTL_SEC, minimum=0.0)
         )
         self.scrape_ttl_sec = (
             _env_float("SEARXNG_SCRAPE_CACHE_TTL", DEFAULT_SCRAPE_TTL_SEC)
             if scrape_ttl_sec is None
-            else max(0.0, float(scrape_ttl_sec))
+            else _coerce_finite_float(scrape_ttl_sec, DEFAULT_SCRAPE_TTL_SEC, minimum=0.0)
         )
         eff_max_s = max_search_entries if not isinstance(max_search_entries, bool) else DEFAULT_MAX_SEARCH_ENTRIES
         eff_max_p = max_page_entries if not isinstance(max_page_entries, bool) else DEFAULT_MAX_PAGE_ENTRIES
@@ -145,21 +181,27 @@ class RetrievalCache:
                     os.makedirs(parent, exist_ok=True)
                 conn = sqlite3.connect(target, check_same_thread=False, timeout=5.0)
             except OSError, sqlite3.Error:
-                # Fall back to temp directory or in-memory if repo data dir is read-only
-                try:
-                    fallback = os.path.join(tempfile.gettempdir(), "searxng_retrieval_cache.db")
-                    conn = sqlite3.connect(fallback, check_same_thread=False, timeout=5.0)
-                    self.db_path = fallback
-                except sqlite3.Error:
-                    conn = sqlite3.connect(":memory:", check_same_thread=False)
-                    self.db_path = ":memory:"
+                # Fall back directly to a private in-memory database rather than
+                # a predictable shared temp-directory filename.
+                logger.warning("Cache DB %s unavailable; falling back to in-memory cache.", target)
+                conn = sqlite3.connect(":memory:", check_same_thread=False)
+                self.db_path = ":memory:"
 
-            with contextlib.suppress(sqlite3.Error):
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
-                conn.execute("PRAGMA cache_size=-2000")
-                conn.execute("PRAGMA mmap_size=0")
-                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            def _apply_pragmas(c: sqlite3.Connection, *, file_backed: bool) -> None:
+                # auto_vacuum must be configured BEFORE journal_mode=WAL / table creation.
+                if file_backed:
+                    with contextlib.suppress(sqlite3.Error):
+                        c.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                    with contextlib.suppress(sqlite3.Error):
+                        c.execute("PRAGMA journal_mode=WAL")
+                    with contextlib.suppress(sqlite3.Error):
+                        c.execute("PRAGMA synchronous=NORMAL")
+                    with contextlib.suppress(sqlite3.Error):
+                        c.execute("PRAGMA mmap_size=0")
+                with contextlib.suppress(sqlite3.Error):
+                    c.execute("PRAGMA cache_size=-2000")
+
+            _apply_pragmas(conn, file_backed=(self.db_path != ":memory:"))
 
             schema = """
                 CREATE TABLE IF NOT EXISTS search_cache (
@@ -204,17 +246,31 @@ class RetrievalCache:
                 );
                 """
             try:
+                if self.db_path != ":memory:":
+                    qc = conn.execute("PRAGMA quick_check(1)").fetchone()
+                    if not qc or str(qc[0]).lower() != "ok":
+                        raise sqlite3.DatabaseError(f"quick_check failed: {qc}")
                 conn.executescript(schema)
+                with contextlib.suppress(sqlite3.Error):
+                    cur_ver_row = conn.execute("PRAGMA user_version").fetchone()
+                    cur_ver = int(cur_ver_row[0]) if cur_ver_row else 0
+                    if cur_ver < _CACHE_SCHEMA_VERSION:
+                        conn.execute(f"PRAGMA user_version = {_CACHE_SCHEMA_VERSION}")
                 conn.commit()
-            except sqlite3.Error:
-                # A corrupt or concurrently-deleted cache file is an
-                # optimization failure, not a request failure: never let it
-                # take the API down. Retry with a private in-memory database.
+            except sqlite3.Error as exc:
+                # Quarantine corrupt file if possible, then retry fresh or in-memory.
+                logger.warning("Cache DB %s failed integrity/init (%s); recovering.", self.db_path, exc)
                 with contextlib.suppress(sqlite3.Error):
                     conn.close()
+                if self.db_path != ":memory:":
+                    quarantine = f"{self.db_path}.corrupt.{int(time.time())}"
+                    with contextlib.suppress(OSError):
+                        os.replace(self.db_path, quarantine)
                 conn = sqlite3.connect(":memory:", check_same_thread=False, timeout=5.0)
                 self.db_path = ":memory:"
+                _apply_pragmas(conn, file_backed=False)
                 conn.executescript(schema)
+                conn.execute(f"PRAGMA user_version = {_CACHE_SCHEMA_VERSION}")
                 conn.commit()
             self._conn = conn
 
@@ -257,12 +313,15 @@ class RetrievalCache:
         When ``allow_stale=True``, expired entries are returned with ``_stale=True``
         so callers can fall back gracefully during upstream 429/outages.
         """
-        if not self.enabled or (self.search_ttl_sec <= 0 and not allow_stale) or self._conn is None:
+        if not self.enabled or self._conn is None:
             self._bump("_misses_search")
             return None
-        if max_age_sec is not None and max_age_sec <= 0 and not allow_stale:
-            self._bump("_misses_search")
-            return None
+        eff_max_age: float | None = None
+        if max_age_sec is not None:
+            eff_max_age = _coerce_finite_float(max_age_sec, 0.0, minimum=0.0)
+            if eff_max_age <= 0 and not allow_stale:
+                self._bump("_misses_search")
+                return None
 
         now = time.time()
         with self._lock:
@@ -283,12 +342,22 @@ class RetrievalCache:
                 return None
 
             payload_json, created_at, expires_at = row
-            effective_exp = expires_at
-            if max_age_sec is not None:
-                effective_exp = min(expires_at, float(created_at) + max_age_sec)
+            effective_exp = float(expires_at)
+            if eff_max_age is not None:
+                effective_exp = min(effective_exp, float(created_at) + eff_max_age)
 
             is_stale = now > effective_exp
             if is_stale and not allow_stale:
+                self._bump("_misses_search")
+                return None
+
+            try:
+                data = json.loads(payload_json)
+            except json.JSONDecodeError, TypeError:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("DELETE FROM search_cache WHERE cache_key = ?", (cache_key,))
+                    self._conn.commit()
+                self._pending_search_touch.pop(cache_key, None)
                 self._bump("_misses_search")
                 return None
 
@@ -299,11 +368,6 @@ class RetrievalCache:
                     with contextlib.suppress(sqlite3.Error):
                         self._flush_pending_touches("search_cache")
                         self._conn.commit()
-            try:
-                data = json.loads(payload_json)
-            except json.JSONDecodeError, TypeError:
-                self._bump("_misses_search")
-                return None
             if isinstance(data, dict):
                 data["_cache_hit"] = True
                 if is_stale:
@@ -321,15 +385,17 @@ class RetrievalCache:
         if not isinstance(results, list) or not results:
             return
 
-        ttl = self.search_ttl_sec if ttl_sec is None else max(0.0, float(ttl_sec))
+        ttl = self.search_ttl_sec if ttl_sec is None else _coerce_finite_float(ttl_sec, 0.0, minimum=0.0)
         if ttl <= 0:
             return
 
         now = time.time()
-        clean_payload = {k: v for k, v in payload.items() if k != "_cache_hit"}
+        clean_payload = {k: v for k, v in payload.items() if k not in ("_cache_hit", "_stale")}
         try:
             encoded = json.dumps(clean_payload, ensure_ascii=False, default=str)
         except TypeError, ValueError:
+            return
+        if len(encoded.encode("utf-8", errors="replace")) > DEFAULT_MAX_SEARCH_PAYLOAD_BYTES:
             return
 
         with self._lock:
@@ -411,7 +477,8 @@ class RetrievalCache:
 
             effective_exp = float(expires_at)
             if max_age_sec is not None:
-                effective_exp = min(effective_exp, float(fetched_at) + max(0.0, float(max_age_sec)))
+                eff_max_age = _coerce_finite_float(max_age_sec, 0.0, minimum=0.0)
+                effective_exp = min(effective_exp, float(fetched_at) + eff_max_age)
 
             is_stale = now > effective_exp
             if is_stale and not allow_stale:
@@ -431,7 +498,7 @@ class RetrievalCache:
                     with contextlib.suppress(sqlite3.Error):
                         self._flush_pending_touches("page_cache")
                         self._conn.commit()
-                self._bump("_hits_page")
+            self._bump("_hits_page")
 
             return CachedPage(
                 url=orig_url,
@@ -465,7 +532,7 @@ class RetrievalCache:
         """Store extracted webpage content and revalidation validators in Layer 2 cache."""
         if not self.enabled or self._conn is None or not content:
             return
-        ttl = self.scrape_ttl_sec if ttl_sec is None else max(0.0, float(ttl_sec))
+        ttl = self.scrape_ttl_sec if ttl_sec is None else _coerce_finite_float(ttl_sec, 0.0, minimum=0.0)
         if ttl <= 0:
             return
 
@@ -474,8 +541,15 @@ class RetrievalCache:
             return
 
         now = time.time()
-        capped_html = raw_html[:DEFAULT_MAX_HTML_BYTES] if raw_html else ""
-        meta_json = json.dumps(metadata or {}, ensure_ascii=False, default=str)
+        capped_content = _truncate_utf8_bytes(content, DEFAULT_MAX_CONTENT_BYTES)
+        capped_markdown = _truncate_utf8_bytes(markdown, DEFAULT_MAX_CONTENT_BYTES) if markdown else ""
+        capped_html = _truncate_utf8_bytes(raw_html, DEFAULT_MAX_HTML_BYTES) if raw_html else ""
+        try:
+            meta_json = json.dumps(metadata or {}, ensure_ascii=False, default=str)
+            if len(meta_json.encode("utf-8", errors="replace")) > DEFAULT_MAX_METADATA_BYTES:
+                meta_json = "{}"
+        except TypeError, ValueError:
+            meta_json = "{}"
 
         with self._lock:
             if self._conn is None:
@@ -492,8 +566,8 @@ class RetrievalCache:
                     (
                         url_key,
                         url,
-                        content,
-                        markdown,
+                        capped_content,
+                        capped_markdown,
                         capped_html,
                         title[:500],
                         content_type[:40],
@@ -517,7 +591,7 @@ class RetrievalCache:
         if not self.enabled or self._conn is None:
             return
         url_key = normalize_url(url) or url.strip()
-        ttl = self.scrape_ttl_sec if ttl_sec is None else max(0.0, float(ttl_sec))
+        ttl = self.scrape_ttl_sec if ttl_sec is None else _coerce_finite_float(ttl_sec, 0.0, minimum=0.0)
         if not url_key or ttl <= 0:
             return
         now = time.time()
@@ -525,12 +599,14 @@ class RetrievalCache:
             if self._conn is None:
                 return
             try:
-                self._conn.execute(
+                cur = self._conn.execute(
                     "UPDATE page_cache SET fetched_at = ?, expires_at = ?, last_accessed = ? WHERE url_key = ?",
                     (now, now + ttl, now, url_key),
                 )
                 self._conn.commit()
-                self._bump("_revalidations_304")
+                if cur.rowcount > 0:
+                    self._pending_page_touch.pop(url_key, None)
+                    self._bump("_revalidations_304")
             except sqlite3.Error:
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.rollback()
@@ -552,44 +628,57 @@ class RetrievalCache:
             return
         now = time.time()
         alpha = 0.2
+        eff_lat = _coerce_finite_float(latency_ms, 0.0, minimum=0.0, maximum=120_000.0)
+        eff_res = float(max(0, result_count)) if not isinstance(result_count, bool) else 0.0
+        eff_auth = _coerce_finite_float(avg_authority, 0.5, minimum=0.0, maximum=1.0)
+        succ_inc = 0 if (failed or eff_res <= 0) else 1
+        emp_inc = 1 if (not failed and eff_res <= 0) else 0
+        err_inc = 1 if failed else 0
         with self._lock:
             if self._conn is None:
                 return
             try:
-                row = self._conn.execute(
-                    """
-                    SELECT total_calls, success_calls, empty_calls, error_calls,
-                           ema_latency_ms, ema_results, ema_authority
-                    FROM engine_stats WHERE engine = ?
-                    """,
-                    (eng,),
-                ).fetchone()
-                if row is None:
-                    total = 1
-                    succ = 0 if (failed or result_count <= 0) else 1
-                    emp = 1 if (not failed and result_count <= 0) else 0
-                    err = 1 if failed else 0
-                    ema_lat = max(0.0, float(latency_ms))
-                    ema_res = float(max(0, result_count))
-                    ema_auth = max(0.0, min(1.0, float(avg_authority)))
-                else:
-                    total = int(row[0]) + 1
-                    succ = int(row[1]) + (0 if (failed or result_count <= 0) else 1)
-                    emp = int(row[2]) + (1 if (not failed and result_count <= 0) else 0)
-                    err = int(row[3]) + (1 if failed else 0)
-                    ema_lat = (1 - alpha) * float(row[4]) + alpha * max(0.0, float(latency_ms))
-                    ema_res = (1 - alpha) * float(row[5]) + alpha * float(max(0, result_count))
-                    ema_auth = (1 - alpha) * float(row[6]) + alpha * max(0.0, min(1.0, float(avg_authority)))
-
                 self._conn.execute(
                     """
-                    INSERT OR REPLACE INTO engine_stats
+                    INSERT INTO engine_stats
                     (engine, total_calls, success_calls, empty_calls, error_calls,
                      ema_latency_ms, ema_results, ema_authority, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(engine) DO UPDATE SET
+                        total_calls = total_calls + 1,
+                        success_calls = success_calls + excluded.success_calls,
+                        empty_calls = empty_calls + excluded.empty_calls,
+                        error_calls = error_calls + excluded.error_calls,
+                        ema_latency_ms = ? * ema_latency_ms + ? * excluded.ema_latency_ms,
+                        ema_results = ? * ema_results + ? * excluded.ema_results,
+                        ema_authority = ? * ema_authority + ? * excluded.ema_authority,
+                        updated_at = excluded.updated_at
                     """,
-                    (eng, total, succ, emp, err, ema_lat, ema_res, ema_auth, now),
+                    (
+                        eng,
+                        succ_inc,
+                        emp_inc,
+                        err_inc,
+                        eff_lat,
+                        eff_res,
+                        eff_auth,
+                        now,
+                        1.0 - alpha,
+                        alpha,
+                        1.0 - alpha,
+                        alpha,
+                        1.0 - alpha,
+                        alpha,
+                    ),
                 )
+                cnt_row = self._conn.execute("SELECT COUNT(*) FROM engine_stats").fetchone()
+                if cnt_row and int(cnt_row[0]) > DEFAULT_MAX_ENGINE_STATS:
+                    overflow = int(cnt_row[0]) - DEFAULT_MAX_ENGINE_STATS
+                    self._conn.execute(
+                        "DELETE FROM engine_stats WHERE engine IN "
+                        "(SELECT engine FROM engine_stats ORDER BY updated_at ASC LIMIT ?)",
+                        (overflow,),
+                    )
                 self._conn.commit()
             except sqlite3.Error:
                 with contextlib.suppress(sqlite3.Error):
@@ -615,9 +704,11 @@ class RetrievalCache:
                 continue
             success_rate = succ / max(total, 1)
             error_rate = err / max(total, 1)
+            safe_lat = _coerce_finite_float(ema_lat, 0.0, minimum=0.0, maximum=120_000.0)
+            safe_auth = _coerce_finite_float(ema_auth, 0.5, minimum=0.0, maximum=1.0)
             # Latency penalty only above 2000ms
-            lat_penalty = min(0.25, max(0.0, (ema_lat - 2000.0) / 12000.0))
-            auth_boost = (float(ema_auth) - 0.5) * 0.4  # -0.16 .. +0.20
+            lat_penalty = min(0.25, max(0.0, (safe_lat - 2000.0) / 12000.0))
+            auth_boost = (safe_auth - 0.5) * 0.4  # -0.16 .. +0.20
             w = 0.75 + 0.50 * success_rate - 0.40 * error_rate - lat_penalty + auth_boost
             weights[str(eng)] = round(max(0.4, min(1.4, w)), 3)
         return weights
@@ -630,9 +721,11 @@ class RetrievalCache:
             return
         key_col = "cache_key" if table == "search_cache" else "url_key"
         rows = [(ts, key) for key, ts in pending.items()]
-        pending.clear()
-        with contextlib.suppress(sqlite3.Error):
+        try:
             self._conn.executemany(f"UPDATE {table} SET last_accessed = ? WHERE {key_col} = ?", rows)
+            pending.clear()
+        except sqlite3.Error:
+            pass
 
     def invalidate_search(self) -> int:
         """Clear cached search results while leaving scraped page cache and engine stats intact."""
@@ -644,6 +737,8 @@ class RetrievalCache:
                 self._conn.execute("DELETE FROM search_cache")
                 self._pending_search_touch.clear()
                 self._conn.commit()
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("PRAGMA incremental_vacuum")
                 return cnt
             except sqlite3.Error:
                 with contextlib.suppress(sqlite3.Error):
@@ -683,6 +778,8 @@ class RetrievalCache:
                 self._pending_search_touch.clear()
                 self._pending_page_touch.clear()
                 self._conn.commit()
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("PRAGMA incremental_vacuum")
                 return {"search_cleared": s_cnt, "pages_cleared": p_cnt}
             except sqlite3.Error:
                 with contextlib.suppress(sqlite3.Error):

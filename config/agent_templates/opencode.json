@@ -4,7 +4,7 @@
     "searxng": {
       "type": "local",
       "command": [
-        "python",
+        "python\\python.exe",
         "tools/mcp_server.py"
       ],
       "environment": {

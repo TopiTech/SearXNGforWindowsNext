@@ -20,9 +20,9 @@
 ##  主な特徴
 
 - ⚡ **Windows Native**: 組み込みPython環境により、DockerなしでWindows上で直接動作。
-- 🧠 **GenAI Retrieval API (`/api/retrieval` & `json_ai`)**: LLM や AI エージェントが根拠・引用として利用できる高品質な検索結果と見出し単位の根拠パッセージ（Evidence Passages）を提供する検索基盤。Reciprocal Rank Fusion、多言語 BM25 字句再ランキング、決定論的クエリ展開、SSRF 防御を統合。
+- 🧠 **GenAI Retrieval API (`/api/retrieval`)**: LLM や AI エージェントが根拠・引用として利用できる高品質な検索結果と見出し単位の根拠パッセージ（Evidence Passages）を提供する検索基盤。Reciprocal Rank Fusion、多言語 BM25 字句再ランキング、決定論的クエリ展開、SSRF 防御を統合。
 - 🎨 **AI-First Dedicated WebUI (`/`)**: 従来のレガシーClassic UIを完全廃止し、AI Search & Context Studioに一本化。4つの専用モード（AI Deep Search / Classic 検索 / Agent & MCP Hub / 設定）を統合し、全エンジンの稼働状況や信頼性をリアルタイムに監視・設定可能。
-- 📦 **GenAI Optimized**: LLMのトークン消費を抑える専用の `json_lite`、新世代 `json_ai` / `evidence_json` フォーマット、および HTTP `/deep_search` エンドポイントを搭載。
+- 📦 **GenAI Optimized**: LLMのトークン消費を抑える専用の `json_lite` フォーマット、構造化 `/api/retrieval` API、および HTTP `/deep_search` エンドポイントを搭載。
 - 🔍 **High-Quality Engines**: Bing, DuckDuckGo, Mojeekなどの信頼性の高いエンジンを標準で最適化。
 - 🔄 **Auto-Sync Architecture**: `searxng/searxng` 本家の最新コードを追従しつつ、Windows固有のパッチを自動適用。レガシーUIの誤復活を阻止する多層防御を完備。
 - 🛡️ **Secure & Local**: ローカルホストでの動作に特化したセキュアなデフォルト設定。SSRF防御およびプロンプトインジェクション検知スキャナを内蔵。
@@ -64,7 +64,7 @@ Invoke-RestMethod "http://127.0.0.1:8888/deep_search?q=SearXNG&count=3" | Conver
 
 **curl:**
 ```bash
-# GenAI 向け構造化レスポンス (json_ai)
+# GenAI 向け構造化レスポンス (/api/retrieval)
 curl -G "http://127.0.0.1:8888/api/retrieval" --data-urlencode "q=SearXNG" --data-urlencode "mode=balanced"
 
 # 既存 json_lite 形式 (完全後方互換)
@@ -241,14 +241,14 @@ GET http://127.0.0.1:8888/deep_search?q=FastAPI+lifespan&count=3&format=markdown
 GET http://127.0.0.1:8888/api/search?q=FastAPI+lifespan&depth=fast
 ```
 
-**CLI での実行例:**
-```bash
+**CLI での実行例（埋め込み Python 3.15 推奨。PEP 758 構文を使用するためシステム Python ≤3.13 では `SyntaxError` になります）:**
+```powershell
 # Deep Search (並列本文抽出 + BM25 ハイライト)
-python tools/searxng_cli.py deep "FastAPI lifespan context manager syntax" -n 3
+.\python\python.exe tools/searxng_cli.py deep "FastAPI lifespan context manager syntax" -n 3
 
 # 統合 search コマンドでも --mode deep や URL 自動判別に対応
-python tools/searxng_cli.py search "FastAPI lifespan" --mode deep -d code
-python tools/searxng_cli.py search "https://docs.searxng.org"
+.\python\python.exe tools/searxng_cli.py search "FastAPI lifespan" --mode deep -d code
+.\python\python.exe tools/searxng_cli.py search "https://docs.searxng.org"
 ```
 
 ---
@@ -287,7 +287,7 @@ LangChain, LlamaIndex, Dify, CrewAI, n8n 等の既存クライアントから ba
 
 - **Claude Code (CLI):**
   ```bash
-  claude mcp add searxng -- python tools/mcp_server.py
+  claude mcp add searxng -- "python/python.exe" tools/mcp_server.py
   ```
 
 - **Cursor / Windsurf / Claude Desktop (`.cursor/mcp.json` 等):**
@@ -295,7 +295,7 @@ LangChain, LlamaIndex, Dify, CrewAI, n8n 等の既存クライアントから ba
   {
     "mcpServers": {
       "searxng": {
-        "command": "python",
+        "command": "python\\python.exe",
         "args": ["tools/mcp_server.py"],
         "env": {
           "SEARXNG_BASE_URL": "http://127.0.0.1:8888"
@@ -306,15 +306,15 @@ LangChain, LlamaIndex, Dify, CrewAI, n8n 等の既存クライアントから ba
   ```
 
 #### 2. コマンドライン / Codex / ターミナルから呼び出す
-MCP 非対応のエージェントやスクリプトからでも、付属の CLI ツールで簡単に検索・本文抽出を行えます。
+MCP 非対応のエージェントやスクリプトからでも、付属の CLI ツール（同梱 `python\python.exe` 推奨、または Python 3.14+）で簡単に検索・本文抽出を行えます。
 
-```bash
+```powershell
 # Web 検索 (既定: json_lite 高速スニペット / --mode deep で深層検索 / URL 渡すと自動スクレイプ)
-python tools/searxng_cli.py search "FastAPI lifespan events" -n 5
-python tools/searxng_cli.py search "FastAPI lifespan events" --mode deep -n 3
+.\python\python.exe tools/searxng_cli.py search "FastAPI lifespan events" -n 5
+.\python\python.exe tools/searxng_cli.py search "FastAPI lifespan events" --mode deep -n 3
 
 # Web ページの本文抽出 (-q で BM25 ハイライト抽出も可)
-python tools/searxng_cli.py scrape "https://docs.searxng.org" --max-chars 3000 -q "json_lite"
+.\python\python.exe tools/searxng_cli.py scrape "https://docs.searxng.org" --max-chars 3000 -q "json_lite"
 
 # サーバー稼働確認 (Windows バッチラッパー)
 tools\searxng.bat health

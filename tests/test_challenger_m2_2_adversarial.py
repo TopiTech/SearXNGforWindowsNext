@@ -72,7 +72,7 @@ class TestSecretKeyAdversarial(unittest.TestCase):
         self.esk.set_file_permissions(test_file)
 
         if sys.platform == "win32":
-            res = subprocess.run(["icacls", test_file], capture_output=True, text=True, check=True)
+            res = subprocess.run(["icacls", test_file], capture_output=True, text=True, timeout=30, check=True)
             output = res.stdout
             username = os.environ.get("USERNAME", "")
             self.assertTrue(username, "USERNAME env var should be present on Windows")
@@ -142,7 +142,7 @@ class TestSecretKeyAdversarial(unittest.TestCase):
         cmd = [sys.executable, target_script]
 
         def run_proc():
-            p = subprocess.run(cmd, capture_output=True, text=True, cwd=fake_repo, check=False)
+            p = subprocess.run(cmd, capture_output=True, text=True, cwd=fake_repo, timeout=30, check=False)
             return p.returncode, p.stdout.strip(), p.stderr.strip()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=num_procs) as executor:
@@ -427,10 +427,9 @@ class TestScrapeKeepaliveAdversarial(unittest.TestCase):
         webui_path = os.path.join(TOOLS_DIR, "webui_next.py")
         content = Path(webui_path).read_text(encoding="utf-8")
         match = re.search(r"scrape_limits\s*=\s*httpx_mod\.Limits\((.*?)\)", content)
-        if match:
-            limits_str = match.group(1)
-            print(f"\n[DEBUG] tools/webui_next.py scrape_limits: {limits_str}")
-            self.assertIn("max_keepalive_connections=0", limits_str, f"tools/webui_next.py still has '{limits_str}'")
+        self.assertIsNotNone(match, "Could not locate scrape_limits = httpx_mod.Limits(...) in tools/webui_next.py")
+        limits_str = match.group(1)
+        self.assertIn("max_keepalive_connections=0", limits_str, f"tools/webui_next.py still has '{limits_str}'")
 
 
 if __name__ == "__main__":

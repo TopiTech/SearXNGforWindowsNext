@@ -9,7 +9,7 @@ This document outlines the patching architecture, policies, and list of compatib
 SearXNG upstream (`searxng/searxng`) is primarily developed for Linux/POSIX container environments. Running on Windows natively without Docker requires specific adaptations:
 1. **POSIX Module Bypasses**: Substituting Unix-specific calls (`pwd`, `os.getuid`, etc.) with cross-platform fallbacks.
 2. **Network & Concurrency Adjustments**: Windows-specific socket error codes (`WSAECONNRESET`, `WSAETIMEDOUT`), DNS pinning, and asyncio loop policies.
-3. **GenAI Features**: Dedicated endpoints (`/api/retrieval`, `/deep_search`, `/scrape`, `json_lite`, `json_ai`) and dedicated AI Search & Context Studio UI (`/`).
+3. **GenAI Features**: Dedicated endpoints (`/api/retrieval`, `/deep_search`, `/scrape`, `json_lite`) and dedicated AI Search & Context Studio UI (`/`).
 
 All modifications to upstream files are codified as **idempotent, atomic Python patches** in [`tools/apply-patches.py`](../tools/apply-patches.py). This ensures that upstream updates can be pulled cleanly without losing custom functionality.
 
@@ -36,9 +36,9 @@ All modifications to upstream files are codified as **idempotent, atomic Python 
 
 | Severity | Description | Examples |
 |---|---|---|
-| **CRITICAL** | Required for server startup on Windows | `valkeydb_pwd` (replaces Unix `pwd`), `webapp_ai_webui` (registers the unified AI-First WebUI) |
-| **FEATURE** | GenAI retrieval features & AI-First UI | `webapp_ai_webui` (dedicated `/` UI), `/scrape`, `json_lite`, `json_ai` |
-| **OPTIONAL** | Engine optimizations & default tuning | Default engine timeouts, retry headers, Windows file paths |
+| **CRITICAL** | Required for server startup or UI unification on Windows | `valkeydb_pwd` (replaces Unix `pwd`), `webapp_ai_webui` (registers the unified AI-First WebUI) |
+| **FEATURE** | GenAI retrieval features & rate/retry enhancements | `/scrape`, `json_lite`, `Retry-After` + CAPTCHA logging |
+| **OPTIONAL** | Engine optimizations & default tuning | Default engine timeouts, Windows file paths, query-relevance boost |
 
 ---
 

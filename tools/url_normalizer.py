@@ -11,6 +11,7 @@ import functools
 import ipaddress
 import re
 import socket
+import unicodedata
 import urllib.parse
 from typing import ClassVar
 
@@ -171,14 +172,17 @@ class URLNormalizer:
             if bracket_end != -1:
                 ip6_part = h[: bracket_end + 1]
                 port_part = h[bracket_end + 1 :]
-                if port_part.startswith(":"):
-                    port_str = port_part[1:]
-                    if port_str.isascii() and port_str.isdigit():
-                        try:
-                            p = int(port_str)
-                            if p != cls.DEFAULT_PORTS.get(scheme.lower()):
-                                port_suffix = f":{p}"
-                        except ValueError:
+                if port_part:
+                    if port_part.startswith(":"):
+                        port_str = port_part[1:]
+                        if port_str.isascii() and port_str.isdigit():
+                            try:
+                                p = int(port_str)
+                                if p != cls.DEFAULT_PORTS.get(scheme.lower()):
+                                    port_suffix = f":{p}"
+                            except ValueError:
+                                port_suffix = port_part
+                        else:
                             port_suffix = port_part
                     else:
                         port_suffix = port_part
@@ -227,7 +231,9 @@ class URLNormalizer:
             returned verbatim (only control characters and, when requested,
             the fragment are removed) because re-encoding invalidates them.
         """
-        raw = (url or "").strip()
+        if not url or not isinstance(url, str):
+            return ""
+        raw = url.strip()
         if not raw:
             return ""
 
@@ -259,10 +265,9 @@ class URLNormalizer:
         scheme = (parsed.scheme or "http").lower()
         netloc = cls.normalize_host(parsed.netloc, scheme)
 
-        # Normalize path
+        # Normalize path (preserve embedded URL scheme separators like web.archive.org/.../https://...)
         raw_path = parsed.path or "/"
-        # Remove duplicate slashes in path
-        path = re.sub(r"/{2,}", "/", raw_path)
+        path = re.sub(r"(?<!:)/{2,}", "/", raw_path)
         path = cls.normalize_percent_encoding(path)
 
         # Remove trailing slash unless it is root '/' or indicates a directory
@@ -271,11 +276,10 @@ class URLNormalizer:
 
         cleaned_params: list[tuple[str, str]] = []
         for k, val_list in parsed_params.items():
-            k_clean = k.strip()
-            if strip_tracking and k_clean.lower() in cls.TRACKING_PARAMS:
+            if strip_tracking and k.strip().lower() in cls.TRACKING_PARAMS:
                 continue
             for v in val_list:
-                cleaned_params.append((k_clean, v))
+                cleaned_params.append((k, v))
 
         if sort_params:
             cleaned_params.sort(key=lambda x: (x[0], x[1]))
@@ -293,12 +297,19 @@ class URLNormalizer:
         norm = cls.normalize_url(url, strip_tracking=True, remove_fragment=True, sort_params=True)
         try:
             parsed = urllib.parse.urlsplit(norm)
-            netloc = parsed.netloc.lower().removeprefix("www.")
+            if not parsed.netloc:
+                return ""
+            _, _, hostport = parsed.netloc.rpartition("@")
+            netloc = hostport.lower().removeprefix("www.")
+            if netloc.endswith(":80") and parsed.scheme == "http":
+                netloc = netloc[:-3]
+            elif netloc.endswith(":443") and parsed.scheme == "https":
+                netloc = netloc[:-4]
             path = parsed.path.rstrip("/")
             query = f"?{parsed.query}" if parsed.query else ""
-            return f"{netloc}{path}{query}"
+            return f"{netloc}{path}{query}" if netloc else ""
         except ValueError:
-            return norm.lower()
+            return ""
 
     @classmethod
     def extract_domain(cls, url: str) -> str:
@@ -309,7 +320,9 @@ class URLNormalizer:
         agree on FQDN-style (``example.com.``) and full-width hosts.
         """
         try:
-            raw = (url or "").strip()
+            if not url or not isinstance(url, str):
+                return ""
+            raw = url.strip()
             if not raw:
                 return ""
             raw = raw.translate(_HOST_DOT_TRANSLATION)
@@ -361,7 +374,7 @@ def normalize_domain_list(
     elif isinstance(value, (list, tuple, set)):
         raw_items = []
         for item in value:
-            if item:
+            if isinstance(item, str) and item:
                 raw_items.extend(item.split(","))
     else:
         return []
@@ -379,12 +392,21 @@ _CONTROL_CHARS_PATTERN: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f]")
 # URLs must percent-encode whitespace. Both the SSRF validator and the scraping
 # transport use this single rule so a URL cannot be "safe" for one and invalid
 # for the other.
-FORBIDDEN_URL_CHARS_PATTERN: re.Pattern[str] = re.compile(r"[\x00-\x20\x7f]")
+FORBIDDEN_URL_CHARS_PATTERN: re.Pattern[str] = re.compile(
+    r"[\x00-\x20\x7f\u0085\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u3000\ufeff]"
+)
+_FORBIDDEN_FULLWIDTH_URL_CHARS: frozenset[str] = frozenset({"\uff3c", "\uff0f", "\uff20", "\uff1a"})
 
 
 def contains_forbidden_url_chars(value: str) -> bool:
-    """Return True when a URL contains raw whitespace or ASCII control characters."""
-    return bool(FORBIDDEN_URL_CHARS_PATTERN.search(value or ""))
+    """Return True when a URL contains raw/Unicode whitespace, control chars, or fullwidth delimiters."""
+    if not value:
+        return False
+    if FORBIDDEN_URL_CHARS_PATTERN.search(value):
+        return True
+    return any(
+        ch.isspace() or ch in _FORBIDDEN_FULLWIDTH_URL_CHARS or unicodedata.category(ch).startswith("C") for ch in value
+    )
 
 
 def split_url_argument(value: str) -> list[str]:
@@ -434,7 +456,7 @@ WILDCARD_DNS_DOMAINS: tuple[str, ...] = (
     ".xip.io",
 )
 
-_WILDCARD_IPV4_PART: re.Pattern[str] = re.compile(r"^(?:0[xX][0-9a-fA-F]+|\d{1,16})$")
+_WILDCARD_IPV4_PART: re.Pattern[str] = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|\d+)$")
 _WILDCARD_HEX8_PATTERN: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{8}$")
 
 
@@ -479,11 +501,11 @@ def _parse_ipv4_candidate(raw_ip: str) -> ipaddress.IPv4Address | None:
     """Parse strict dotted, shorthand, octal, hex, or integer IPv4 token."""
     try:
         return ipaddress.IPv4Address(raw_ip)
-    except ValueError, ipaddress.AddressValueError:
+    except ValueError:
         pass
     try:
         return ipaddress.IPv4Address(socket.inet_aton(raw_ip))
-    except OSError, ValueError, ipaddress.AddressValueError:
+    except OSError, ValueError:
         return None
 
 
@@ -507,7 +529,7 @@ def _wildcard_prefix_is_blocked(prefix: str) -> bool:
                     return True
                 i += 1
                 continue
-            except ValueError, ipaddress.AddressValueError:
+            except ValueError:
                 pass
 
         # 2. Hyphen-separated IPv4 / IPv6 inside a single label (e.g., 127-0-0-1, 0177-0-0-1, 0x7f-1)
@@ -551,18 +573,43 @@ def _wildcard_prefix_is_blocked(prefix: str) -> bool:
                     matched_any = True
                 p_idx = p_end
             for sub_p in parts:
+                sub_low = sub_p.lower()
                 if _WILDCARD_HEX8_PATTERN.fullmatch(sub_p):
                     ip_int = int(sub_p, 16)
                     if _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
                         return True
                     matched_any = True
+                elif sub_low.startswith(("0x", "0o", "0b")):
+                    try:
+                        ip_int = int(sub_low, 0)
+                    except ValueError:
+                        return True
+                    if not (0 <= ip_int <= 0xFFFFFFFF) or _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
+                        return True
+                    matched_any = True
+                elif (
+                    sub_low.isascii()
+                    and sub_low.isdigit()
+                    and (len(sub_low) >= 8 or (len(sub_low) > 1 and sub_low.startswith("0")))
+                ):
+                    try:
+                        ip_int = int(sub_low, 0)
+                        if 0 <= ip_int <= 0xFFFFFFFF and _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
+                            return True
+                    except ValueError:
+                        pass
+                    ip_v4_sub = _parse_ipv4_candidate(sub_low)
+                    if ip_v4_sub is not None and _is_ip_blocked(ip_v4_sub):
+                        return True
+                    if len(sub_low) >= 8:
+                        return True
             candidate_v6 = label.replace("-", ":")
             try:
                 ip_v6 = ipaddress.IPv6Address(candidate_v6)
                 matched_any = True
                 if _is_ip_blocked(ip_v6):
                     return True
-            except ValueError, ipaddress.AddressValueError:
+            except ValueError:
                 pass
             i += 1
             continue
@@ -641,7 +688,7 @@ def _wildcard_prefix_is_blocked(prefix: str) -> bool:
                 if not (0 <= ip_int <= 0xFFFFFFFF) or _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
                     return True
                 matched_any = True
-            except ValueError, ipaddress.AddressValueError:
+            except ValueError:
                 return True
 
         i += 1
@@ -743,6 +790,15 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
                 return False
         except UnicodeError, ValueError:
             return False
+        if (
+            "\\" in host
+            or "@" in host
+            or "%" in host
+            or "/" in host
+            or ":" in host
+            or contains_forbidden_url_chars(host)
+        ):
+            return False
 
     if not host or _is_reserved_scrape_host(host):
         return False
@@ -763,13 +819,13 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
                 ip_int = int(host)
                 if not (0 <= ip_int <= 0xFFFFFFFF) or _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
                     return False
-            except ValueError, ipaddress.AddressValueError:
+            except ValueError:
                 return False
             try:
                 packed = socket.inet_aton(host)
                 if _is_ip_blocked(ipaddress.IPv4Address(packed)):
                     return False
-            except OSError, ValueError, ipaddress.AddressValueError:
+            except OSError, ValueError:
                 pass
             return True
 
@@ -777,7 +833,7 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
             packed = socket.inet_aton(host)
             ip_v4 = ipaddress.IPv4Address(packed)
             return not _is_ip_blocked(ip_v4)
-        except OSError, ValueError, ipaddress.AddressValueError:
+        except OSError, ValueError:
             pass
 
         # An all-numeric host (with or without dots) that cannot be parsed as a valid IPv4 address
@@ -785,22 +841,25 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
         return False
 
     if host.startswith(("0x", "0X", "0o", "0O", "0b", "0B")):
-        try:
-            ip_int = int(host, 0)
-            if 0 <= ip_int <= 0xFFFFFFFF:
-                ip_v4 = ipaddress.IPv4Address(ip_int)
+        labels = host.split(".")
+        all_numeric_labels = len(labels) == 1 or all(_WILDCARD_IPV4_PART.fullmatch(lbl) for lbl in labels if lbl)
+        if all_numeric_labels:
+            try:
+                ip_int = int(host, 0)
+                if 0 <= ip_int <= 0xFFFFFFFF:
+                    ip_v4 = ipaddress.IPv4Address(ip_int)
+                    return not _is_ip_blocked(ip_v4)
+            except ValueError:
+                pass
+
+            try:
+                packed = socket.inet_aton(host)
+                ip_v4 = ipaddress.IPv4Address(packed)
                 return not _is_ip_blocked(ip_v4)
-        except ValueError, ipaddress.AddressValueError:
-            pass
+            except OSError, ValueError:
+                pass
 
-        try:
-            packed = socket.inet_aton(host)
-            ip_v4 = ipaddress.IPv4Address(packed)
-            return not _is_ip_blocked(ip_v4)
-        except OSError, ValueError, ipaddress.AddressValueError:
-            pass
-
-        return False
+            return False
 
     if ":" not in host and "." not in host:
         # Bare single-label intranet hostname (e.g., 'payroll', 'nas', 'router')
@@ -812,7 +871,7 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
             packed = socket.inet_aton(host)
             ip_v4 = ipaddress.IPv4Address(packed)
             return not _is_ip_blocked(ip_v4)
-        except OSError, ValueError, ipaddress.AddressValueError:
+        except OSError, ValueError:
             pass
 
     if resolve_dns:

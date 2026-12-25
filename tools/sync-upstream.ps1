@@ -1,8 +1,9 @@
-﻿param(
+param(
     [string]$UpstreamUrl = "https://github.com/searxng/searxng.git",
     [string]$Ref = "master",
     [string]$TempDir = ".upstream-tmp",
-    [switch]$CleanTemp
+    [switch]$CleanTemp,
+    [switch]$AllowInsecureUrl
 )
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
@@ -24,15 +25,17 @@ function Initialize-Directory {
 }
 
 function Assert-UpstreamUrl {
-    param([string]$Url)
+    param([string]$Url, [switch]$AllowInsecure)
     if ([string]::IsNullOrWhiteSpace($Url)) {
         throw "UpstreamUrl must not be empty."
     }
     if ($Url -match '[\r\n\x00-\x1f\x7f]' -or $Url.TrimStart().StartsWith("-")) {
         throw "Invalid UpstreamUrl: $Url"
     }
-    if ($Url -notmatch '^(https?|git)://[^\s]+$') {
-        throw "Unsupported UpstreamUrl scheme (expected http://, https://, or git://): $Url"
+    $pattern = if ($AllowInsecure) { '^(https?|git)://[^\s]+$' } else { '^https://[^\s]+$' }
+    if ($Url -notmatch $pattern) {
+        $expected = if ($AllowInsecure) { 'http://, https://, or git://' } else { 'https:// (pass -AllowInsecureUrl to permit http:// or git://)' }
+        throw "Unsupported UpstreamUrl scheme (expected $expected): $Url"
     }
 }
 
@@ -86,35 +89,76 @@ function Write-Section {
 
 function Sync-MirrorItem {
     param([string]$Src, [string]$Dst, [int]$MaxRetries = 5)
-    Initialize-Directory (Split-Path -Parent $Dst)
+    $parent = Split-Path -Parent $Dst
+    Initialize-Directory $parent
+    $leaf = Split-Path -Leaf $Dst
+    $staging = Join-Path $parent (".$leaf.staging.$PID")
+    $backup = Join-Path $parent (".$leaf.prev.$PID")
 
-    if (Test-Path -LiteralPath $Dst) {
-        for ($retry = 1; $retry -le $MaxRetries; $retry++) {
-            try {
-                Remove-Item -LiteralPath $Dst -Recurse -Force -ErrorAction Stop
-                break
-            }
-            catch {
-                if ($retry -eq $MaxRetries) {
-                    throw "Failed to remove $Dst after $MaxRetries attempts: $_"
-                }
-                Write-Host "  [WARN] File locked while removing $Dst. Retrying ($retry/$MaxRetries)..." -ForegroundColor Yellow
-                Start-Sleep -Milliseconds (500 * $retry)
-            }
-        }
+    if (Test-Path -LiteralPath $staging) {
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction Stop
+    }
+    if (Test-Path -LiteralPath $backup) {
+        Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop
     }
 
+    # Copy into staging first so a mid-copy failure never destroys $Dst.
     for ($retry = 1; $retry -le $MaxRetries; $retry++) {
         try {
-            Copy-Item -LiteralPath $Src -Destination $Dst -Recurse -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $staging) {
+                Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            Copy-Item -LiteralPath $Src -Destination $staging -Recurse -Force -ErrorAction Stop
             break
         }
         catch {
             if ($retry -eq $MaxRetries) {
-                throw "Failed to copy $Src to $Dst after $MaxRetries attempts: $_"
+                if (Test-Path -LiteralPath $staging) {
+                    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                throw "Failed to stage copy from $Src to $staging after $MaxRetries attempts: $_"
             }
-            Write-Host "  [WARN] File locked while copying to $Dst. Retrying ($retry/$MaxRetries)..." -ForegroundColor Yellow
+            Write-Host "  [WARN] File locked while staging copy to $staging. Retrying ($retry/$MaxRetries)..." -ForegroundColor Yellow
             Start-Sleep -Milliseconds (500 * $retry)
+        }
+    }
+
+    $movedOriginal = $false
+    try {
+        if (Test-Path -LiteralPath $Dst) {
+            for ($retry = 1; $retry -le $MaxRetries; $retry++) {
+                try {
+                    Move-Item -LiteralPath $Dst -Destination $backup -Force -ErrorAction Stop
+                    $movedOriginal = $true
+                    break
+                }
+                catch {
+                    if ($retry -eq $MaxRetries) {
+                        throw "Failed to move existing $Dst to backup after $MaxRetries attempts: $_"
+                    }
+                    Write-Host "  [WARN] File locked while backing up $Dst. Retrying ($retry/$MaxRetries)..." -ForegroundColor Yellow
+                    Start-Sleep -Milliseconds (500 * $retry)
+                }
+            }
+        }
+        Move-Item -LiteralPath $staging -Destination $Dst -Force -ErrorAction Stop
+    }
+    catch {
+        if ($movedOriginal -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $Dst)) {
+            Move-Item -LiteralPath $backup -Destination $Dst -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $staging) {
+            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        throw "Failed to swap staged directory into $Dst (original restored if moved): $_"
+    }
+
+    if ($movedOriginal -and (Test-Path -LiteralPath $backup)) {
+        try {
+            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Host "  [WARN] Sync succeeded, but could not remove old backup $backup : $_" -ForegroundColor Yellow
         }
     }
 }
@@ -138,6 +182,7 @@ function Invoke-GitAction {
 Write-Host "Performing pre-flight checks..." -ForegroundColor Cyan
 @("git") | ForEach-Object { Assert-Command $_ }
 Assert-UpstreamRef -Value $Ref
+Assert-UpstreamUrl -Url $UpstreamUrl -AllowInsecure:$AllowInsecureUrl
 Write-Host "[OK] All required commands found" -ForegroundColor Green
 Write-Host ""
 
@@ -158,11 +203,9 @@ try {
     }
     Initialize-Directory $tempRoot
 
-    Assert-UpstreamUrl $UpstreamUrl
     Write-Host "Cloning sparse checkout from upstream..." -ForegroundColor Green
     Invoke-GitAction -GitArgs @("init") -WorkingDirectory $tempRoot
     Invoke-GitAction -GitArgs @("remote", "add", "upstream", "--", $UpstreamUrl) -WorkingDirectory $tempRoot
-    Invoke-GitAction -GitArgs @("config", "--local", "core.protectNTFS", "false") -WorkingDirectory $tempRoot
     Invoke-GitAction -GitArgs @("sparse-checkout", "init", "--no-cone") -WorkingDirectory $tempRoot
 
     # Define sparse checkout patterns (safe, minimal sync)
@@ -203,7 +246,7 @@ try {
     Write-Host "Syncing packages..." -ForegroundColor Green
 
     $srcSearx = Join-Path $tempRoot "searx"
-    if (-not (Test-Path $srcSearx)) {
+    if (-not (Test-Path -LiteralPath $srcSearx)) {
         throw "ERROR: Upstream searx/ directory not found. Upstream structure may have changed."
     }
     Sync-MirrorItem -Src $srcSearx -Dst (Join-Path $sitePackages "searx")
@@ -217,7 +260,7 @@ try {
     Write-Host "Validating engine modules referenced in configuration files..." -ForegroundColor Green
     $enginesDir = Join-Path $sitePackages "searx\engines"
     $pythonExe = Join-Path $repoRoot "python\python.exe"
-    if (-not (Test-Path $pythonExe)) {
+    if (-not (Test-Path -LiteralPath $pythonExe)) {
         $cmd = Get-Command "python" -ErrorAction SilentlyContinue
         if ($cmd) {
             $pythonExe = $cmd.Source
@@ -230,9 +273,9 @@ try {
         (Join-Path $sitePackages "searx\settings.yml")
     )
     foreach ($cfgPath in $targetSettingsFiles) {
-        if (Test-Path $cfgPath) {
+        if (Test-Path -LiteralPath $cfgPath) {
             try {
-                if (Test-Path $pythonExe) {
+                if (Test-Path -LiteralPath $pythonExe) {
                     & $pythonExe $disableScript $cfgPath $enginesDir
                     if ($LASTEXITCODE -ne 0) {
                         throw "Engine validation failed for $cfgPath with exit code $LASTEXITCODE"
@@ -248,7 +291,7 @@ try {
     }
 
     $srcExtra = Join-Path $tempRoot "searxng_extra"
-    if (Test-Path $srcExtra) {
+    if (Test-Path -LiteralPath $srcExtra) {
         Sync-MirrorItem -Src $srcExtra -Dst (Join-Path $sitePackages "searxng_extra")
         Write-Host "  -> searxng_extra/"
     }
@@ -256,8 +299,8 @@ try {
     # Track requirements changes for user notification
     $oldReqPath = Join-Path $repoRoot "config\requirements.upstream.txt"
     $oldReqHash = ""
-    if (Test-Path $oldReqPath) {
-        $oldReqHash = (Get-FileHash $oldReqPath).Hash
+    if (Test-Path -LiteralPath $oldReqPath) {
+        $oldReqHash = (Get-FileHash -LiteralPath $oldReqPath).Hash
     }
 
     # Copy requirements and other metadata
@@ -276,12 +319,16 @@ try {
         Copy-Item -LiteralPath (Join-Path $tempRoot "README.rst") (Join-Path $repoRoot "config\README.upstream.rst") -Force
     }
 
-    # Alert user if requirements changed
-    $newReqHash = (Get-FileHash $oldReqPath).Hash
-    if ($oldReqHash -ne "" -and ($oldReqHash -ne $newReqHash)) {
+    # Install updated dependencies when requirements changed
+    $newReqHash = (Get-FileHash -LiteralPath $oldReqPath).Hash
+    $requirementsChanged = ($oldReqHash -ne "" -and ($oldReqHash -ne $newReqHash))
+    if ($requirementsChanged) {
         Write-Host ""
-        Write-Host "[WARN] NOTICE: Upstream requirements.txt has changed!" -ForegroundColor Yellow
-        Write-Host "   Run: .\tools\install-requirements.ps1" -ForegroundColor Yellow
+        Write-Host "[WARN] NOTICE: Upstream requirements.txt has changed; updating dependencies..." -ForegroundColor Yellow
+        & (Join-Path $repoRoot "tools\install-requirements.ps1") -Dev
+        if ($LASTEXITCODE -ne 0) {
+            throw "install-requirements.ps1 exited with code $LASTEXITCODE after upstream requirements change"
+        }
     }
 
     Write-Host "Updating UPSTREAM_VERSION.txt..." -ForegroundColor Green
@@ -302,7 +349,7 @@ synced_at=$(Get-Date -Format o)
     Write-Host ""
     Write-Host "Applying Windows-specific patches..." -ForegroundColor Green
     try {
-        & (Join-Path $repoRoot "tools\apply-windows-patches.ps1") --force --rollback-on-failure
+        & (Join-Path $repoRoot "tools\apply-windows-patches.ps1") -Strict --force --rollback-on-failure
     }
     catch {
         Write-Host ""
@@ -318,15 +365,16 @@ synced_at=$(Get-Date -Format o)
     Write-Host ""
     Write-Host "Verifying AI-First UI and critical patch integrity..." -ForegroundColor Green
     try {
-        $depsReady = & (Join-Path $repoRoot "python\python.exe") -c "import idna, flask; print('OK')" 2>$null
-        if ($depsReady -ne "OK") {
+        $depsReady = & $pythonExe -c "import idna, flask; print('OK')" 2>$null
+        $depsExit = $LASTEXITCODE
+        if ($depsExit -ne 0 -or $depsReady -ne "OK") {
             Write-Host "  Installing dependencies required for integrity verification..." -ForegroundColor Yellow
             & (Join-Path $repoRoot "tools\install-requirements.ps1") -Dev
             if ($LASTEXITCODE -ne 0) {
                 throw "install-requirements.ps1 exited with code $LASTEXITCODE"
             }
         }
-        & (Join-Path $repoRoot "python\python.exe") (Join-Path $repoRoot "tools\test_patches.py")
+        & $pythonExe (Join-Path $repoRoot "tools\test_patches.py")
         if ($LASTEXITCODE -ne 0) {
             throw "Patch integrity tests exited with code $LASTEXITCODE"
         }

@@ -1310,7 +1310,9 @@ def build() -> None:
 
             off_url = f"https://{off_dom}/{path}".rstrip("/") + ("/" if not path else "")
             rel_url = f"https://{rel_dom}/guides/{qid}"
-            dup_url = f"{off_url}?utm_source=social&utm_medium=share"
+            sep = "&" if "?" in off_url else "?"
+            dup_url = f"{off_url}{sep}utm_source=social&utm_medium=share"
+            assert dup_url.count("?") <= 1, f"Malformed duplicate URL with multiple '?': {dup_url}"
             stale_url = f"https://legacy-archive.example.org/{qid}-2018"
             spam_url = f"https://copypaste-scraper.example.xyz/{qid}"
 
@@ -1337,49 +1339,87 @@ def build() -> None:
                 f"Community engineering guide on {rel_dom} explaining {facts[0]} and {facts[1]}.\n"
             )
 
+            engines_pool = ("duckduckgo", "bing", "brave", "google", "startpage", "qwant")
+            eng_off = engines_pool[idx % len(engines_pool)]
+            eng_dup = engines_pool[(idx + 1) % len(engines_pool)]
+            eng_rel = engines_pool[(idx + 2) % len(engines_pool)]
+            off_month = f"{(idx % 12) + 1:02d}"
+            off_day = f"{((idx * 3) % 27) + 1:02d}"
+            rel_year = 2024 + (idx % 3)
+            rel_month = f"{((idx + 5) % 12) + 1:02d}"
+            stale_year = 2016 + (idx % 5)
+            # Omit facts[2] from some search snippets so passage extraction is required for full answerability
+            off_snippet = (
+                f"Official documentation for {query}: {facts[0]}, {facts[1]}."
+                if idx % 2 == 0
+                else f"Official documentation for {query}: {facts_text}."
+            )
+
+            search_items = [
+                {
+                    "url": spam_url,
+                    "title": f"Scraped Copy of {query} - Unverified Blog",
+                    "content": f"Generic summary copy mentioning {query[:20]}.",
+                    "engine": "mojeek",
+                    "rank": 1,
+                    "published_date": f"{stale_year}-04-01",
+                },
+                {
+                    "url": off_url,
+                    "title": f"{query} — Official Documentation ({off_dom})",
+                    "content": off_snippet,
+                    "engine": eng_off,
+                    "rank": 2,
+                    "published_date": f"2026-{off_month}-{off_day}",
+                },
+                {
+                    "url": dup_url,
+                    "title": f"{query} — Official Documentation",
+                    "content": f"Authoritative documentation covering {facts[0]} and {facts[1]}.",
+                    "engine": eng_dup,
+                    "rank": 3,
+                    "published_date": f"2026-{off_month}-{off_day}",
+                },
+                {
+                    "url": rel_url,
+                    "title": f"{query} Practical Engineering Notes",
+                    "content": f"In-depth guide covering {facts[0]} and {facts[1]}.",
+                    "engine": eng_rel,
+                    "rank": 4,
+                    "published_date": f"{rel_year}-{rel_month}-15",
+                },
+                {
+                    "url": stale_url,
+                    "title": f"Outdated {stale_year} Notes on {query.split()[0]}",
+                    "content": "Old archive post without modern details.",
+                    "engine": "mojeek",
+                    "rank": 5,
+                    "published_date": f"{stale_year}-01-12",
+                },
+            ]
+            # Rotate initial raw rank positions deterministically to avoid fixed-order template bias
+            shift = idx % 3
+            if shift == 1:
+                search_items = [
+                    search_items[0],
+                    search_items[3],
+                    search_items[4],
+                    search_items[1],
+                    search_items[2],
+                ]
+            elif shift == 2:
+                search_items = [
+                    search_items[4],
+                    search_items[0],
+                    search_items[2],
+                    search_items[3],
+                    search_items[1],
+                ]
+            for pos, item in enumerate(search_items, start=1):
+                item["rank"] = pos
+
             fixtures[qid] = {
-                "search_results": [
-                    {
-                        "url": spam_url,
-                        "title": f"Scraped Copy of {query} - Unverified Blog",
-                        "content": f"Generic summary copy mentioning {query[:20]}.",
-                        "engine": "mojeek",
-                        "rank": 1,
-                        "published_date": "2018-04-01",
-                    },
-                    {
-                        "url": off_url,
-                        "title": f"{query} — Official Documentation ({off_dom})",
-                        "content": f"Official documentation for {query}: {facts_text}.",
-                        "engine": "duckduckgo",
-                        "rank": 2,
-                        "published_date": "2026-03-10",
-                    },
-                    {
-                        "url": dup_url,
-                        "title": f"{query} — Official Documentation",
-                        "content": f"Authoritative documentation covering {facts[0]} and {facts[1]}.",
-                        "engine": "bing",
-                        "rank": 3,
-                        "published_date": "2026-03-10",
-                    },
-                    {
-                        "url": rel_url,
-                        "title": f"{query} Practical Engineering Notes",
-                        "content": f"In-depth guide covering {facts[0]}, {facts[1]}, {facts[2]}.",
-                        "engine": "brave",
-                        "rank": 4,
-                        "published_date": "2025-11-15",
-                    },
-                    {
-                        "url": stale_url,
-                        "title": f"Outdated 2018 Notes on {query.split()[0]}",
-                        "content": "Old archive post without modern details.",
-                        "engine": "mojeek",
-                        "rank": 5,
-                        "published_date": "2018-01-12",
-                    },
-                ],
+                "search_results": search_items,
                 "scraped_pages": {
                     off_url: off_body,
                     rel_url: rel_body,
@@ -1389,14 +1429,16 @@ def build() -> None:
     _populate("en", EN_SPECS, en_lines)
     _populate("ja", JA_SPECS, ja_lines)
 
-    with open(os.path.join(EVAL_DIR, "suite_160_en.jsonl"), "w", encoding="utf-8") as f:
+    with open(os.path.join(EVAL_DIR, "suite_160_en.jsonl"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(en_lines) + "\n")
-    with open(os.path.join(EVAL_DIR, "suite_160_ja.jsonl"), "w", encoding="utf-8") as f:
+    with open(os.path.join(EVAL_DIR, "suite_160_ja.jsonl"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(ja_lines) + "\n")
-    with open(os.path.join(EVAL_DIR, "suite_160_expected.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(EVAL_DIR, "suite_160_expected.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(expected, f, indent=2, ensure_ascii=False)
-    with open(os.path.join(EVAL_DIR, "suite_160_fixtures.json"), "w", encoding="utf-8") as f:
+        f.write("\n")
+    with open(os.path.join(EVAL_DIR, "suite_160_fixtures.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(fixtures, f, indent=2, ensure_ascii=False)
+        f.write("\n")
 
     print(f"Generated 160-query benchmark suite in {EVAL_DIR}")
 

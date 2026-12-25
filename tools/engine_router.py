@@ -214,7 +214,10 @@ _VERTICAL_SPECS: dict[str, VerticalRoute] = {
 }
 
 
-_ACADEMIC_ASCII_RE = re.compile(r"\b(?:arxiv|papers?|citations?)\b|doi:", re.IGNORECASE)
+_ACADEMIC_ASCII_RE = re.compile(
+    r"\b(?:arxiv|research\s+papers?|white\s?papers?|academic\s+papers?|scientific\s+papers?|paper\s+pdf|citations?\s+needed)\b|doi:",
+    re.IGNORECASE,
+)
 _FINANCE_ASCII_RE = re.compile(r"\b(?:10-[kq]|earnings|sec\s+filing)\b", re.IGNORECASE)
 
 
@@ -226,9 +229,10 @@ def resolve_vertical_route(
     query_text: str = "",
 ) -> VerticalRoute:
     """Resolve the active vertical route from explicit topic/category or inferred intent."""
-    cat_norm = (category or "").strip().lower()
-    top_norm = (topic or "").strip().lower()
-    q_low = (query_text or "").lower()
+    cat_norm = category.strip().lower() if isinstance(category, str) else ""
+    top_norm = topic.strip().lower() if isinstance(topic, str) else ""
+    q_low = query_text.lower() if isinstance(query_text, str) else ""
+    intent_norm = intent.strip().lower() if isinstance(intent, str) else ""
 
     vertical = ""
     if cat_norm in _EXA_CATEGORY_MAP:
@@ -240,7 +244,7 @@ def resolve_vertical_route(
     elif any(k in q_low for k in ("決算", "有価証券報告書")) or bool(_FINANCE_ASCII_RE.search(q_low)):
         vertical = "finance"
     else:
-        vertical = _INTENT_MAP.get((intent or "").strip().lower(), "general")
+        vertical = _INTENT_MAP.get(intent_norm, "general")
 
     return _VERTICAL_SPECS.get(vertical, _VERTICAL_SPECS["general"])
 

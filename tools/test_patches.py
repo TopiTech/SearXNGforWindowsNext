@@ -540,7 +540,7 @@ class TestPatchEnginesFastLoad(unittest.TestCase):
             "        return None",
         ]
         if already_applied:
-            lines.append("    # sxng-fast-engine-load-v1: skip inactive or unavailable onion engines before import")
+            lines.append("    # sxng-fast-engine-load-v2: skip inactive or unavailable onion engines before import")
             lines.append("    if engine_data.get('inactive') is True:")
             lines.append("        return None")
         lines.append("    try:")
@@ -558,21 +558,41 @@ class TestPatchEnginesFastLoad(unittest.TestCase):
         content = self._sample_content(already_applied=False)
         result = self.fn(content, "engines/__init__.py")
         self.assertNotEqual(result, "ALREADY_APPLIED")
-        self.assertIn("sxng-fast-engine-load-v1", result)
+        self.assertIn("sxng-fast-engine-load-v2", result)
         self.assertIn("engine_data.get('inactive') is True", result)
-        self.assertIn("(engine_data.get('categories') or ())", result)
+        self.assertIn("_raw_cats = engine_data.get('categories') or ()", result)
+        self.assertIn("_norm_cats =", result)
 
     def test_null_categories_does_not_raise_type_error(self):
         content = self._sample_content(already_applied=False)
         patched = self.fn(content, "engines/__init__.py")
         self.assertNotIn("engine_data.get('categories', [])", patched)
-        legacy = patched.replace("(engine_data.get('categories') or ())", "engine_data.get('categories', [])")
-        upgraded = self.fn(legacy, "engines/__init__.py")
-        self.assertIn("(engine_data.get('categories') or ())", upgraded)
+        # Verify string categories like "companions" are not substring-matched as "onions".
+        for cats, expected in ((None, False), ("companions", False), ("general, onions", True), (["onions"], True)):
+            raw_cats = cats or ()
+            norm_cats = [c.strip() for c in raw_cats.split(",")] if isinstance(raw_cats, str) else list(raw_cats)
+            self.assertEqual("onions" in norm_cats, expected)
 
-        # Evaluate compiled expression behavior with categories=None
-        engine_data = {"categories": None}
-        self.assertFalse("onions" in (engine_data.get("categories") or ()))
+    def test_upgrades_v1_fast_load_to_v2(self):
+        legacy = (
+            "def load_engine(engine_data):\n"
+            "    module_name = engine_data.get('engine')\n"
+            "    # sxng-fast-engine-load-v1: skip inactive or unavailable onion engines before import\n"
+            "    if engine_data.get('inactive') is True:\n"
+            "        return None\n"
+            "    _using_tor = settings['outgoing'].get('using_tor_proxy') or engine_data.get('using_tor_proxy', False)\n"
+            "    if not _using_tor and (\n"
+            "        'onions' in (engine_data.get('categories') or ()) or module_name in ('ahmia', 'torch')\n"
+            "    ):\n"
+            "        return None\n"
+            "    try:\n"
+            "        engine = load_module(module_name + '.py', ENGINE_DIR)\n"
+            "    except Exception:\n"
+            "        return None\n"
+        )
+        upgraded = self.fn(legacy, "engines/__init__.py")
+        self.assertIn("sxng-fast-engine-load-v2", upgraded)
+        self.assertIn("_norm_cats =", upgraded)
 
 
 class TestPatchSettingsYml(unittest.TestCase):
@@ -732,7 +752,7 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
             "Fetched response exceeds size limit\n"
             "Blocked invalid scheme\n"
             "Redirect without Location header\n"
-            "verify_ssl = os.environ.get('SEARXNG_SCRAPE_VERIFY_SSL', 'true').lower() in ('true', '1', 'yes')\n"
+            "verify_ssl = _raw_verify_ssl not in ('false', '0', 'no', 'off')\n"
             "max_keepalive_connections=0\n"
             "_searxng_original_getaddrinfo\n"
             "v19-bulletproof-scrape-fix\n"
@@ -759,7 +779,7 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
             "ip_direct = ipaddress.ip_address(host_clean)\n"
             "s6to4 = getattr(ip, 'sixtofour', None)\n"
             "max_duration=15.0\n"
-            "Invalid port: 0\n"
+            "Invalid port:\n"
             "Port mismatch for pinned host\n"
             "URLs with embedded credentials or backslashes are not allowed\n"
             "except _ScrapeBlockedError:\n"
@@ -773,7 +793,9 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
             "_hop_timeout\n"
             "isascii\n"
             "return True  # fail-closed on DNS resolution failure\n"
-            "v24-retry429-scrape-fix\n"
+            "import zlib\n"
+            "v25-hardened-scrape-fix\n"
+            "v26-decomp-bomb-fix\n"
         )
         self.assertEqual(self.fn(content, "webapp.py"), "ALREADY_APPLIED")
 
@@ -1749,7 +1771,7 @@ class TestPatchScrapeRouteEdgeCases(unittest.TestCase):
             if s6to4 is not None and is_ip_blocked(s6to4):
                 return True
             teredo = getattr(ip, "teredo", None)
-            return bool(teredo is not None and (is_ip_blocked(teredo[0]) or is_ip_blocked(teredo[1])))
+            return teredo is not None and (is_ip_blocked(teredo[0]) or is_ip_blocked(teredo[1]))
 
         # Blocked addresses
         blocked_ips = [
@@ -2717,7 +2739,7 @@ class TestProjectPatchHardening(unittest.TestCase):
                     if 0 <= ip_int <= 0xFFFFFFFF:
                         v4 = ipaddress.IPv4Address(ip_int)
                         return v4.is_loopback or v4.is_private
-                except ValueError, ipaddress.AddressValueError:
+                except ValueError:
                     pass
             return False
 
@@ -3000,13 +3022,17 @@ class TestAiWebuiPatches(unittest.TestCase):
                     sc_path = os.path.join(td, f"script_{idx}.js")
                     with open(sc_path, "w", encoding="utf-8") as f:
                         f.write(sc)
-                    p = subprocess.run([node_bin, "--check", sc_path], capture_output=True, text=True, check=False)
+                    p = subprocess.run(
+                        [node_bin, "--check", sc_path], capture_output=True, text=True, timeout=30, check=False
+                    )
                     self.assertEqual(p.returncode, 0, f"AI_WORKSPACE_HTML script {idx} syntax error:\n{p.stderr}")
 
                 embed_path = os.path.join(td, "embed.js")
                 with open(embed_path, "w", encoding="utf-8") as f:
                     f.write(embed_js)
-                p2 = subprocess.run([node_bin, "--check", embed_path], capture_output=True, text=True, check=False)
+                p2 = subprocess.run(
+                    [node_bin, "--check", embed_path], capture_output=True, text=True, timeout=30, check=False
+                )
                 self.assertEqual(p2.returncode, 0, f"SIMPLE_EMBED_JS syntax error:\n{p2.stderr}")
 
     def test_webui_next_health_dot_reflects_real_status(self):
@@ -3984,18 +4010,19 @@ class TestPatchHardeningM2(unittest.TestCase):
                 self.assertEqual(f.read().strip(), "a" * 64)
 
     def test_ensure_secret_key_icacls_permissions_on_windows(self):
-        """F2.4: Verify set_file_permissions runs icacls on Windows."""
+        """F2.4: Verify set_file_permissions runs icacls on Windows with domain qualification and timeout."""
         dummy_path = r"C:\fake\config\secret.key"
         with (
             mock.patch("sys.platform", "win32"),
-            mock.patch.dict(os.environ, {"USERNAME": "win_user"}),
+            mock.patch.dict(os.environ, {"USERNAME": "win_user", "USERDOMAIN": "TESTDOM"}, clear=True),
             mock.patch("subprocess.run") as mock_run,
         ):
             ensure_secret_key.set_file_permissions(dummy_path)
             mock_run.assert_called_once_with(
-                ["icacls", dummy_path, "/inheritance:r", "/grant:r", "win_user:(R,W)"],
+                ["icacls", dummy_path, "/inheritance:r", "/grant:r", "TESTDOM\\win_user:(R,W)"],
                 check=False,
                 capture_output=True,
+                timeout=10,
             )
 
     def test_ensure_secret_key_icacls_permissions_on_windows_user_fallback(self):
@@ -4011,6 +4038,7 @@ class TestPatchHardeningM2(unittest.TestCase):
                 ["icacls", dummy_path, "/inheritance:r", "/grant:r", "fallback_user:(R,W)"],
                 check=False,
                 capture_output=True,
+                timeout=10,
             )
 
     def test_ensure_secret_key_posix_permissions(self):
@@ -4156,7 +4184,7 @@ class TestPatchHardeningM2(unittest.TestCase):
             cmd = [sys.executable, target_script]
 
             def run_proc():
-                p = subprocess.run(cmd, capture_output=True, text=True, cwd=fake_repo, check=False)
+                p = subprocess.run(cmd, capture_output=True, text=True, cwd=fake_repo, timeout=30, check=False)
                 return p.returncode, p.stdout.strip(), p.stderr.strip()
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=num_procs) as executor:
@@ -4717,7 +4745,6 @@ class TestPatchIdempotencyContract(unittest.TestCase):
     """
 
     IDEMPOTENT_CASES = (
-        ("patch_webutils_windows_paths", "x = 1\n"),
         ("patch_preferences_accessibility", "x = 1\n"),
         ("patch_google_captcha", "def response(resp):\n    return []\n"),
         ("patch_sogou_captcha", "def response(resp):\n    return []\n"),
@@ -4725,6 +4752,22 @@ class TestPatchIdempotencyContract(unittest.TestCase):
         ("patch_processors_init", "x = 1\n"),
         ("patch_abstract_suspend", "x = 1\n"),
     )
+
+    def test_critical_webutils_windows_paths_fails_when_anchors_missing(self) -> None:
+        """Missing anchors in a CRITICAL path-normalization patch must FAIL, not report ALREADY_APPLIED."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            target = os.path.join(tmp_dir, "webutils.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            result = apply_patches.update_file(
+                target,
+                "patch_webutils_windows_paths",
+                apply_patches.patch_webutils_windows_paths,
+                required=True,
+                raise_on_failure=False,
+            )
+            self.assertIsInstance(result, apply_patches.PatchResult)
+            self.assertEqual(result.status, apply_patches.PatchStatus.FAILED)
 
     def test_unchanged_content_is_already_applied(self) -> None:
         for func_name, content in self.IDEMPOTENT_CASES:
@@ -5012,6 +5055,139 @@ class TestPy315LightweightResilienceAndRelevancePatches(unittest.TestCase):
         self.assertGreater(high, low)
         self.assertLessEqual(high, 1.35)
         self.assertGreaterEqual(low, 0.82)
+
+
+class TestAutonomousFixCycleRegressions(unittest.TestCase):
+    """Targeted regression tests for Phase 1-4 security, performance, and correctness fixes."""
+
+    def test_callable_compat_rejects_huge_and_nonfinite_timeout(self) -> None:
+        import callable_compat
+
+        done, errs, timed_out = callable_compat.run_daemon_tasks(
+            [("ok", lambda: 42)],
+            max_workers=1,
+            timeout=1e308,
+        )
+        self.assertEqual(done, [("ok", 42)])
+        self.assertEqual(errs, [])
+        self.assertEqual(timed_out, [])
+
+    def test_pw_dns_pin_preserves_concurrent_safe_getaddrinfo(self) -> None:
+        import socket
+        from unittest import mock
+
+        import content_extractor
+
+        orig = socket.getaddrinfo
+
+        def custom_outer(*args, **kwargs):
+            return orig(*args, **kwargs)
+
+        with mock.patch.object(socket, "getaddrinfo", custom_outer):
+            with content_extractor._pw_dns_pin("example.com", ["93.184.216.34"], 443):
+                self.assertIsNot(socket.getaddrinfo, custom_outer)
+            self.assertIs(socket.getaddrinfo, custom_outer)
+
+    def test_pdf_stream_scanner_linear_on_pathological_streams(self) -> None:
+        import time
+
+        import content_extractor
+
+        payload = b"%PDF-1.4\n" + (b"stream\n" * 20000)
+        t0 = time.perf_counter()
+        out = content_extractor.extract_pdf_text(payload, max_chars=2000)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertIsInstance(out, str)
+        self.assertLess(elapsed_ms, 500.0, f"PDF scan took too long: {elapsed_ms:.1f}ms")
+
+    def test_crawler_path_regex_blocks_redos_and_allows_noncapturing_group(self) -> None:
+        import crawler
+
+        self.assertFalse(crawler._is_safe_path_regex(r"(a+)+$"))
+        self.assertFalse(crawler._is_safe_path_regex(r"(a|a)+$"))
+        self.assertFalse(crawler._is_safe_path_regex(r"(a)\1+"))
+        self.assertFalse(crawler._is_safe_path_regex(r"(.*)(.*)(.*)(.*)x"))
+        self.assertFalse(crawler._is_safe_path_regex(r"(a+)(a+)(a+)(a+)x"))
+        self.assertFalse(crawler._is_safe_path_regex(r"(a{1,10})(a{1,10})(a{1,10})x"))
+        self.assertTrue(crawler._is_safe_path_regex(r"(?:docs|api)/"))
+
+    def test_results_relevance_boost_handles_errors_without_nameerror(self) -> None:
+        from unittest import mock
+
+        from searx.result_types import MainResult
+        from searx.results import ResultContainer
+
+        with mock.patch("searx.results.counter_add"):
+            rc = ResultContainer()
+            object.__setattr__(rc, "_query", "python asyncio")
+            good = MainResult(url="https://docs.python.org/3/library/asyncio.html", title="python asyncio docs")
+            rc.extend("duckduckgo", [good])
+            rc.close()
+            self.assertGreater(good.score, 0.0)
+
+            # Even if a broken entry triggers an exception inside relevance boost, log.debug must not NameError
+            rc_err = ResultContainer()
+            object.__setattr__(rc_err, "_query", "python asyncio")
+            rc_err.extend("duckduckgo", [MainResult(url="https://example.org/a", title="python asyncio")])
+            with mock.patch("searx.results._compute_result_relevance_multiplier", side_effect=RuntimeError("boom")):
+                rc_err.close()
+
+    def test_llm_layer_rejects_out_of_range_port(self) -> None:
+        import llm_layer
+
+        self.assertFalse(llm_layer._is_valid_http_base_url("https://api.example.com:99999/v1"))
+        self.assertFalse(llm_layer._is_valid_http_base_url("https://api.example.com:0/v1"))
+        self.assertTrue(llm_layer._is_valid_http_base_url("https://api.example.com:443/v1"))
+
+    def test_searxng_client_blocks_obfuscated_metadata_and_cross_origin_post_307(self) -> None:
+        import urllib.request
+
+        import searxng_client
+
+        self.assertTrue(searxng_client._is_link_local_or_metadata_host("0xa9fea9fe"))
+        with self.assertRaises(ValueError):
+            searxng_client._validate_base_url("http://0xa9fea9fe:80")
+        handler = searxng_client.SafeRedirectHandler(allow_redirects=True)
+        req = urllib.request.Request("https://a.example/api", data=b'{"x":1}', method="POST")
+        self.assertIsNone(handler.redirect_request(req, None, 307, "Temporary Redirect", {}, "https://b.example/api"))
+
+    def test_pack_markdown_stays_within_max_tokens_with_many_items(self) -> None:
+        import agentic_search
+
+        items = [
+            agentic_search.SearchResultItem(
+                title=f"Very Long Search Result Title Number {i}",
+                url=f"https://example.com/articles/{i}",
+                domain="example.com",
+                content="Sample body text " * 20,
+            )
+            for i in range(50)
+        ]
+        packed = agentic_search.TokenBudgeter.pack_markdown("test query", items, max_tokens=500)
+        self.assertLessEqual(agentic_search.TokenBudgeter.estimate_tokens(packed), 500)
+
+    def test_crawler_dns_cache_key_preserves_www(self) -> None:
+        import crawler
+
+        self.assertNotEqual(
+            crawler._dns_cache_key("https://www.example.com/a"),
+            crawler._dns_cache_key("https://example.com/a"),
+        )
+
+    def test_query_pipeline_nfkc_expansion_bounded(self) -> None:
+        from query_pipeline import QueryProcessor
+
+        proc = QueryProcessor.parse_and_normalize("\u3300" * 2000)
+        self.assertLessEqual(len(proc.original), QueryProcessor.MAX_QUERY_LENGTH)
+        self.assertLessEqual(len(proc.clean_text), QueryProcessor.MAX_QUERY_LENGTH)
+        self.assertLessEqual(len(proc.clean_no_quotes), QueryProcessor.MAX_QUERY_LENGTH)
+
+    def test_apply_patches_scrape_route_contains_bounded_decompression_guard(self) -> None:
+        from pathlib import Path
+
+        src = Path("tools/apply-patches.py").read_text(encoding="utf-8")
+        self.assertIn("iter_raw", src)
+        self.assertIn("v26-decomp-bomb-fix", src)
 
 
 if __name__ == "__main__":

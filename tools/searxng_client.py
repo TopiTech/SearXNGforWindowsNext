@@ -11,7 +11,9 @@ from __future__ import annotations
 import contextlib
 import datetime
 import email.utils
+import hmac
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -31,10 +33,13 @@ _MAX_RETRY_AFTER_SEC = 3.0
 _MAX_HEALTH_BYTES = 64 * 1024
 _MAX_ERROR_BYTES = 64 * 1024
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {"authorization", "proxy-authorization", "x-api-key", "x-subscription-token", "x-goog-api-key", "cookie"}
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_HEADERS = {
     "User-Agent": "SearXNG-Agent-Client/1.0",
     "Accept": "application/json",
-    "Connection": "keep-alive",
 }
 
 
@@ -80,8 +85,280 @@ def get_base_url() -> str:
     return DEFAULT_BASE_URL.rstrip("/")
 
 
+def _is_link_local_or_metadata_host(host: str) -> bool:
+    """Return True if host literal is link-local / cloud metadata (keeps loopback allowed for local services)."""
+    clean = (host or "").strip().strip("[]").lower()
+    if clean in ("metadata.google.internal", "metadata"):
+        return True
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        # Handle obfuscated IPv4 literals (hex 0xa9fea9fe, octal, decimal, shorthand).
+        if clean and all(ch in "0123456789abcdefx." for ch in clean):
+            try:
+                import socket
+
+                ip = ipaddress.IPv4Address(socket.inet_aton(clean))
+            except OSError, ValueError:
+                return False
+        else:
+            return False
+    if ip.is_link_local:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None and mapped.is_link_local:
+        return True
+    return ip.version == 6 and ip == ipaddress.IPv6Address("fd00:ec2::254")
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int | None] | None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return None
+        port = parsed.port
+        if port is None:
+            port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+        return scheme, host, port
+    except ValueError:
+        return None
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that blocks unsafe schemes/metadata, downgrades, and cross-origin secret leaks."""
+
+    def __init__(self, *, allow_redirects: bool = True) -> None:
+        super().__init__()
+        self._allow_redirects = allow_redirects
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if not self._allow_redirects:
+            return None
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in (newurl or "")):
+            return None
+        old_origin = _origin_tuple(req.full_url)
+        new_origin = _origin_tuple(newurl)
+        if new_origin is None or new_origin[0] not in ("http", "https"):
+            return None
+        if _is_link_local_or_metadata_host(new_origin[1]):
+            return None
+        # Refuse HTTPS -> HTTP downgrade
+        if old_origin is not None and old_origin[0] == "https" and new_origin[0] == "http":
+            return None
+        # Block cross-origin POST/PUT/DELETE/PATCH 307/308 forwarding when body is present
+        if (
+            old_origin != new_origin
+            and code in (307, 308)
+            and req.get_method().upper() in ("POST", "PUT", "DELETE", "PATCH")
+            and req.data is not None
+        ):
+            return None
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if old_origin != new_origin:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                        hdr_map.pop(key, None)
+        return new_req
+
+
+def _safe_urlopen(req: urllib.request.Request, *, timeout: float, allow_redirects: bool = True) -> Any:
+    """Open URL with SafeRedirectHandler preventing cross-origin secret leaks and unsafe redirects."""
+    opener = urllib.request.build_opener(SafeRedirectHandler(allow_redirects=allow_redirects))
+    return opener.open(req, timeout=timeout)
+
+
+def _strip_header_crlf(value: str) -> str:
+    return value.replace("\r", "").replace("\n", "").strip()
+
+
+def is_api_key_auth_configured() -> bool:
+    """Return True when SEARXNG_API_KEY or SEARXNG_API_KEYS env var is present and non-empty."""
+    return bool(os.environ.get("SEARXNG_API_KEY") or os.environ.get("SEARXNG_API_KEYS"))
+
+
+def get_configured_api_keys() -> list[str]:
+    """Return configured API keys from SEARXNG_API_KEY / SEARXNG_API_KEYS (empty = unauthenticated)."""
+    keys: list[str] = []
+    for env_name in ("SEARXNG_API_KEY", "SEARXNG_API_KEYS"):
+        raw = os.environ.get(env_name) or ""
+        if raw.strip():
+            for part in raw.split(","):
+                k = _strip_header_crlf(part)
+                if k and k not in keys:
+                    keys.append(k)
+    return keys
+
+
+def _header_get_ci(headers: Any, name: str) -> str:
+    if not headers:
+        return ""
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == target and v is not None:
+                return str(v).strip()
+        return ""
+    val = headers.get(name) if hasattr(headers, "get") else None
+    return str(val).strip() if val is not None else ""
+
+
+def verify_api_key(
+    headers: Any,
+    body: dict[str, Any] | None = None,
+    args: Any = None,
+    *,
+    allow_query_param: bool = False,
+) -> tuple[bool, str]:
+    """Constant-time API key verification (zero transitive imports; fails closed on misconfig)."""
+    _ = args  # Query-param API keys leak into logs/Referers; ignored unless explicitly opted in.
+    configured = get_configured_api_keys()
+    if not configured:
+        if is_api_key_auth_configured():
+            return False, "API key authentication is misconfigured (empty key value)."
+        return True, ""
+
+    candidate = ""
+    auth_hdr = _header_get_ci(headers, "Authorization")
+    if auth_hdr.lower().startswith("bearer "):
+        candidate = auth_hdr[7:].strip()
+    if not candidate:
+        candidate = _header_get_ci(headers, "X-API-Key")
+    if not candidate and isinstance(body, dict):
+        raw_bk = body.get("api_key")
+        if isinstance(raw_bk, str):
+            candidate = raw_bk.strip()
+    if not candidate and allow_query_param and args is not None and hasattr(args, "get"):
+        raw_q = args.get("api_key")
+        if isinstance(raw_q, str):
+            candidate = raw_q.strip()
+
+    if not candidate:
+        return False, "Missing API key (set Authorization: Bearer <key> or X-API-Key)."
+
+    try:
+        cand_bytes = candidate.encode("utf-8")
+    except UnicodeEncodeError:
+        return False, "Invalid API key."
+
+    matched = False
+    for expected in configured:
+        try:
+            exp_bytes = expected.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        if hmac.compare_digest(cand_bytes, exp_bytes):
+            matched = True
+    return (True, "") if matched else (False, "Invalid API key.")
+
+
+def extract_host_port(raw_host: str) -> tuple[str, int | None]:
+    """Parse an HTTP Host header strictly into ``(lowercase_host, port_or_none)``."""
+    h = (raw_host or "").strip().lower()
+    if not h or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in h):
+        return "", None
+    if h.startswith("["):
+        if "]" not in h:
+            return "", None
+        end = h.index("]")
+        name = h[1:end]
+        rest = h[end + 1 :]
+        if ":" not in name:
+            return "", None
+        if not rest:
+            return name, None
+        if rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit():
+            p = int(rest[1:])
+            return (name, p) if 1 <= p <= 65535 else ("", None)
+        return "", None
+    if h.count(":") == 1:
+        name, port_s = h.rsplit(":", 1)
+        if name and port_s.isascii() and port_s.isdigit():
+            p = int(port_s)
+            return (name, p) if 1 <= p <= 65535 else ("", None)
+        return "", None
+    if ":" in h:
+        # Reject unbracketed IPv6 literals or ambiguous multiple colons.
+        return "", None
+    return h, None
+
+
+def validate_host_and_origin(
+    headers: Any,
+    *,
+    bind_host: str | None = None,
+    bind_port: int | None = None,
+) -> tuple[int, str] | None:
+    """Validate Host, Sec-Fetch-Site, and Origin headers consistently across HTTP/MCP servers."""
+    configured_base = (os.environ.get("SEARXNG_BASE_URL") or "").strip()
+    base_host = ""
+    base_port: int | None = None
+    if configured_base:
+        with contextlib.suppress(ValueError):
+            bp = urllib.parse.urlsplit(configured_base)
+            base_host = (bp.hostname or "").lower().strip("[]")
+            base_scheme = (bp.scheme or "").lower()
+            base_port = bp.port or (443 if base_scheme == "https" else (80 if base_scheme == "http" else None))
+    env_bind = (os.environ.get("SEARXNG_BIND_ADDRESS") or "").strip().lower().strip("[]")
+    eff_bind = (bind_host or env_bind).strip().lower().strip("[]")
+
+    host_hdr = _header_get_ci(headers, "Host")
+    if not host_hdr:
+        return 403, "Forbidden: Missing Host header"
+    host_name, host_port = extract_host_port(host_hdr)
+    trusted_hosts = set(_LOOPBACK_HOSTS)
+    if base_host:
+        trusted_hosts.add(base_host)
+    if eff_bind and eff_bind not in ("0.0.0.0", "::"):
+        trusted_hosts.add(eff_bind)
+    if not host_name or host_name not in trusted_hosts:
+        return 403, "Forbidden: Untrusted Host header"
+
+    sec_fetch_site = _header_get_ci(headers, "Sec-Fetch-Site").lower()
+    if sec_fetch_site == "cross-site":
+        return 403, "Forbidden: Cross-site request rejected"
+
+    origin_hdr = _header_get_ci(headers, "Origin")
+    if origin_hdr:
+        if origin_hdr.lower() == "null":
+            return 403, "Forbidden: Null Origin rejected"
+        try:
+            o_parsed = urllib.parse.urlsplit(origin_hdr)
+            o_scheme = (o_parsed.scheme or "").lower()
+            o_host = (o_parsed.hostname or "").lower().strip("[]")
+            o_port = o_parsed.port or (443 if o_scheme == "https" else (80 if o_scheme == "http" else None))
+        except ValueError:
+            return 403, "Forbidden: Malformed Origin header"
+        if o_scheme not in ("http", "https") or not o_host:
+            return 403, "Forbidden: Cross-origin request rejected"
+        # Match Host header strictly (same host); avoid treating localhost and 127.0.0.1 as interchangeable origins.
+        allowed_origin_hosts = {host_name}
+        if base_host and base_host == host_name:
+            allowed_origin_hosts.add(base_host)
+        if o_host not in allowed_origin_hosts:
+            return 403, "Forbidden: Cross-origin request rejected"
+        target_port = host_port if host_port is not None else (bind_port if bind_port is not None else base_port)
+        if target_port is not None and o_port != target_port:
+            return 403, "Forbidden: Cross-origin port rejected"
+
+    return None
+
+
 def _validate_base_url(base_url: str | None) -> str:
-    """Validate and normalize SearXNG base URL (restricting to http/https with host)."""
+    """Validate and normalize SearXNG base URL (http/https, no userinfo/query/fragment/metadata)."""
     if base_url is None or base_url == "":
         raw = get_base_url()
     elif isinstance(base_url, str):
@@ -91,9 +368,24 @@ def _validate_base_url(base_url: str | None) -> str:
     else:
         raise ValueError("Invalid base_url: must be a string")
 
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"Invalid base_url (contains whitespace or control characters): {raw!r}")
+
     parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Invalid base_url (must use http or https with a valid host): {raw!r}")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise ValueError("Invalid base_url: embedded credentials are not allowed")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Invalid base_url: query strings and fragments are not allowed")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid base_url port: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid base_url port: {port}")
+    if _is_link_local_or_metadata_host(parsed.hostname):
+        raise ValueError("Invalid base_url: link-local/metadata host is blocked")
     return raw.rstrip("/")
 
 
@@ -120,14 +412,25 @@ def _coerce_timeout(raw: Any) -> float | None:
     return value
 
 
-def sanitize_json_value(val: Any) -> Any:
-    """Replace non-finite floats with None so serialized JSON is always RFC 8259 compliant."""
+def sanitize_json_value(val: Any, _depth: int = 0) -> Any:
+    """Replace non-finite floats and lone UTF-16 surrogates so JSON is always valid RFC 8259 / UTF-8."""
+    if _depth > 64:
+        return None
     if isinstance(val, float):
         return val if math.isfinite(val) else None
+    if isinstance(val, str):
+        try:
+            val.encode("utf-8")
+            return val
+        except UnicodeEncodeError:
+            return val.encode("utf-8", errors="replace").decode("utf-8")
     if isinstance(val, dict):
-        return {k: sanitize_json_value(v) for k, v in val.items()}
+        return {
+            sanitize_json_value(k, _depth + 1) if isinstance(k, str) else k: sanitize_json_value(v, _depth + 1)
+            for k, v in val.items()
+        }
     if isinstance(val, (list, tuple)):
-        return [sanitize_json_value(v) for v in val]
+        return [sanitize_json_value(v, _depth + 1) for v in val]
     return val
 
 
@@ -136,12 +439,12 @@ def _build_api_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     headers = dict(DEFAULT_HEADERS)
     if extra:
         headers.update(extra)
-    api_key = (os.environ.get("SEARXNG_API_KEY") or "").strip()
+    api_key = _strip_header_crlf(os.environ.get("SEARXNG_API_KEY") or "")
     if not api_key:
         raw_keys = (os.environ.get("SEARXNG_API_KEYS") or "").strip()
         if raw_keys:
             for part in raw_keys.split(","):
-                cand = part.strip()
+                cand = _strip_header_crlf(part)
                 if cand:
                     api_key = cand
                     break
@@ -200,7 +503,7 @@ def _urlopen_with_retry(req: urllib.request.Request, timeout: float, max_bytes: 
         if rem <= 0:
             raise TimeoutError(f"Request timed out after {timeout}s")
         try:
-            with urllib.request.urlopen(req, timeout=max(0.05, rem)) as resp:
+            with _safe_urlopen(req, timeout=max(0.05, rem)) as resp:
                 return _read_limited(resp, max_bytes)
         except urllib.error.HTTPError as exc:
             if exc.code not in _TRANSIENT_HTTP_CODES or attempt >= _MAX_TRANSIENT_RETRIES:
@@ -249,6 +552,7 @@ def check_health(base_url: str | None = None, timeout: float | None = None) -> t
         return False, f"SearXNG URL エラー: {e}"
 
     t = _resolve_timeout(timeout)
+    deadline = time.monotonic() + t
     health_url = f"{target_base}/healthz"
 
     try:
@@ -256,24 +560,28 @@ def check_health(base_url: str | None = None, timeout: float | None = None) -> t
             health_url,
             headers={"User-Agent": "SearXNG-Client/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=t) as resp:
+        with _safe_urlopen(req, timeout=t) as resp:
             status = resp.status
             body = _read_limited(resp, _MAX_HEALTH_BYTES).decode("utf-8", errors="replace").strip()
             if status == 200 and body == "OK":
                 return True, f"SearXNG サーバー稼働中 ({target_base}): OK"
-            return True, f"SearXNG サーバー応答あり ({target_base}, status: {status})"
+            if 200 <= status < 300:
+                return True, f"SearXNG サーバー応答あり ({target_base}, status: {status})"
+            return False, f"SearXNG 異常ステータス ({target_base}, status: {status})"
     except urllib.error.HTTPError as e:
         with contextlib.closing(e):
             if e.code in (404, 405):
                 # Older SearXNG setups without /healthz: try root URL only on 404/405
                 try:
+                    rem = max(0.1, deadline - time.monotonic())
                     root_req = urllib.request.Request(
                         target_base,
                         headers={"User-Agent": "SearXNG-Client/1.0"},
                     )
-                    with urllib.request.urlopen(root_req, timeout=t) as resp:
+                    with _safe_urlopen(root_req, timeout=rem) as resp:
                         _read_limited(resp, _MAX_HEALTH_BYTES)
-                        return True, f"SearXNG サーバー応答あり ({target_base}, status: {resp.status})"
+                        if 200 <= resp.status < 300:
+                            return True, f"SearXNG サーバー応答あり ({target_base}, status: {resp.status})"
                 except urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError:
                     pass
             return False, f"SearXNG HTTP エラー: {e.code} ({e.reason})"
@@ -299,7 +607,7 @@ def search(
 
     Args:
         query: The search query string.
-        count: Maximum number of results to return (1-20, default 5).
+        count: Maximum number of results to return (1-50, default 5).
         categories: Optional comma-separated SearXNG categories (e.g. 'it,general').
         engines: Optional comma-separated search engine names (e.g. 'duckduckgo,bing').
         time_range: Optional time range filter ('day', 'week', 'month', 'year').
@@ -484,6 +792,7 @@ def scrape(
         max_length = 4000
     if max_length <= 0:
         max_length = 4000
+    max_length = min(max_length, 200_000)
 
     params = {"url": clean_url}
     scrape_url = f"{target_base}/scrape?{urllib.parse.urlencode(params)}"
@@ -518,10 +827,14 @@ def scrape(
     except urllib.error.HTTPError as e:
         with contextlib.closing(e):
             if e.code == 400:
-                err_msg = (
-                    f"スクレイピング拒否 (400): 対象 URL ({clean_url}) はプライベートネットワーク、"
-                    "ループバック、または許可されていないスキームのため安全機構 (SSRF対策) によりブロックされました。"
-                )
+                err_msg = f"スクレイピング拒否または不正リクエスト (400): {clean_url}"
+                with contextlib.suppress(OSError, UnicodeDecodeError, ValueError):
+                    err_body = _read_limited(e, _MAX_ERROR_BYTES).decode("utf-8", errors="replace")
+                    if "ssrf" in err_body.lower() or "blocked" in err_body.lower():
+                        err_msg = (
+                            f"スクレイピング拒否 (400): 対象 URL ({clean_url}) はプライベートネットワーク、"
+                            "ループバック、または許可されていないスキームのため安全機構 (SSRF対策) によりブロックされました。"
+                        )
             elif e.code == 422:
                 err_msg = f"本文抽出失敗 (422): {clean_url} から本文テキストを抽出できませんでした。"
             elif e.code == 504:
@@ -560,10 +873,19 @@ def scrape(
 
 
 def _escape_markdown_link(title: str, url: str) -> tuple[str, str]:
-    """Escape brackets/backslashes in Markdown title and spaces/parens in target URL."""
+    """Escape brackets/backslashes in Markdown title and restrict URL scheme to http/https."""
     clean_title = re.sub(r"\s+", " ", (title or url or "")).strip()
     safe_title = clean_title.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-    safe_url = re.sub(r"\s+", "%20", (url or "").strip()).replace("(", "%28").replace(")", "%29")
+    raw_url = re.sub(r"[\x00-\x1f\x7f]+", "", (url or "").strip())
+    if not raw_url:
+        return safe_title, ""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return safe_title, ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return safe_title, ""
+    safe_url = re.sub(r"\s+", "%20", raw_url).replace("(", "%28").replace(")", "%29")
     return safe_title, safe_url
 
 
@@ -743,7 +1065,7 @@ def search_deep(
         query: Search query or research topic.
         search_depth: 'basic'/'fast' (snippets only), 'advanced' (speculative scrape + highlights),
                       or 'code' (prioritize technical docs and code repositories).
-        max_results: Number of top results to return (default 5, min 1, max 20).
+        max_results: Number of top results to return (default 5, min 1, max 50).
         include_highlights: Whether to extract relevant passage highlights (default True).
         include_domains: Optional list of domains to restrict search to.
         exclude_domains: Optional list of domains to exclude.
@@ -843,6 +1165,10 @@ def retrieval_search(
             data["answer"] = synth["answer"]
             data["answer_mode"] = synth.get("answer_mode", "extractive")
             data["citations"] = synth.get("citations", [])
+        else:
+            # Explicit sentinel so callers (e.g. MCP web_search) do not re-synthesize
+            # over prompt-injection-flagged results that were intentionally excluded.
+            data["answer_mode"] = synth.get("answer_mode") or "blocked"
     if not resp.results and resp.warnings:
         data["error"] = "; ".join(resp.warnings)
     return data
@@ -895,7 +1221,7 @@ def _post_local_json(
     base_url: str | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    """POST JSON to a local SearXNG Next GenAI endpoint with SSRF-safe base URL check."""
+    """POST JSON to a configured SearXNG GenAI endpoint (blocks redirects and metadata hosts)."""
     try:
         target_base = _validate_base_url(base_url)
     except ValueError as exc:
@@ -910,7 +1236,7 @@ def _post_local_json(
     body = dump_json_safe(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=t) as resp:
+        with _safe_urlopen(req, timeout=t, allow_redirects=False) as resp:
             raw_bytes = _read_limited(resp, _MAX_RESPONSE_BYTES)
             data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
             return data if isinstance(data, dict) else {"results": data}
@@ -943,8 +1269,13 @@ def extract_urls(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Extract clean Markdown/text from one or more URLs via ``/tavily/extract``."""
-    url_list = [urls] if isinstance(urls, str) else list(urls)
-    clean_urls = [cleaned for u in url_list if (cleaned := (u.strip() if isinstance(u, str) else str(u).strip()))]
+    if isinstance(urls, str):
+        raw_list = re.split(r",\s*(?=https?://)", urls.strip(), flags=re.IGNORECASE) if urls.strip() else []
+    elif isinstance(urls, (list, tuple, set)):
+        raw_list = list(urls)
+    else:
+        return {"results": [], "failed_results": [], "error": "Invalid urls parameter: expected string or list"}
+    clean_urls = [cleaned for u in raw_list if isinstance(u, str) and (cleaned := u.strip())]
     if not clean_urls:
         return {"results": [], "failed_results": [], "error": "No URLs provided"}
     payload: dict[str, Any] = {
@@ -953,10 +1284,16 @@ def extract_urls(
         "chunks_per_source": chunks_per_source,
         "include_images": include_images,
     }
-    if max_length is not None and not isinstance(max_length, bool) and max_length > 0:
-        payload["max_length"] = max_length
-    if query.strip():
-        payload["query"] = query.strip()
+    if max_length is not None and not isinstance(max_length, bool):
+        try:
+            ml_int = int(max_length)
+            if ml_int > 0:
+                payload["max_length"] = min(ml_int, 50_000)
+        except TypeError, ValueError, OverflowError:
+            pass
+    clean_query = query.strip() if isinstance(query, str) else ""
+    if clean_query:
+        payload["query"] = clean_query
     return _post_local_json("/tavily/extract", payload, base_url=base_url, timeout=timeout)
 
 

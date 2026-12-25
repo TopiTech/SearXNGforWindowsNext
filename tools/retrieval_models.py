@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -213,10 +214,8 @@ def classify_source_type(domain_or_url: str) -> str:
     if not domain:
         return "general"
     dom = domain.lower().removeprefix("www.")
-    if (
-        any(dom == d or dom.endswith("." + d) for d in DOC_DOMAINS)
-        or dom.startswith(("docs.", "doc."))
-        or ".readthedocs." in dom
+    if any(dom == d or dom.endswith("." + d) for d in DOC_DOMAINS) or dom.endswith(
+        (".readthedocs.io", ".readthedocs.org")
     ):
         return "documentation"
     if any(dom == d or dom.endswith("." + d) for d in SOURCE_CODE_DOMAINS):
@@ -225,9 +224,7 @@ def classify_source_type(domain_or_url: str) -> str:
         return "academic"
     if any(dom == d or dom.endswith("." + d) for d in COMMUNITY_DOMAINS):
         return "community"
-    if _NEWS_DOMAIN_PATTERN.search(dom) or any(
-        w in dom for w in ("news", "asahi", "nikkei", "reuters", "bloomberg", "nytimes", "washingtonpost", "japantimes")
-    ):
+    if _NEWS_DOMAIN_PATTERN.search(dom):
         return "news"
     return "general"
 
@@ -263,8 +260,7 @@ def compute_source_quality(
     if (
         source_type == "documentation"
         or any(dom == d or dom.endswith("." + d) for d in DOC_DOMAINS)
-        or dom.startswith(("docs.", "doc."))
-        or ".readthedocs." in dom
+        or dom.endswith((".readthedocs.io", ".readthedocs.org"))
     ):
         score = 0.95
     elif source_type == "source_code" or any(dom == d or dom.endswith("." + d) for d in SOURCE_CODE_DOMAINS):
@@ -283,10 +279,19 @@ def compute_source_quality(
 
 
 def escape_markdown_link(title: str, url: str) -> tuple[str, str]:
-    """Escape brackets/backslashes in Markdown title and spaces/parens in target URL."""
+    """Escape brackets/backslashes in Markdown title and allow only http/https target URLs."""
     clean_title = re.sub(r"\s+", " ", (title or url or "")).strip()
     safe_title = clean_title.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-    safe_url = re.sub(r"\s+", "%20", (url or "").strip()).replace("(", "%28").replace(")", "%29")
+    raw_url = re.sub(r"[\x00-\x1f\x7f]+", "", (url or "").strip())
+    if not raw_url:
+        return safe_title, ""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return safe_title, ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return safe_title, ""
+    safe_url = re.sub(r"\s+", "%20", raw_url).replace("(", "%28").replace(")", "%29")
     return safe_title, safe_url
 
 
@@ -342,12 +347,13 @@ class SearchExecutionInfo:
     elapsed_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
+        safe_elapsed = self.elapsed_ms if math.isfinite(self.elapsed_ms) else 0.0
         return {
             "mode": self.mode,
-            "expanded_queries": self.expanded_queries,
-            "engines_used": self.engines_used,
+            "expanded_queries": list(self.expanded_queries),
+            "engines_used": list(self.engines_used),
             "partial": self.partial,
-            "elapsed_ms": round(self.elapsed_ms, 1),
+            "elapsed_ms": round(safe_elapsed, 1),
         }
 
     @classmethod
@@ -360,12 +366,26 @@ class SearchExecutionInfo:
             elapsed_val = float(elapsed) if elapsed is not None and not isinstance(elapsed, bool) else 0.0
             if not math.isfinite(elapsed_val):
                 elapsed_val = 0.0
-        except ValueError, TypeError:
+        except ValueError, TypeError, OverflowError:
             elapsed_val = 0.0
+        exp_list = (
+            [str(x) for x in sorted(expanded, key=str)]
+            if isinstance(expanded, set)
+            else [str(x) for x in expanded]
+            if isinstance(expanded, (list, tuple))
+            else []
+        )
+        eng_list = (
+            [str(x) for x in sorted(engines, key=str)]
+            if isinstance(engines, set)
+            else [str(x) for x in engines]
+            if isinstance(engines, (list, tuple))
+            else []
+        )
         return cls(
             mode="balanced" if mode is None else str(mode),
-            expanded_queries=list(expanded) if isinstance(expanded, (list, tuple, set)) else [],
-            engines_used=list(engines) if isinstance(engines, (list, tuple, set)) else [],
+            expanded_queries=exp_list,
+            engines_used=eng_list,
             partial=bool(data.get("partial", False)),
             elapsed_ms=elapsed_val,
         )
@@ -412,6 +432,7 @@ class RetrievalResultItem:
         include_favicon: bool = False,
     ) -> dict[str, Any]:
         """Convert item to the required GenAI JSON structure."""
+        safe_score = self.score if math.isfinite(self.score) else 0.0
         out: dict[str, Any] = {
             "id": self.id,
             "title": self.title,
@@ -423,13 +444,13 @@ class RetrievalResultItem:
             "date_source": self.date_source,
             "date_confidence": self.date_confidence,
             "source_type": self.source_type,
-            "score": round(self.score, 4),
+            "score": round(safe_score, 4),
             "score_components": self.score_components.to_dict(),
-            "matched_queries": self.matched_queries,
-            "engines": self.engines,
+            "matched_queries": list(self.matched_queries),
+            "engines": list(self.engines),
             "snippet": self.snippet,
             "evidence": [ev.to_dict() for ev in self.evidence],
-            "security_flags": self.security_flags,
+            "security_flags": list(self.security_flags),
         }
         if include_raw_content and self.raw_content:
             out["raw_content"] = self.raw_content
@@ -518,7 +539,7 @@ class RetrievalResponse:
                 )
                 for r in self.results
             ],
-            "warnings": self.warnings,
+            "warnings": list(self.warnings),
         }
         if self.include_images and self.images:
             out["images"] = list(self.images)
@@ -534,7 +555,9 @@ class RetrievalResponse:
         # and ``warnings``; a markdown consumer must see the same signal or it
         # will cite incomplete results as if they were complete.
         if self.partial or self.warnings:
-            notices = [f"> {w.strip()}" for w in self.warnings if w.strip()]
+            notices = [
+                "\n".join(f"> {wline}" for wline in w.strip().splitlines()) for w in self.warnings if w and w.strip()
+            ]
             if not notices:
                 notices = ["> Some results may be incomplete."]
             status = "⚠️ **Partial results**" if self.partial else "⚠️ **Warnings**"
@@ -557,7 +580,8 @@ class RetrievalResponse:
             safe_title, safe_url = escape_markdown_link(item.title, item.url)
             source_tag = f" `[{', '.join(item.engines)}]`" if item.engines else ""
             score_tag = f" `[score: {item.score:.2f}]`" if item.score > 0 else ""
-            item_header = f"### [{item.id}] [{safe_title}]({safe_url}){source_tag}{score_tag}\n"
+            link_md = f"[{safe_title}]({safe_url})" if safe_url else safe_title
+            item_header = f"### [{item.id}] {link_md}{source_tag}{score_tag}\n"
             lines.append(item_header)
 
             if item.evidence:
@@ -576,6 +600,7 @@ class RetrievalResponse:
             safe_title, safe_url = escape_markdown_link(item.title, item.url)
             dom = item.domain or extract_domain(item.url) or "unknown"
             dup_suffix = f" *(+ {len(item.duplicate_urls)} duplicates)*" if item.duplicate_urls else ""
-            lines.append(f"- [{item.id}] [{safe_title}]({safe_url}) ({dom}){dup_suffix}")
+            link_md = f"[{safe_title}]({safe_url})" if safe_url else safe_title
+            lines.append(f"- [{item.id}] {link_md} ({dom}){dup_suffix}")
 
         return "\n".join(lines).strip()

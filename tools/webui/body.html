@@ -9,11 +9,13 @@
       <span class="status-dot" id="health-dot" role="img" aria-label="Checking server status" title="Checking server status"></span>
     </div>
 
-    <nav class="nav-tabs" role="tablist" aria-label="Workspace Modes">
-      <button type="button" class="nav-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="main-split-view" data-mode="deep" id="tab-deep">Deep Search</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="classic-search-view" data-mode="classic" id="tab-classic">Classic 検索</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="agent-hub-view" data-mode="agent" id="tab-agent">Agent Hub</button>
-      <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="settings-view" data-mode="settings" id="tab-settings">設定</button>
+    <nav aria-label="Workspace Modes">
+      <div class="nav-tabs" role="tablist" aria-label="Workspace Modes">
+        <button type="button" class="nav-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="main-split-view" data-mode="deep" id="tab-deep">Deep Search</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="classic-search-view" data-mode="classic" id="tab-classic">Classic 検索</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="agent-hub-view" data-mode="agent" id="tab-agent">Agent Hub</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="settings-view" data-mode="settings" id="tab-settings">設定</button>
+      </div>
     </nav>
 
     <div class="header-actions">
@@ -171,8 +173,8 @@
     </section>
 
     <!-- Telemetry & Quick Action Ribbon -->
-    <section class="telemetry-bar" id="telemetry-bar" role="status" aria-live="polite">
-      <div class="telemetry-left" id="telemetry-badges"></div>
+    <section class="telemetry-bar" id="telemetry-bar">
+      <div class="telemetry-left" id="telemetry-badges" role="status" aria-live="polite"></div>
       <div class="telemetry-right">
         <button type="button" class="btn btn-primary btn-sm" id="copy-md-main">
           <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></svg>
@@ -195,7 +197,7 @@
     <section class="split-grid" id="main-split-view" role="tabpanel" aria-labelledby="tab-deep">
       <div class="results-list" id="results-container" aria-live="polite" aria-busy="false">
         <div class="empty-state" id="initial-empty-state">
-          <h2>AI-First Unified Search &amp; Context Studio</h2>
+          <h1>AI-First Unified Search &amp; Context Studio</h1>
           <p>検索キーワードを入力すると Deep Search (並列本文抽出 + BM25パッセージ抽出) を実行し、URL を貼り付けると自動で単一ページ本文抽出に切り替わります。</p>
           <div class="sample-queries">
             <button type="button" class="chip sample-q" data-q="FastAPI lifespan context manager syntax">FastAPI lifespan context manager</button>
@@ -217,14 +219,16 @@
           </div>
         </div>
         <div class="context-tabs" role="tablist" aria-label="Context Output Format">
-          <button type="button" class="ctx-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="ctx-output" data-ctx="markdown">Markdown</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="prompt">RAG Prompt</button>
+          <button type="button" class="ctx-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="ctx-output-panel" data-ctx="markdown">Markdown</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="prompt">RAG Prompt</button>
           <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-preview" data-ctx="preview">Preview</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="json">JSON</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output" data-ctx="curl">API / CLI</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="json">JSON</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="curl">API / CLI</button>
         </div>
-        <textarea id="ctx-output" class="context-textarea" readonly aria-label="Generated AI Context" placeholder="検索またはURL本文抽出を実行すると、ここにLLM貼り付け用の構造化Markdown・プロンプト・JSONが生成されます。"></textarea>
-        <div id="ctx-preview" class="ctx-preview-container" aria-label="Markdown Preview"></div>
+        <div id="ctx-output-panel" role="tabpanel" class="ctx-output-panel">
+          <textarea id="ctx-output" class="context-textarea" readonly aria-label="Generated AI Context" placeholder="検索またはURL本文抽出を実行すると、ここにLLM貼り付け用の構造化Markdown・プロンプト・JSONが生成されます。"></textarea>
+        </div>
+        <div id="ctx-preview" role="tabpanel" class="ctx-preview-container" aria-label="Markdown Preview"></div>
         <div class="token-progress-wrap">
           <span id="token-usage-label">0 / 3,000 tokens</span>
           <div class="token-bar-bg"><div class="token-bar-fill" id="token-bar-fill"></div></div>

@@ -114,29 +114,53 @@ class TestTier3CrossFeatureInteractions(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"CLI site filter failed: {proc.stderr}")
         data = json.loads(proc.stdout)
         self.assertIn("results", data)
+        import urllib.parse
+
+        for item in data["results"]:
+            host = (urllib.parse.urlsplit(str(item.get("url") or "")).hostname or "").lower().rstrip(".")
+            if host:
+                self.assertTrue(host == "python.org" or host.endswith(".python.org"), f"Unexpected host: {host}")
 
     def test_interaction_secret_key_rotation_and_launcher_integrity(self) -> None:
-        """Verify secret key rotation generates safe 64-hex key without modifying tracked templates."""
-        # 1. Run ensure-secret-key.py
-        proc = E2ECLIRunner.run_ensure_secret_key()
-        self.assertEqual(proc.returncode, 0)
-        match = re.search(r"set SEARXNG_SECRET=([0-9a-fA-F]{64})", proc.stdout)
-        self.assertIsNotNone(match)
-        key1 = match.group(1)
+        """Verify secret key generation and reuse in an isolated temp config dir without touching real config/."""
+        from tests.e2e.client import PYTHON_EXE, TOOLS_DIR
 
-        # 2. Verify tracked settings.yml.example remains untouched with placeholder
+        with tempfile.TemporaryDirectory() as tmpdir:
+            code = (
+                "import importlib.util, os, sys; "
+                f"cfg = {tmpdir!r}; "
+                "ex = os.path.join(cfg, 'settings.yml.example'); "
+                "open(ex, 'w', encoding='utf-8').write('server:\\n  secret_key: \"ultrasecretkey\"\\n'); "
+                f"spec = importlib.util.spec_from_file_location('esk', {os.path.join(TOOLS_DIR, 'ensure-secret-key.py')!r}); "
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                "mod.CONFIG_DIR = cfg; mod.SETTINGS_PATH = os.path.join(cfg, 'settings.yml'); "
+                "mod.SETTINGS_EXAMPLE_PATH = ex; mod.SECRET_KEY_PATH = os.path.join(cfg, 'secret.key'); "
+                "sys.exit(mod.main())"
+            )
+            proc = E2ECLIRunner.run_cmd([PYTHON_EXE, "-c", code])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            match = re.search(r"set SEARXNG_SECRET=([0-9a-fA-F]{64})", proc.stdout)
+            self.assertIsNotNone(match)
+            key1 = match.group(1)
+
+            secret_key_file = os.path.join(tmpdir, "secret.key")
+            self.assertTrue(os.path.exists(secret_key_file))
+            with open(secret_key_file, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), key1)
+
+            # Second run must reuse the same key
+            proc2 = E2ECLIRunner.run_cmd([PYTHON_EXE, "-c", code])
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            match2 = re.search(r"set SEARXNG_SECRET=([0-9a-fA-F]{64})", proc2.stdout)
+            self.assertIsNotNone(match2)
+            self.assertEqual(match2.group(1), key1)
+
+        # Verify tracked settings.yml.example remains untouched with placeholder
         example_path = os.path.join(REPO_ROOT, "config", "settings.yml.example")
         if os.path.exists(example_path):
             with open(example_path, "r", encoding="utf-8") as f:
                 content = f.read()
             self.assertIn("ultrasecretkey", content, "settings.yml.example was modified!")
-
-        # 3. Simulate rotation by reading secret.key
-        secret_key_file = os.path.join(REPO_ROOT, "config", "secret.key")
-        if os.path.exists(secret_key_file):
-            with open(secret_key_file, "r", encoding="utf-8") as f:
-                file_key = f.read().strip()
-            self.assertEqual(file_key, key1)
 
     def test_interaction_patch_subsystem_report_and_check(self) -> None:
         """Verify apply-patches.py --check --report writes valid diagnostic report."""
@@ -170,13 +194,12 @@ class TestTier3CrossFeatureInteractions(unittest.TestCase):
         self.assertIn("text/html", resp_next.header("content-type"))
 
     def test_interaction_unified_search_post_redirect(self) -> None:
-        """Verify HTTP POST to root / redirect preserves query parameters (F3.9 fix)."""
-        resp = self.client.post("/", data={"q": "redirect_test"})
-        # Should either redirect 302 or return 200 search result
-        self.assertIn(resp.status_code, (200, 302))
-        if resp.status_code == 302:
-            loc = resp.header("location")
-            self.assertIn("q=redirect_test", loc)
+        """Verify HTTP POST to root / returns 308 (or 302) redirect preserving query parameters."""
+        resp = self.client.post("/", data={"q": "redirect_test"}, follow_redirects=False)
+        self.assertIn(resp.status_code, (302, 308))
+        loc = resp.header("location")
+        self.assertIn("/search", loc)
+        self.assertIn("q=redirect_test", loc)
 
 
 if __name__ == "__main__":

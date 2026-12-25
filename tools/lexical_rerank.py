@@ -157,7 +157,8 @@ class MultilingualTokenizer:
                     tokens.append(block)
                 continue
 
-            # Bi-grams (prefer cleaner sub-tokens by dropping particle-edged ones when alternatives exist)
+            # Bi-grams (prefer cleaner sub-tokens by dropping particle-edged ones on longer clauses;
+            # keep all bigrams on short words like "たべもの" so content morphemes aren't lost).
             block_bigrams: list[str] = []
             clean_bigrams: list[str] = []
             for i in range(b_len - 1):
@@ -167,7 +168,10 @@ class MultilingualTokenizer:
                 block_bigrams.append(bg)
                 if bg[0] not in _JA_PARTICLES and bg[-1] not in _JA_PARTICLES:
                     clean_bigrams.append(bg)
-            tokens.extend(clean_bigrams if clean_bigrams else block_bigrams)
+            if clean_bigrams and len(clean_bigrams) * 2 >= len(block_bigrams):
+                tokens.extend(clean_bigrams)
+            else:
+                tokens.extend(block_bigrams)
 
             # Tri-grams for blocks of length >= 3
             if b_len >= 3:
@@ -213,7 +217,7 @@ class LexicalReranker:
         exact_phrases: list[str] | None = None,
     ) -> float:
         """Calculate weighted BM25 score from pre-tokenized document fields."""
-        if not q_tokens or doc_len == 0:
+        if (not q_tokens and not exact_phrases) or doc_len == 0:
             return 0.0
 
         tf_title: dict[str, int] = {}
@@ -270,7 +274,7 @@ class LexicalReranker:
         if exact_phrases:
             combined_low = f"{title_low}\n{content_low}"
             for phrase in exact_phrases:
-                p_norm = unicodedata.normalize("NFKC", str(phrase)).strip().lower()
+                p_norm = unicodedata.normalize("NFKC", phrase).strip().lower()
                 if p_norm and p_norm in combined_low:
                     score += self.config.exact_phrase_bonus
 
@@ -336,22 +340,22 @@ class LexicalReranker:
         exact_phrases: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Compute lexical scores for all items and update score_components."""
-        if not items or not query.strip():
+        if not items or (not query.strip() and not exact_phrases):
             return items
 
         q_tokens = set(self.tokenizer.tokenize(query))
         num_docs = len(items)
 
-        # Pre-compute document tokens and lengths
+        # Pre-compute document tokens and lengths (field-capped for predictable CPU cost)
         doc_data: list[tuple[list[str], list[str], list[str], list[str], float]] = []
         df_map: dict[str, int] = {qt: 0 for qt in q_tokens}
 
         total_doc_len = 0.0
         for item in items:
-            t_toks = self.tokenizer.tokenize(str(item.get("title") or ""))
-            h_toks = self.tokenizer.tokenize(self._join_headings(item.get("headings")))
-            u_toks = self._extract_url_tokens(str(item.get("url") or ""))
-            c_toks = self.tokenizer.tokenize(str(item.get("content") or item.get("snippet") or ""))
+            t_toks = self.tokenizer.tokenize(str(item.get("title") or "")[:2000])
+            h_toks = self.tokenizer.tokenize(self._join_headings(item.get("headings"))[:4000])
+            u_toks = self._extract_url_tokens(str(item.get("url") or "")[:2000])
+            c_toks = self.tokenizer.tokenize(str(item.get("content") or item.get("snippet") or "")[:20000])
 
             w_len = (
                 len(t_toks) * self.config.title_weight

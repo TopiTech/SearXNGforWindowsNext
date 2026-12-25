@@ -21,16 +21,18 @@ import math
 import os
 import re
 import threading
+import time
 import unicodedata
-import urllib.error
+import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from cross_encoder_rerank import CrossEncoderConfig, CrossEncoderReranker
 from cross_encoder_rerank import config_from_env as cross_encoder_env_config
 from lexical_rerank import MultilingualTokenizer
 from rank_fusion import ScoreComponents
+from searxng_client import _safe_urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -160,9 +162,9 @@ class SemanticConfig:
     enable_fastembed: bool = False
     embed_model: str = "intfloat/multilingual-e5-small"
     embed_base_url: str = ""
-    embed_api_key: str = ""
+    embed_api_key: str = field(default="", repr=False)
     rerank_base_url: str = ""
-    rerank_api_key: str = ""
+    rerank_api_key: str = field(default="", repr=False)
     rerank_model: str = ""
     mmr_lambda: float = 0.78
     timeout_sec: float = 4.0
@@ -192,27 +194,61 @@ class SemanticReranker:
         self.config = config or semantic_config_from_env()
         self.cross_encoder = cross_encoder or CrossEncoderReranker(cross_encoder_env_config())
         self._embedder: Any = None
-        self._embed_attempted: bool = False
+        self._embed_missing: bool = False
+        self._embed_next_retry_at: float = 0.0
         self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+
+    def _effective_timeout(self) -> float:
+        raw = self.config.timeout_sec
+        if isinstance(raw, bool):
+            return 4.0
+        try:
+            val = float(raw)
+        except TypeError, ValueError, OverflowError:
+            return 4.0
+        return max(0.5, min(val, 30.0)) if math.isfinite(val) and val > 0.0 else 4.0
+
+    @staticmethod
+    def _append_api_path(base_url: str, path_suffix: str, existing_suffixes: tuple[str, ...]) -> str | None:
+        try:
+            parts = urllib.parse.urlsplit(base_url)
+        except ValueError:
+            return None
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+            return None
+        path = parts.path.rstrip("/")
+        if not path.endswith(existing_suffixes):
+            path = f"{path}{path_suffix}"
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
 
     def _ensure_fastembed(self) -> Any:
-        if not self.config.enable_fastembed:
+        if not self.config.enable_fastembed or self._embed_missing:
             return None
-        if self._embed_attempted:
+        if self._embedder is not None:
             return self._embedder
+        if time.monotonic() < self._embed_next_retry_at:
+            return None
         with self._lock:
-            if self._embed_attempted:
+            if self._embed_missing:
+                return None
+            if self._embedder is not None:
                 return self._embedder
+            if time.monotonic() < self._embed_next_retry_at:
+                return None
             try:
                 fe = importlib.import_module("fastembed")
                 self._embedder = fe.TextEmbedding(model_name=self.config.embed_model)
                 return self._embedder
+            except ImportError as exc:
+                logger.debug("fastembed not installed (%s); using built-in semantic scorer.", exc)
+                self._embed_missing = True
+                return None
             except Exception as exc:  # noqa: BLE001
-                logger.debug("fastembed TextEmbedding unavailable (%s); using built-in semantic scorer.", exc)
+                logger.debug("fastembed TextEmbedding unavailable (%s); backing off.", exc)
+                self._embed_next_retry_at = time.monotonic() + 60.0
                 self._embedder = None
                 return None
-            finally:
-                self._embed_attempted = True
 
     @staticmethod
     def _coerce_embedding_rows(rows: list[object], expected: int) -> list[list[float]] | None:
@@ -253,10 +289,9 @@ class SemanticReranker:
         base = self.config.embed_base_url
         if not base or not texts:
             return None
-        if not base.startswith(("http://", "https://")):
+        url = self._append_api_path(base, "/embeddings", ("/embeddings", "/embed"))
+        if not url:
             return None
-
-        url = base if base.endswith(("/embeddings", "/embed")) else f"{base}/embeddings"
         body = json.dumps({"input": texts, "model": self.config.embed_model}).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if self.config.embed_api_key:
@@ -264,9 +299,9 @@ class SemanticReranker:
 
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout_sec) as resp:
+            with _safe_urlopen(req, timeout=self._effective_timeout(), allow_redirects=False) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
-        except OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError:
+        except OSError, http.client.HTTPException, json.JSONDecodeError, ValueError:
             return None
 
         # The response body is untrusted: a provider error object can carry
@@ -284,12 +319,14 @@ class SemanticReranker:
                 return parsed
         return None
 
-    def _http_rerank(self, query: str, texts: list[str]) -> list[float] | None:
+    def _http_rerank(self, query: str, texts: list[str]) -> list[float | None] | None:
         """Query optional BYO Jina/Cohere-compatible /rerank endpoint."""
         base = self.config.rerank_base_url
-        if not base or not texts or not base.startswith(("http://", "https://")):
+        if not base or not texts:
             return None
-        url = base if base.endswith("/rerank") else f"{base}/rerank"
+        url = self._append_api_path(base, "/rerank", ("/rerank",))
+        if not url:
+            return None
         payload: dict[str, Any] = {"query": query, "documents": texts, "top_n": len(texts)}
         if self.config.rerank_model:
             payload["model"] = self.config.rerank_model
@@ -299,15 +336,15 @@ class SemanticReranker:
 
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout_sec) as resp:
+            with _safe_urlopen(req, timeout=self._effective_timeout(), allow_redirects=False) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
-        except OSError, urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, ValueError:
+        except OSError, http.client.HTTPException, json.JSONDecodeError, ValueError:
             return None
 
         results = data.get("results") if isinstance(data, dict) else None
         if not isinstance(results, list):
             return None
-        scores = [0.0] * len(texts)
+        scores: list[float | None] = [None] * len(texts)
         matched_any = False
         for row in results:
             if not isinstance(row, dict):
@@ -332,7 +369,7 @@ class SemanticReranker:
             return 0.0
         return max(0.0, min(1.0, dot / (na * nb)))
 
-    def score_texts(self, query: str, texts: list[str]) -> list[float]:
+    def score_texts(self, query: str, texts: list[str], *, skip_cross_encoder: bool = False) -> list[float]:
         """Compute normalized [0.0, 1.0] hybrid semantic relevance scores for ``texts``."""
         if not texts or not query.strip():
             return [0.0] * len(texts)
@@ -367,7 +404,8 @@ class SemanticReranker:
                 is_e5 = "e5" in self.config.embed_model.lower()
                 q_str = f"query: {query}" if is_e5 else query
                 d_strs = [f"passage: {t[:1200]}" if is_e5 else t[:1200] for t in texts]
-                vecs = [list(v) for v in embedder.embed([q_str] + d_strs)]
+                with self._infer_lock:
+                    vecs = [list(v) for v in embedder.embed([q_str] + d_strs)]
                 if len(vecs) == len(texts) + 1:
                     q_emb = vecs[0]
                     neural_scores = [self._dense_cosine(q_emb, dv) for dv in vecs[1:]]
@@ -379,33 +417,46 @@ class SemanticReranker:
                 neural_scores = [self._dense_cosine(q_emb, dv) for dv in vecs[1:]]
 
         # 3. Optional neural Cross-Encoder / HTTP Reranker
-        rerank_scores: list[float] | None = None
+        rerank_scores: list[float | None] | None = None
         if self.config.rerank_base_url:
             rerank_scores = self._http_rerank(query, [t[:1500] for t in texts])
-        if rerank_scores is None and self.cross_encoder.is_available():
-            rerank_scores = self.cross_encoder.score_texts(query, [t[:1500] for t in texts])
+        if rerank_scores is None and not skip_cross_encoder and self.cross_encoder.is_available():
+            ce_out = self.cross_encoder.score_texts(query, [t[:1500] for t in texts])
+            if ce_out is not None:
+                rerank_scores = list(ce_out)
 
         if rerank_scores is not None:
-            # Sigmoid-normalize logits into (0, 1)
-            norm_rr = [1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, s)))) for s in rerank_scores]
-            if neural_scores is not None:
-                return [
-                    round(0.55 * r + 0.25 * n + 0.20 * b, 4)
-                    for r, n, b in zip(norm_rr, neural_scores, builtin_scores, strict=True)
-                ]
-            return [round(0.65 * r + 0.35 * b, 4) for r, b in zip(norm_rr, builtin_scores, strict=True)]
+            present = [s for s in rerank_scores if s is not None]
+            # Already-calibrated probabilities in [0, 1] (e.g. Jina/Cohere APIs) must not
+            # be passed through sigmoid (which would floor 0.0 to 0.50).
+            already_prob = bool(present) and all(0.0 <= s <= 1.0 for s in present)
+            out_scores: list[float] = []
+            for idx, r_val in enumerate(rerank_scores):
+                b = builtin_scores[idx]
+                n = neural_scores[idx] if neural_scores is not None else None
+                if r_val is None:
+                    out_scores.append(round(0.65 * n + 0.35 * b, 4) if n is not None else round(b, 4))
+                    continue
+                norm_r = r_val if already_prob else 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, r_val))))
+                if n is not None:
+                    out_scores.append(round(0.55 * norm_r + 0.25 * n + 0.20 * b, 4))
+                else:
+                    out_scores.append(round(0.65 * norm_r + 0.35 * b, 4))
+            return out_scores
 
         if neural_scores is not None:
             return [round(0.65 * n + 0.35 * b, 4) for n, b in zip(neural_scores, builtin_scores, strict=True)]
 
         return [round(b, 4) for b in builtin_scores]
 
-    def score_candidates(self, query: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def score_candidates(
+        self, query: str, items: list[dict[str, Any]], *, skip_cross_encoder: bool = False
+    ) -> list[dict[str, Any]]:
         """Score pre-scrape candidate items (title + snippet) and update ScoreComponents."""
         if not items or not query.strip():
             return items
         texts = [f"{it.get('title') or ''} {it.get('content') or it.get('snippet') or ''}" for it in items]
-        scores = self.score_texts(query, texts)
+        scores = self.score_texts(query, texts, skip_cross_encoder=skip_cross_encoder)
         for item, sc in zip(items, scores, strict=True):
             item["semantic_score"] = sc
             comps = item.get("score_components")
@@ -433,8 +484,17 @@ def apply_mmr_diversity(
     if len(items) <= 1:
         return list(items[:limit])
 
-    lam = max(0.0, min(1.0, float(lambda_param)))
-    raw_scores = [float(score_getter(it) or 0.0) for it in items]
+    def _safe_float(raw: Any, default: float = 0.0) -> float:
+        if isinstance(raw, bool) or raw is None:
+            return default
+        try:
+            f = float(raw)
+        except TypeError, ValueError, OverflowError:
+            return default
+        return f if math.isfinite(f) else default
+
+    lam = max(0.0, min(1.0, _safe_float(lambda_param, 0.78)))
+    raw_scores = [_safe_float(score_getter(it), 0.0) for it in items]
     max_s = max(raw_scores) if raw_scores else 1.0
     min_s = min(raw_scores) if raw_scores else 0.0
     if max_s > 0.0 and min_s >= 0.0:

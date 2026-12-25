@@ -61,7 +61,7 @@ Every request operates under an explicit computational and concurrency budget. N
 
 ## 3. Structured Response Schema (`schema_version: "1.0"`)
 
-The GenAI retrieval response format is available via `format=json_ai`, `format=evidence_json`, or the dedicated `/api/retrieval` endpoint.
+The GenAI retrieval response format is served by the dedicated `/api/retrieval` endpoint (and `/deep_search` for RAG-ready Markdown/prompt output). Use `/search?format=json_lite` for compact search results.
 
 ```json
 {
@@ -166,7 +166,7 @@ Retrieved text and HTML are inspected by `SecurityScanner`.
 
 ### 6.1 HTTP API
 
-#### Endpoint: `/api/retrieval` (or `/search?format=json_ai`)
+#### Endpoint: `/api/retrieval`
 
 ```bash
 # Balanced Retrieval (Default)

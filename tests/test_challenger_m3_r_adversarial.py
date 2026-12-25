@@ -203,16 +203,26 @@ class TestWCAGContrastOracle(unittest.TestCase):
         darker = min(l1, l2)
         return (lighter + 0.05) / (darker + 0.05)
 
+    def _extract_theme_vars(self, block_selector: str) -> dict[str, str]:
+        styles_path = os.path.join(REPO_ROOT, "tools", "webui", "styles.css")
+        with open(styles_path, encoding="utf-8") as fh:
+            css = fh.read()
+        pattern = re.compile(re.escape(block_selector) + r"\s*\{([^}]*)\}", re.DOTALL)
+        m = pattern.search(css)
+        self.assertIsNotNone(m, f"Missing CSS block for {block_selector}")
+        return {k: v.strip() for k, v in re.findall(r"(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,8})\s*;", m.group(1))}
+
     def test_amber_contrast_against_all_light_surfaces(self) -> None:
-        """Verify #b45309 achieves >= 4.5:1 against white and all theme backgrounds."""
-        amber_new = "#b45309"
+        """Verify live light-theme --amber token in styles.css achieves >= 4.5:1 against live surfaces."""
+        vars_map = self._extract_theme_vars('[data-theme="light"]')
+        amber_new = vars_map["--amber"]
         amber_old = "#d97706"
 
         surfaces = {
             "pure_white": "#ffffff",
-            "bg_base": "#f8fafc",
-            "bg_surface": "#ffffff",
-            "bg_elevated": "#f1f5f9",
+            "bg_base": vars_map["--bg-base"],
+            "bg_surface": vars_map["--bg-surface"],
+            "bg_elevated": vars_map["--bg-elevated"],
         }
 
         for name, bg in surfaces.items():
@@ -220,14 +230,11 @@ class TestWCAGContrastOracle(unittest.TestCase):
                 cr_new = self.contrast_ratio(amber_new, bg)
                 cr_old = self.contrast_ratio(amber_old, bg)
 
-                # The new amber color MUST be >= 4.5:1
                 self.assertGreaterEqual(
                     cr_new,
                     4.5,
-                    f"New amber #b45309 failed WCAG AA on {name} ({bg}): {cr_new:.2f}:1",
+                    f"Live light --amber {amber_new} failed WCAG AA on {name} ({bg}): {cr_new:.2f}:1",
                 )
-
-                # The old amber color MUST fail (< 4.5:1)
                 self.assertLess(
                     cr_old,
                     4.5,
@@ -235,12 +242,13 @@ class TestWCAGContrastOracle(unittest.TestCase):
                 )
 
     def test_dark_mode_amber_preserves_contrast(self) -> None:
-        """Verify dark mode amber #f59e0b contrast on dark surfaces."""
-        dark_amber = "#f59e0b"
+        """Verify live dark-theme --amber token in styles.css achieves >= 4.5:1 on live dark surfaces."""
+        vars_map = self._extract_theme_vars(':root, [data-theme="dark"]')
+        dark_amber = vars_map["--amber"]
         dark_surfaces = {
-            "dark_base": "#0b0f19",
-            "dark_surface": "#111827",
-            "dark_elevated": "#1e293b",
+            "dark_base": vars_map["--bg-base"],
+            "dark_surface": vars_map["--bg-surface"],
+            "dark_elevated": vars_map["--bg-elevated"],
         }
         for name, bg in dark_surfaces.items():
             with self.subTest(surface=name):
@@ -248,7 +256,7 @@ class TestWCAGContrastOracle(unittest.TestCase):
                 self.assertGreaterEqual(
                     cr,
                     4.5,
-                    f"Dark amber failed contrast on {name} ({bg}): {cr:.2f}:1",
+                    f"Live dark --amber {dark_amber} failed contrast on {name} ({bg}): {cr:.2f}:1",
                 )
 
 
@@ -267,9 +275,12 @@ class TestResponsiveGridCSSStress(unittest.TestCase):
         self.assertIn("minmax(min(100%, 280px), 1fr)", self.html)
 
     def test_grid_1px_width_sweep_never_overflows(self) -> None:
-        """Adversarial check: sweep widths from 100px to 400px by 1px steps."""
+        """Adversarial check: parse real minmax(min(100%, Npx), 1fr) track from HTML CSS and sweep 100-400px."""
+        m = re.search(r"minmax\(min\(100%,\s*(\d+(?:\.\d+)?)px\),\s*1fr\)", self.html)
+        self.assertIsNotNone(m, "Missing responsive minmax(min(100%, Npx), 1fr) rule in AI_WORKSPACE_HTML")
+        min_track_cfg = float(m.group(1))
         for width in range(100, 401):
-            min_track = min(float(width), 280.0)
+            min_track = min(float(width), min_track_cfg)
             num_cols = max(1, math.floor(float(width) / min_track))
             col_width = float(width) / num_cols
             overflow = max(0.0, min_track - float(width))

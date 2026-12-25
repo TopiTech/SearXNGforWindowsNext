@@ -1,17 +1,18 @@
-﻿# SearXNG for Windows — Multi-Tier Cache & Storage Optimizer
+# SearXNG for Windows — Multi-Tier Cache & Storage Optimizer
 # Safely removes temporary files, caches, unused translation sources, and development assets.
 #
 # Usage:
 #   .\tools\clean-cache.ps1                  # Level 1: Safe cleanup (__pycache__, untracked .po, .map, .tmp)
 #   .\tools\clean-cache.ps1 -Deep            # Level 2: Deep cleanup (+ Babel locale pruning, pip cache)
 #   .\tools\clean-cache.ps1 -GitGc           # Level 3: Compact .git objects database
-#   .\tools\clean-cache.ps1 -UninstallDev    # Level 4: Remove development packages (pyrefly)
+#   .\tools\clean-cache.ps1 -UninstallDev    # Level 4: Remove development packages (pyrefly, ruff)
 
 param(
     [switch]$Deep,
     [switch]$PruneBabel,
     [switch]$GitGc,
-    [switch]$UninstallDev
+    [switch]$UninstallDev,
+    [switch]$ForceUntrackedCheck
 )
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
@@ -28,17 +29,24 @@ $pythonExe = Join-Path $workspaceRoot "python\python.exe"
 # tree.  The tracked set is resolved once so every Remove-FileSafe call can
 # skip it.
 $trackedFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$trackedListAvailable = $false
 if (Get-Command "git" -ErrorAction SilentlyContinue) {
     $trackedRaw = @(& git -c core.quotePath=false -C $workspaceRoot ls-files 2>$null)
     if ($LASTEXITCODE -eq 0) {
+        $trackedListAvailable = $true
         foreach ($relPath in $trackedRaw) {
             if ($relPath) {
                 $trackedFiles.Add([System.IO.Path]::GetFullPath((Join-Path $workspaceRoot $relPath))) | Out-Null
             }
         }
+    } else {
+        Write-Host "[WARN] git ls-files failed (exit $LASTEXITCODE); Stage 2 (.po/.map) deletion will be skipped unless -ForceUntrackedCheck is specified." -ForegroundColor Yellow
     }
+} else {
+    Write-Host "[WARN] git command not found; Stage 2 (.po/.map) deletion will be skipped unless -ForceUntrackedCheck is specified." -ForegroundColor Yellow
 }
 $skippedTrackedCount = 0
+$failedDeleteCount = 0
 
 Write-Host "SearXNG for Windows — Cache & Storage Optimizer" -ForegroundColor Cyan
 Write-Host "================================================" -ForegroundColor Cyan
@@ -70,7 +78,9 @@ function Remove-FileSafe {
                 $script:cleanedFilesCount++
                 return $true
             }
-        } catch {}
+        } catch {
+            $script:failedDeleteCount++
+        }
     }
     return $false
 }
@@ -80,6 +90,13 @@ function Remove-DirectorySafe {
     if (Test-Path -LiteralPath $DirPath) {
         try {
             $items = @(Get-ChildItem -LiteralPath $DirPath -Recurse -File -Force -ErrorAction SilentlyContinue)
+            foreach ($it in $items) {
+                $fullPath = [System.IO.Path]::GetFullPath($it.FullName)
+                if ($script:trackedFiles.Contains($fullPath)) {
+                    $script:skippedTrackedCount++
+                    return $false
+                }
+            }
             $dirBytes = 0L
             foreach ($it in $items) {
                 $dirBytes += $it.Length
@@ -89,7 +106,9 @@ function Remove-DirectorySafe {
             $script:cleanedFilesCount += $items.Count
             $script:cleanedDirsCount++
             return $true
-        } catch {}
+        } catch {
+            $script:failedDeleteCount++
+        }
     }
     return $false
 }
@@ -111,9 +130,10 @@ foreach ($f in $pycFiles) {
     Remove-FileSafe -FilePath $f.FullName
 }
 
-# 1.3 Remove temporary files (.tmp_*)
+# 1.3 Remove stale temporary files (.tmp_* older than 10 minutes to avoid racing active atomic writes)
+$tmpCutoff = (Get-Date).AddMinutes(-10)
 $tmpFiles = Get-ChildItem -LiteralPath $workspaceRoot -Recurse -File -Filter ".tmp_*" -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -notmatch '\\\.git\\' }
+    Where-Object { $_.FullName -notmatch '\\\.git\\' -and $_.LastWriteTime -lt $tmpCutoff }
 foreach ($tmp in $tmpFiles) {
     Remove-FileSafe -FilePath $tmp.FullName
 }
@@ -124,6 +144,9 @@ if (Test-Path -LiteralPath $ruffCache) { Remove-DirectorySafe -DirPath $ruffCach
 
 
 # --- Stage 2: Unused Runtime Assets (PO sources & Source Maps) ---
+if (-not $trackedListAvailable -and -not $ForceUntrackedCheck) {
+    Write-Host "[2/5] Skipping .po/.map cleanup (git tracked-file list unavailable; pass -ForceUntrackedCheck to override)." -ForegroundColor Yellow
+} else {
 Write-Host "[2/5] Cleaning unused translation sources (.po) & source maps (.map)..." -ForegroundColor Yellow
 
 # 2.1 SearXNG translations: Remove .po files (Python gettext only reads compiled .mo at runtime).
@@ -143,6 +166,7 @@ if (Test-Path -LiteralPath $staticDir) {
     foreach ($m in $mapFiles) {
         Remove-FileSafe -FilePath $m.FullName
     }
+}
 }
 
 
@@ -170,15 +194,18 @@ if ($Deep -or $PruneBabel) {
     }
 
     # 3.2 Purge pip download wheel cache
-    if (Test-Path $pythonExe) {
+    if (Test-Path -LiteralPath $pythonExe) {
         Write-Host "      Purging pip local wheel cache..." -ForegroundColor Gray
         & $pythonExe -m pip cache purge --quiet 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "      [WARN] pip cache purge exited with code $LASTEXITCODE." -ForegroundColor Yellow
+        }
     }
 
     # 3.3 Purge patch rollback backups (only with -Deep)
     if ($Deep) {
         $patchBackup = Join-Path $workspaceRoot "python\.patches_backup"
-        if (Test-Path $patchBackup) {
+        if (Test-Path -LiteralPath $patchBackup) {
             Remove-DirectorySafe -DirPath $patchBackup
             Write-Host "      Purged patch rollback backups." -ForegroundColor Gray
         }
@@ -191,16 +218,21 @@ if ($Deep -or $PruneBabel) {
 # --- Stage 4: Dev Tools Trimming (Optional / -UninstallDev) ---
 if ($UninstallDev) {
     Write-Host "[4/5] Removing optional development tools..." -ForegroundColor Yellow
-    if (Test-Path $pythonExe) {
-        Write-Host "      Uninstalling pyrefly..." -ForegroundColor Gray
-        & $pythonExe -m pip uninstall -y pyrefly --quiet 2>$null
-        $pyreflyExe = Join-Path $workspaceRoot "python\Scripts\pyrefly.exe"
-        if (Test-Path $pyreflyExe) {
-            Remove-FileSafe -FilePath $pyreflyExe
+    if (Test-Path -LiteralPath $pythonExe) {
+        Write-Host "      Uninstalling pyrefly and ruff..." -ForegroundColor Gray
+        & $pythonExe -m pip uninstall -y pyrefly ruff --quiet 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "      [WARN] pip uninstall exited with code $LASTEXITCODE." -ForegroundColor Yellow
+        }
+        foreach ($devExeName in @("pyrefly.exe", "ruff.exe")) {
+            $devExe = Join-Path $workspaceRoot ("python\Scripts\" + $devExeName)
+            if (Test-Path -LiteralPath $devExe) {
+                Remove-FileSafe -FilePath $devExe
+            }
         }
     }
 } else {
-    Write-Host "[4/5] Skipping dev tools trimming (run with -UninstallDev to uninstall pyrefly)." -ForegroundColor Gray
+    Write-Host "[4/5] Skipping dev tools trimming (run with -UninstallDev to uninstall pyrefly and ruff)." -ForegroundColor Gray
 }
 
 
@@ -229,6 +261,9 @@ Write-Host "================================================" -ForegroundColor G
 Write-Host "Cleaned directories : $cleanedDirsCount" -ForegroundColor Green
 Write-Host "Cleaned files       : $cleanedFilesCount" -ForegroundColor Green
 Write-Host "Preserved (tracked) : $skippedTrackedCount" -ForegroundColor Gray
+if ($failedDeleteCount -gt 0) {
+    Write-Host "Failed deletions    : $failedDeleteCount" -ForegroundColor Yellow
+}
 Write-Host "Freed disk space    : $freedMB MB" -ForegroundColor Green
 Write-Host ""
 Write-Host "Runtime will automatically regenerate required bytecode on-demand." -ForegroundColor Cyan

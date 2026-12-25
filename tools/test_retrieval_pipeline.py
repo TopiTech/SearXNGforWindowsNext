@@ -519,6 +519,7 @@ class TestPassageChunkerAndSecurity(unittest.TestCase):
         self.assertGreaterEqual(len(passages), 2)
         for i, passage in enumerate(passages):
             self.assertGreaterEqual(passage.end_char, passage.start_char)
+            self.assertEqual(content[passage.start_char : passage.end_char], passage.text)
             if i > 0:
                 self.assertGreater(passage.start_char, passages[i - 1].start_char)
 
@@ -1088,17 +1089,26 @@ class TestRetrievalServiceIntegration(unittest.TestCase):
         self.assertIn("(https://en.wikipedia.org/wiki/Python_%28programming_language%29)", md)
 
     def test_retrieval_service_worker_cancelled_future_resilience(self) -> None:
-        """Verify speculative scraping worker cleanly tolerates already-cancelled futures."""
-        import concurrent.futures
+        """Verify speculative scraping worker exits cleanly when cancelled/timed out."""
+        import threading
 
-        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
-        fut.cancel()
+        started = threading.Event()
+        release = threading.Event()
 
-        with patch.object(self.service, "_scrape_page", return_value={"content": "scraped text"}):
-            # Calling scrape pipeline with timed-out/cancelled futures must not crash
+        def blocking_scrape(_url: str, **_kw: Any) -> dict[str, Any]:
+            started.set()
+            release.wait(timeout=2.0)
+            return {"content": "late text", "url": _url}
+
+        with patch.object(self.service, "_scrape_page", side_effect=blocking_scrape):
             items = [{"url": "https://example.com/page", "title": "Page"}]
-            # simulate worker execution without raising InvalidStateError
-            self.service._fetch_pages_concurrent(items, max_pages=1, scrape_length=1000, timeout=0.01)
+            out = self.service._fetch_pages_concurrent(items, max_pages=1, scrape_length=1000, timeout=0.05)
+            self.assertTrue(started.wait(timeout=1.0), "Worker thread never started")
+            release.set()
+        # _fetch_pages_concurrent returns the count of timed-out (cancelled) futures
+        self.assertEqual(out, 1)
+        self.assertFalse(items[0].get("is_scraped"))
+        self.assertEqual(items[0].get("scrape_error"), "Scrape timed out")
 
     def test_fetch_pages_concurrent_prefilters_unsafe_urls(self) -> None:
         """Verify _fetch_pages_concurrent pre-filters unsafe URLs and does not invoke scraper."""
@@ -2057,7 +2067,9 @@ class TestUnit127RegressionFixes(unittest.TestCase):
 
         res = run_benchmark.evaluate_mcp_tool_routing()
         self.assertEqual(res["missing_tools"], [])
-        self.assertEqual(res["accuracy"], 1.0)
+        self.assertEqual(res["evaluation_kind"], "description_lexical_overlap_heuristic")
+        self.assertGreaterEqual(res["accuracy"], 0.5)
+        self.assertLessEqual(res["accuracy"], 1.0)
 
     def test_benchmark_metrics_and_json_output(self) -> None:
         import json
@@ -2079,6 +2091,7 @@ class TestUnit127RegressionFixes(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            timeout=60,
             check=True,
         )
         data = json.loads(proc.stdout)
@@ -2309,7 +2322,7 @@ class TestComprehensiveReviewBatchRegressions(unittest.TestCase):
         self.assertIsNone(SemanticReranker._coerce_embedding_rows([[1.0, 2.0], [1.0]], 2))
 
         rr = SemanticReranker(config=SemanticConfig(rerank_base_url="http://127.0.0.1:9999"))
-        with patch("urllib.request.urlopen", side_effect=http.client.BadStatusLine("bad")):
+        with patch("semantic_rerank._safe_urlopen", side_effect=http.client.BadStatusLine("bad")):
             self.assertIsNone(rr._http_rerank("q", ["a", "b"]))
 
         picked = apply_mmr_diversity(

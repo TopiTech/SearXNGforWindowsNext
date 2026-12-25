@@ -59,8 +59,8 @@ All modifications to SearXNG core must be registered as **idempotent, atomic pat
 4. Add unit test coverage in [`tools/test_patches.py`](tools/test_patches.py).
 5. Verify with:
    ```powershell
-   .\python\python.exe tools/test_patches.py
-   .\python\python.exe tools/apply-patches.py --check
+   .\python\python.exe -m unittest discover -s tools -p "test_patches.py"
+   .\python\python.exe tools\apply-patches.py --check
    ```
 For more details, see [docs/WINDOWS_PATCHES.md](docs/WINDOWS_PATCHES.md).
 

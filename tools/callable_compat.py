@@ -53,6 +53,7 @@ def run_daemon_tasks[K, V](
     max_workers: int,
     timeout: float | None,
     thread_prefix: str = "sxng-worker",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[tuple[K, V]], list[tuple[K, Exception]], list[K]]:
     """Run callables concurrently on bounded daemon threads without blocking on timeouts."""
     if not tasks:
@@ -67,14 +68,16 @@ def run_daemon_tasks[K, V](
         except TypeError, ValueError, OverflowError:
             eff_workers = 1
     wait_timeout: float | None = None
+    max_safe_wait = min(threading.TIMEOUT_MAX, 86400.0)
     if timeout is not None and not isinstance(timeout, bool):
         try:
             t_val = float(timeout)
             if math.isfinite(t_val):
-                wait_timeout = max(0.0, t_val)
+                wait_timeout = min(max(0.0, t_val), max_safe_wait)
         except TypeError, ValueError, OverflowError:
             wait_timeout = None
     deadline = None if wait_timeout is None else (time.monotonic() + wait_timeout)
+    local_cancel = cancel_event if cancel_event is not None else threading.Event()
 
     work_queue: queue.SimpleQueue[tuple[Future[V], Callable[[], V]] | None] = queue.SimpleQueue()
     ordered_futures: list[tuple[K, Future[V]]] = []
@@ -93,7 +96,8 @@ def run_daemon_tasks[K, V](
             if item is None:
                 return
             fut, fn = item
-            if fut.cancelled():
+            if fut.cancelled() or local_cancel.is_set():
+                fut.cancel()
                 continue
             if deadline is not None and time.monotonic() >= deadline:
                 fut.cancel()
@@ -118,13 +122,21 @@ def run_daemon_tasks[K, V](
             name=f"{thread_prefix}-{idx}",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except Exception:
+            local_cancel.set()
+            for _, fut in ordered_futures:
+                fut.cancel()
+            raise
 
     remaining_wait = None if deadline is None else max(0.0, deadline - time.monotonic())
     done, not_done = concurrent.futures.wait(
         [fut for _, fut in ordered_futures],
         timeout=remaining_wait,
     )
+    if not_done:
+        local_cancel.set()
 
     completed: list[tuple[K, V]] = []
     errors: list[tuple[K, Exception]] = []

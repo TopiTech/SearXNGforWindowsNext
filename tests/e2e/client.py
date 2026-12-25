@@ -103,6 +103,12 @@ def start_test_server() -> str:
         configured_url = os.environ.get("SEARXNG_BASE_URL", "http://127.0.0.1:8888").rstrip("/")
         if _is_url_healthy(configured_url):
             _RESOLVED_BASE_URL = configured_url
+            if os.environ.get("SEARXNG_RATE_LIMIT", "").strip().lower() not in ("false", "0", "no"):
+                print(
+                    f"[WARN] Reusing live server at {configured_url}. "
+                    "Ensure it was started with SEARXNG_RATE_LIMIT=false to avoid HTTP 429 during E2E runs.",
+                    file=sys.stderr,
+                )
             return _RESOLVED_BASE_URL
 
         # 2. Save original environment and set up test environment for local SearXNG
@@ -180,11 +186,12 @@ class E2EClient:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 20.0,
+        follow_redirects: bool = True,
     ) -> E2EResponse:
         """Execute HTTP GET request."""
         if params:
             sep = "&" if "?" in path else "?"
-            query_str = f"{sep}{urllib.parse.urlencode(params)}"
+            query_str = f"{sep}{urllib.parse.urlencode(params, doseq=True)}"
         else:
             query_str = ""
         full_url = f"{self.base_url}{path}{query_str}"
@@ -197,8 +204,11 @@ class E2EClient:
             req_headers.update(headers)
 
         req = urllib.request.Request(full_url, headers=req_headers)
+        opener = (
+            urllib.request.build_opener() if follow_redirects else urllib.request.build_opener(_NoRedirectHandler())
+        )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 data = resp.read()
                 text = data.decode("utf-8", errors="replace")
                 resp_headers = dict(resp.headers)
@@ -215,8 +225,10 @@ class E2EClient:
         path: str,
         data: dict[str, Any] | None = None,
         json_data: Any | None = None,
+        raw_body: bytes | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 20.0,
+        follow_redirects: bool = True,
     ) -> E2EResponse:
         """Execute HTTP POST request."""
         full_url = f"{self.base_url}{path}"
@@ -229,16 +241,21 @@ class E2EClient:
             req_headers.update(headers)
 
         body_bytes = b""
-        if json_data is not None:
+        if raw_body is not None:
+            body_bytes = raw_body
+        elif json_data is not None:
             body_bytes = json.dumps(json_data).encode("utf-8")
             req_headers["Content-Type"] = "application/json"
         elif data is not None:
-            body_bytes = urllib.parse.urlencode(data).encode("utf-8")
+            body_bytes = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
             req_headers["Content-Type"] = "application/x-www-form-urlencoded"
 
         req = urllib.request.Request(full_url, data=body_bytes, headers=req_headers, method="POST")
+        opener = (
+            urllib.request.build_opener() if follow_redirects else urllib.request.build_opener(_NoRedirectHandler())
+        )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 resp_data = resp.read()
                 text = resp_data.decode("utf-8", errors="replace")
                 resp_headers = dict(resp.headers)
@@ -249,6 +266,13 @@ class E2EClient:
                 text = resp_data.decode("utf-8", errors="replace")
                 resp_headers = dict(exc.headers)
                 return E2EResponse(exc.code, resp_headers, text, resp_data)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable automatic HTTP redirect following so tests can inspect 302/308 responses."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
 
 
 class E2ECLIRunner:
@@ -293,8 +317,11 @@ class E2ECLIRunner:
         return E2ECLIRunner.run_cmd(args)
 
     @staticmethod
-    def run_ensure_secret_key(key_args: list[str] | None = None) -> subprocess.CompletedProcess:
+    def run_ensure_secret_key(
+        key_args: list[str] | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
         """Execute tools/ensure-secret-key.py."""
         script_py = os.path.join(TOOLS_DIR, "ensure-secret-key.py")
         args = [PYTHON_EXE, script_py] + (key_args or [])
-        return E2ECLIRunner.run_cmd(args)
+        return E2ECLIRunner.run_cmd(args, env=env)

@@ -58,8 +58,9 @@ representative at an online or offline event.
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders via GitHub Issues or private security channels.
+Instances of abusive, harassing, or otherwise unacceptable behavior should be
+reported privately to the project maintainers via [GitHub Private Vulnerability / Security Advisories](https://github.com/TopiTech/SearXNGforWindowsNext/security/advisories/new)
+(do NOT post sensitive personal complaints to public GitHub Issues).
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

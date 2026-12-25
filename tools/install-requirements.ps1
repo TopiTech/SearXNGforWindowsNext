@@ -20,7 +20,7 @@ if ($Dev) {
 }
 Write-Host ""
 
-if (-not (Test-Path $pythonExe)) {
+if (-not (Test-Path -LiteralPath $pythonExe)) {
     Write-Host "[ERROR] Embedded Python not found at: $pythonExe" -ForegroundColor Red
     Write-Host ""
     Write-Host "Make sure you have the complete SearXNG for Windows directory with embedded Python." -ForegroundColor Yellow
@@ -41,11 +41,14 @@ try {
     $serverReqs = Join-Path $scriptDir "config\requirements-server.upstream.txt"
     $devReqs = Join-Path $scriptDir "config\requirements-dev.txt"
 
+    if (-not (Test-Path -LiteralPath $mainReqs)) {
+        throw "Main requirements file not found at: $mainReqs"
+    }
     $pipArgs = @("install", "--quiet", "--prefer-binary", "-r", $mainReqs)
-    if (Test-Path $serverReqs) {
+    if (Test-Path -LiteralPath $serverReqs) {
         $pipArgs += @("-r", $serverReqs)
     }
-    if ($Dev -and (Test-Path $devReqs)) {
+    if ($Dev -and (Test-Path -LiteralPath $devReqs)) {
         Write-Host "Including development dependencies ($devReqs)..." -ForegroundColor Yellow
         $pipArgs += @("-r", $devReqs)
     }
@@ -59,6 +62,9 @@ try {
     if ($CleanPipCache) {
         Write-Host "Cleaning pip cache to save disk space..." -ForegroundColor Green
         & $pythonExe -m pip cache purge --quiet
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[WARN] pip cache purge exited with code $LASTEXITCODE" -ForegroundColor Yellow
+        }
     }
 
     Write-Host ""

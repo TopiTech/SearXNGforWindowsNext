@@ -86,19 +86,24 @@ def set_file_permissions(path: str) -> None:
             except ImportError, KeyError, OSError:
                 username = None
         if username:
+            domain = (os.environ.get("USERDOMAIN") or "").strip()
+            principal = f"{domain}\\{username}" if domain and "\\" not in username else username
             try:
                 result = subprocess.run(
-                    ["icacls", path, "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+                    ["icacls", path, "/inheritance:r", "/grant:r", f"{principal}:(R,W)"],
                     check=False,
                     capture_output=True,
+                    timeout=10,
                 )
                 if isinstance(result.returncode, int) and result.returncode != 0:
                     print(
                         f"[WARN] icacls exited with status {result.returncode} for {path}",
                         file=sys.stderr,
                     )
-            except subprocess.SubprocessError, OSError:
-                pass
+            except (subprocess.SubprocessError, OSError) as exc:
+                print(f"[WARN] Could not apply icacls permissions to {path}: {exc}", file=sys.stderr)
+        else:
+            print(f"[WARN] Could not determine current user for icacls on {path}", file=sys.stderr)
     else:
         try:
             if hasattr(os, "chmod"):
@@ -223,13 +228,13 @@ def _ensure_settings_file() -> None:
     target_dir = os.path.dirname(os.path.abspath(SETTINGS_PATH))
     try:
         os.makedirs(target_dir, exist_ok=True)
-        with open(SETTINGS_EXAMPLE_PATH, "r", encoding="utf-8") as src:
+        with open(SETTINGS_EXAMPLE_PATH, "r", encoding="utf-8", newline="") as src:
             content = src.read()
         temp_fd, tmp_settings = tempfile.mkstemp(prefix=".tmp_settings_", dir=target_dir, text=True)
         fd_closed = False
         try:
             try:
-                with open(temp_fd, "w", encoding="utf-8", newline="\n") as dst:
+                with open(temp_fd, "w", encoding="utf-8", newline="") as dst:
                     fd_closed = True
                     dst.write(content)
                     dst.flush()

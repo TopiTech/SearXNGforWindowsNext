@@ -28,6 +28,7 @@ import types
 import unittest
 import urllib.parse
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -145,7 +146,7 @@ class TestWebUITablistRovingTabindex(unittest.TestCase):
     def test_nav_tabs_markup_roving_tabindex(self) -> None:
         html = webui_next.AI_WORKSPACE_HTML
         nav_tablist_match = re.search(
-            r'<nav[^>]*class=["\'][^"\']*nav-tabs[^"\']*["\'][^>]*role=["\']tablist["\'][^>]*>(.*?)</nav>',
+            r'<nav[^>]*>\s*<div[^>]*class=["\'][^"\']*nav-tabs[^"\']*["\'][^>]*role=["\']tablist["\'][^>]*>(.*?)</div>\s*</nav>',
             html,
             re.DOTALL,
         )
@@ -408,7 +409,8 @@ class TestWebUIColorContrast(unittest.TestCase):
         assert amber_match is not None
         amber_hex = amber_match.group(1).lower()
 
-        self.assertEqual(amber_hex, "#b45309", f"Expected #b45309, got {amber_hex}")
+        self.assertEqual(amber_hex, "#92400e", f"Expected #92400e, got {amber_hex}")
+        self.assertGreaterEqual(self._contrast_ratio(amber_hex, "#ffffff"), 4.5)
 
     def test_amber_contrast_ratio_against_white(self) -> None:
         amber_new = "#b45309"
@@ -776,8 +778,8 @@ class TestWebUIMarkdownPreview(unittest.TestCase):
         html = webui_next.AI_WORKSPACE_HTML
         # Double-backslash bracket escaping regression
         self.assertIn(r"split('[').join('\\[').split(']').join('\\]')", html)
-        # Markdown link sanitization routing through safeHttpUrl
-        self.assertIn(r"safeHttpUrl(rawUrl.replace(/&amp;/g, '&'))", html)
+        # Markdown link sanitization routing through safeHttpUrl (stripping HTML-escaped quotes first)
+        self.assertIn(r"safeHttpUrl(strippedRaw.replace(/&amp;/g, '&'))", html)
 
     def test_markdown_preview_code_block_tokenization_and_list_grouping(self) -> None:
         """Verify code blocks and inline code are protected by placeholders and list items are grouped."""
@@ -805,6 +807,8 @@ class TestWebUIRouteParameterForwarding(unittest.TestCase):
     """Test query and payload parameter forwarding (base_url, timeout) in API routes."""
 
     def setUp(self) -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
         self.app = Flask(__name__)
         webui_next.register_next_webui(self.app, None)
         self.client = self.app.test_client()
@@ -986,7 +990,8 @@ class TestWebUIRouteParameterForwarding(unittest.TestCase):
         ``error_code``; the route must map those to 422 and reserve 400 for
         ``error_code='blocked'`` / specific SSRF phrasing.
         """
-        webui_next._RATE_BUCKETS.clear()
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
         upstream_400 = "Fetch failed: Client error '400 Bad Request' for url 'https://example.com/'"
 
         # Explicit machine-readable fetch failure from the in-process scraper.
@@ -1015,7 +1020,8 @@ class TestWebUIRouteParameterForwarding(unittest.TestCase):
 
     def test_scrape_analyze_genuine_block_still_returns_400(self) -> None:
         """SSRF blocks (explicit code or specific phrasing) still map to HTTP 400."""
-        webui_next._RATE_BUCKETS.clear()
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
 
         with patch.object(
             webui_next,
@@ -1091,8 +1097,9 @@ class TestWebUIRateLimiting(unittest.TestCase):
 
     def tearDown(self) -> None:
         webui_next._RATE_LIMITED_PATHS = self._original_paths
-        webui_next._RATE_BUCKETS.clear()
-        webui_next._RATE_BUCKETS.update(self._original_buckets)
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
+            webui_next._RATE_BUCKETS.update(self._original_buckets)
 
     def test_rate_limited_paths_cover_expensive_routes(self) -> None:
         self.assertIn(
@@ -1239,8 +1246,8 @@ class TestWebUIMarkdownAndSanitization(unittest.TestCase):
     def test_render_simple_markdown_preserves_dollar_signs_in_bundle(self) -> None:
         """Verify renderSimpleMarkdown uses function replacement to prevent $ pattern substitution."""
         html = webui_next.AI_WORKSPACE_HTML
-        self.assertIn("function () { return codeBlocks[k]; }", html)
-        self.assertIn("function () { return inlineCodes[j]; }", html)
+        self.assertIn(r"fullHtml.replace(/\u0001@@CODE_BLOCK_(\d+)@@\u0001/g, function (m, idx)", html)
+        self.assertIn(r"fullHtml.replace(/\u0002@@INLINE_CODE_(\d+)@@\u0002/g, function (m, idx)", html)
 
     def test_safe_image_url_patterns_in_bundle(self) -> None:
         """Verify safeImageUrl helper handles raster data:image and rejects insecure schemes including SVG."""
@@ -1260,77 +1267,35 @@ class TestWebUIMarkdownAndSanitization(unittest.TestCase):
         if not node_bin:
             self.skipTest("node runtime not found in PATH")
 
-        js_code = """
-        function escapeHtml(s) {
-          return String(s == null ? '' : s)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#039;');
-        }
-        function safeHttpUrl(s) {
-          if (!s) return '#';
-          if (!/^https?:\\/\\//i.test(s)) return '#';
-          try {
-            var parsed = new URL(s);
-            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-              return parsed.href;
-            }
-          } catch (e) {}
-          return '#';
-        }
-        function safeImageUrl(url) {
-          var s = String(url == null ? '' : url).trim();
-          if (!s) return '';
-          if (/^data:image\\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(s)) {
-            return s;
-          }
-          var http = safeHttpUrl(s);
-          return (http === '#') ? '' : http;
-        }
-        function renderSimpleMarkdown(md) {
-          if (!md) return '<p style="color:var(--text-muted);">(empty)</p>';
-          var text = escapeHtml(md).replace(/\\r\\n/g, '\\n');
-          var codeBlocks = [];
-          text = text.replace(/```([a-zA-Z0-9_-]*)\\n([\\s\\S]*?)```/g, function (_, lang, code) {
-            var token = '@@CODE_BLOCK_' + codeBlocks.length + '@@';
-            codeBlocks.push('<pre><code class="lang-' + lang + '">' + code + '</code></pre>');
-            return '\\n\\n' + token + '\\n\\n';
-          });
-          var inlineCodes = [];
-          text = text.replace(/`([^`]+)`/g, function (_, code) {
-            var token = '@@INLINE_CODE_' + inlineCodes.length + '@@';
-            inlineCodes.push('<code>' + code + '</code>');
-            return token;
-          });
-          var rawBlocks = text.split(/\\n{2,}/);
-          var htmlBlocks = [];
-          for (var i = 0; i < rawBlocks.length; i++) {
-            var block = rawBlocks[i].trim();
-            if (!block) continue;
-            if (/^@@CODE_BLOCK_\\d+@@$/.test(block)) {
-              htmlBlocks.push(block);
-              continue;
-            }
-            htmlBlocks.push('<p>' + block.replace(/\\n/g, '<br>') + '</p>');
-          }
-          var fullHtml = htmlBlocks.join('\\n');
-          for (var k = 0; k < codeBlocks.length; k++) {
-            fullHtml = fullHtml.replace('@@CODE_BLOCK_' + k + '@@', function () { return codeBlocks[k]; });
-          }
-          for (var j = 0; j < inlineCodes.length; j++) {
-            fullHtml = fullHtml.replace('@@INLINE_CODE_' + j + '@@', function () { return inlineCodes[j]; });
-          }
-          return fullHtml;
-        }
+        app_js = Path(os.path.join(os.path.dirname(__file__), "webui", "app.js")).read_text(encoding="utf-8")
 
-        const outMd = renderSimpleMarkdown('```bash\\necho $1 $2 $& $$ $price\\n```\\nPrice is `$100` and `$PATH`');
+        def _extract_js_fn(name: str) -> str:
+            start = app_js.find(f"function {name}(")
+            self.assertGreaterEqual(start, 0, f"Could not find function {name} in app.js")
+            brace = app_js.find("{", start)
+            depth = 0
+            for idx in range(brace, len(app_js)):
+                if app_js[idx] == "{":
+                    depth += 1
+                elif app_js[idx] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return app_js[start : idx + 1]
+            self.fail(f"Unclosed function {name} in app.js")
+            return ""
+
+        js_code = "\n".join(
+            [
+                _extract_js_fn("escapeHtml"),
+                _extract_js_fn("safeHttpUrl"),
+                _extract_js_fn("safeImageUrl"),
+                _extract_js_fn("renderSimpleMarkdown"),
+                r"""
+        const outMd = renderSimpleMarkdown('```bash\necho $1 $2 $& $$ $price\n```\nPrice is `$100` and `$PATH`');
         const imgSafe1 = safeImageUrl('https://example.com/pic.jpg');
         const imgSafe2 = safeImageUrl('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=');
         const imgBad1 = safeImageUrl('javascript:alert(1)');
         const imgBad2 = safeImageUrl('data:text/html;base64,PHNjcmlwdD4=');
-
         console.log(JSON.stringify({
           md: outMd,
           imgSafe1: imgSafe1,
@@ -1338,11 +1303,19 @@ class TestWebUIMarkdownAndSanitization(unittest.TestCase):
           imgBad1: imgBad1,
           imgBad2: imgBad2,
         }));
-        """
+            """,
+            ]
+        )
         # Node writes UTF-8; decode explicitly so the test does not depend on the
         # Windows console code page (cp932 cannot decode UTF-8 multi-byte text).
         proc = subprocess.run(
-            [node_bin, "-e", js_code], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True
+            [node_bin, "-e", js_code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=True,
         )
         data = json.loads(proc.stdout)
         self.assertIn("echo $1 $2 $&amp; $$ $price", data["md"])
@@ -1404,8 +1377,8 @@ class TestWebUIAccessibilityDeepSearchAndKeybindings(unittest.TestCase):
     def test_classic_pagination_next_button_disabled_when_under_limit(self) -> None:
         """Classic search next page button must be disabled only when empty or max pages reached, not on under-limit items."""
         html = webui_next.AI_WORKSPACE_HTML
-        self.assertIn("var isLastPage = !hasItems || (page >= maxPages);", html)
-        self.assertIn("classic-next-btn').disabled = isLastPage", html)
+        self.assertIn("var isLastPage = !hasItems || !hasMore;", html)
+        self.assertIn("nextBtn.disabled = isLastPage;", html)
         self.assertNotIn("classic-next-btn').disabled = (items.length < countVal)", html)
 
     def test_responsive_options_row_reflow_css(self) -> None:
@@ -1480,7 +1453,13 @@ console.log(JSON.stringify({ out1: out1, out2: out2 }));
 """
         )
         proc = subprocess.run(
-            [node_bin, "-e", driver], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True
+            [node_bin, "-e", driver],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=True,
         )
         parsed = json.loads(proc.stdout)
         self.assertEqual(parsed["out1"].count("<a "), 2)
@@ -1506,7 +1485,7 @@ console.log(JSON.stringify({ out1: out1, out2: out2 }));
         """Verify classic-page-indicator displays fraction format 'ページ 1 / 10' and updates dynamically."""
         html = webui_next.AI_WORKSPACE_HTML
         self.assertIn('id="classic-page-indicator" class="pill">ページ 1 / 10</span>', html)
-        self.assertIn("indicator.textContent = 'ページ ' + page + ' / ' + totalPages;", html)
+        self.assertIn("indicator.textContent = hasMore ? ('ページ ' + page + ' (次あり)') : ('ページ ' + page);", html)
         self.assertIn("updateClassicPagination(page, items)", html)
 
     def test_classic_pagination_empty_subsequent_page_retains_prev_button(self) -> None:
@@ -1520,7 +1499,7 @@ console.log(JSON.stringify({ out1: out1, out2: out2 }));
         """Verify btn-save-general-prefs handles HTTP errors and displays error toast on failure."""
         html = webui_next.AI_WORKSPACE_HTML
         self.assertIn("addListener('btn-save-general-prefs'", html)
-        self.assertIn("showToast('一般設定の保存に失敗しました', true);", html)
+        self.assertIn("showToast('一般設定の保存に失敗しました'", html)
         self.assertIn("showToast('一般設定を保存しました');", html)
         self.assertNotIn(
             "}).finally(function () {\n          showToast('一般設定を保存しました');\n        });",
@@ -1581,11 +1560,13 @@ class TestWebUIRefinedBehaviors(unittest.TestCase):
 
     def test_rate_limiter_lru_eviction_under_capacity(self) -> None:
         """When bucket table reaches _RATE_MAX_BUCKETS, oldest buckets are evicted so new clients are served."""
-        orig_max = webui_next._RATE_MAX_BUCKETS
-        orig_buckets = webui_next._RATE_BUCKETS.copy()
+        with webui_next._RATELOCK:
+            orig_max = webui_next._RATE_MAX_BUCKETS
+            orig_buckets = webui_next._RATE_BUCKETS.copy()
         try:
-            webui_next._RATE_MAX_BUCKETS = 3
-            webui_next._RATE_BUCKETS.clear()
+            with webui_next._RATELOCK:
+                webui_next._RATE_MAX_BUCKETS = 3
+                webui_next._RATE_BUCKETS.clear()
 
             # Fill to max capacity
             self.assertTrue(webui_next._rate_limit_check("client-1"))
@@ -1599,8 +1580,9 @@ class TestWebUIRefinedBehaviors(unittest.TestCase):
             self.assertIn("client-4", webui_next._RATE_BUCKETS)
             self.assertNotIn("client-1", webui_next._RATE_BUCKETS)
         finally:
-            webui_next._RATE_MAX_BUCKETS = orig_max
-            webui_next._RATE_BUCKETS = orig_buckets
+            with webui_next._RATELOCK:
+                webui_next._RATE_MAX_BUCKETS = orig_max
+                webui_next._RATE_BUCKETS = orig_buckets
 
     def test_settings_engines_post_calls_save_once(self) -> None:
         """POST /api/settings/engines should call save_engines_settings_data once and apply cookies."""
@@ -1718,28 +1700,19 @@ class TestWebUIRefinedBehaviors(unittest.TestCase):
         client = app.test_client()
 
         payload = {
-            "enabled_engines": ["google", "x\\n- name: injected_engine\\n    disabled: false"],
+            "enabled_engines": ["google", "x\n- name: injected_engine\n    disabled: false"],
             "disabled_engines": ["  ", "a" * 200],
         }
-        with (
-            patch("webui_next.sync_engines_to_settings_file_result") as mock_sync,
-            patch("webui_next.apply_settings_cookies") as mock_apply,
-        ):
+        with patch("webui_next.sync_engines_to_settings_file_result") as mock_sync:
             mock_sync.return_value = webui_next.EngineSyncResult(changed=False, settings_path="settings.yml")
             resp = client.post("/api/settings/engines", json=payload)
             self.assertEqual(resp.status_code, 200)
             saved_call = mock_sync.call_args
             enabled_names = saved_call.args[0] if saved_call.args else saved_call.kwargs.get("enabled_engines", [])
             self.assertEqual(enabled_names, ["google"])
-            cookie_call = mock_apply.call_args
-            cookie_payload = cookie_call.args[1] if cookie_call.args else cookie_call.kwargs.get("payload", {})
-            self.assertEqual(
-                cookie_payload.get("enabled_engines"), payload["enabled_engines"]
-            )  # raw payload for the API response path
-            # The cookie values themselves must only contain validated names.
-            with patch.object(webui_next, "_clean_engine_names", wraps=webui_next._clean_engine_names) as spy:
-                webui_next._clean_engine_names(["ok", "bad\\nname"])
-                spy.assert_called()
+            set_cookies = "\n".join(resp.headers.getlist("Set-Cookie"))
+            self.assertNotIn("injected_engine", set_cookies)
+            self.assertIn("google", set_cookies)
 
     def test_apply_settings_cookies_flags(self) -> None:
         """Settings cookies are set with SameSite=Lax and HttpOnly (CSRF hardening)."""
@@ -1967,14 +1940,10 @@ class TestWebUIRefinedBehaviors(unittest.TestCase):
         client = app.test_client()
 
         resp = client.get("/api/ai_info", headers={"Host": "attacker.example.com"})
-        self.assertEqual(resp.status_code, 200)
-        cfg = json.loads(resp.get_json()["snippets"]["opencode_json"])
-        self.assertEqual(
-            cfg["mcp"]["searxng"]["environment"]["SEARXNG_BASE_URL"],
-            "http://127.0.0.1:8888",
-        )
+        self.assertEqual(resp.status_code, 403)
 
         trusted = client.get("/api/ai_info", headers={"Host": "127.0.0.1:8888"})
+        self.assertEqual(trusted.status_code, 200)
         trusted_cfg = json.loads(trusted.get_json()["snippets"]["opencode_json"])
         self.assertEqual(
             trusted_cfg["mcp"]["searxng"]["environment"]["SEARXNG_BASE_URL"],
@@ -2302,8 +2271,8 @@ class TestSyncEnginesSettingsFile(unittest.TestCase):
         self.assertIn("fetch('/api/settings/engines'", btn_handler)
         self.assertIn(".then(function () {", btn_handler)
         then_block = btn_handler[btn_handler.find(".then(function () {") :]
-        self.assertIn("safeSetStorage('sxng_pref_mode', mode);", then_block)
-        self.assertIn("safeSetStorage('sxng_pref_safesearch', ss);", then_block)
+        self.assertIn("safeSetStorage('sxng_pref_mode', mode)", then_block)
+        self.assertIn("safeSetStorage('sxng_pref_safesearch', ss)", then_block)
 
 
 class TestUnit5RegressionFixes(unittest.TestCase):
@@ -2729,7 +2698,7 @@ class TestReviewBatch4WebUIFixes(unittest.TestCase):
         self.assertIsNotNone(node_bin, "Node.js is required for JS syntax and behavior checks")
         assert node_bin is not None
         app_js_path = os.path.join(os.path.dirname(__file__), "webui", "app.js")
-        subprocess.run([node_bin, "--check", app_js_path], check=True)
+        subprocess.run([node_bin, "--check", app_js_path], timeout=30, check=True)
 
         # Verify SIMPLE_EMBED_JS Hangul tokens and clean escapeMdLink
         self.assertIn(r"\uac00-\ud7af", webui_next.SIMPLE_EMBED_JS)
@@ -2754,6 +2723,7 @@ class TestReviewBatch4WebUIFixes(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=30,
             check=True,
         )
         out1 = json.loads(proc1.stdout)
@@ -2805,6 +2775,7 @@ console.log(JSON.stringify(normalizeSearchResponse(retrievalSample, 'balanced', 
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=30,
             check=True,
         )
         norm_out = json.loads(proc2.stdout)
@@ -2851,6 +2822,7 @@ Promise.all([
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=30,
             check=True,
         )
         err_out = json.loads(proc_err.stdout)
@@ -3090,7 +3062,7 @@ class TestCleanCachePreservesTrackedFiles(unittest.TestCase):
                 fh.write(b"bytecode")
 
             def git(*git_args: str) -> None:
-                subprocess.run([git_bin, *git_args], cwd=tmp, check=True, capture_output=True)
+                subprocess.run([git_bin, *git_args], cwd=tmp, timeout=30, check=True, capture_output=True)
 
             git("init", "-q")
             git("config", "user.email", "test@example.com")
@@ -3458,7 +3430,7 @@ class TestPhase5UiSubpathAndPrivacyFixes(unittest.TestCase):
         esc_start = html.find("function escapeShellDoubleQuoted(str)")
         esc_body = html[esc_start : html.find("function formatMarkdownLink", esc_start)]
         self.assertIn(".replace(/[\\r\\n]+/g, ' ')", esc_body)
-        self.assertIn('[\\\\$"`!]', esc_body)
+        self.assertIn(r'[\\$"`]', esc_body)
 
         pop_start = html.find("window.addEventListener('popstate'")
         pop_slice = html[pop_start : html.find("suppressUrlSync", pop_start)]
@@ -3523,13 +3495,105 @@ class TestComprehensiveReviewWebUIRegressions(unittest.TestCase):
             email.message.Message(),
             io.BytesIO(b'{"error":"Invalid query syntax"}'),
         )
-        with patch("urllib.request.urlopen", side_effect=http_err):
+        with patch("searxng_client._safe_urlopen", side_effect=http_err):
             out = searxng_client._post_local_json("/tavily/search", {"query": ""})
         self.assertIn("Invalid query syntax", out["error"])
 
-        with patch("urllib.request.urlopen", side_effect=http.client.BadStatusLine("broken")):
+        with patch("searxng_client._safe_urlopen", side_effect=http.client.BadStatusLine("broken")):
             out2 = searxng_client._post_local_json("/tavily/search", {"query": "ok"})
         self.assertIn("通信/解析エラー", out2["error"])
+
+
+class TestAutonomousFixCyclePhase56Regressions(unittest.TestCase):
+    """Regression coverage for Phase 5 backend security & Phase 6 frontend/bundler fixes."""
+
+    def setUp(self) -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
+
+    def test_security_headers_and_metrics_api_key_guard(self) -> None:
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        resp = client.get("/ai")
+        self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
+        self.assertIn("frame-ancestors 'none'", resp.headers.get("Content-Security-Policy", ""))
+
+        with patch.dict(os.environ, {"SEARXNG_API_KEY": "secret-k"}, clear=False):
+            self.assertEqual(client.get("/metrics").status_code, 401)
+            self.assertEqual(client.get("/metrics", headers={"X-API-Key": "secret-k"}).status_code, 200)
+
+    def test_settings_engines_non_json_and_write_failure_handling(self) -> None:
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        non_json = client.post("/api/settings/engines", data="not json", content_type="text/plain")
+        self.assertEqual(non_json.status_code, 400)
+
+        with patch("webui_next.sync_engines_to_settings_file_result") as mock_sync:
+            mock_sync.return_value = webui_next.EngineSyncResult(
+                changed=False, settings_path="settings.yml", error="disk full"
+            )
+            err_resp = client.post("/api/settings/engines", json={"disabled_engines": ["google"]})
+            self.assertEqual(err_resp.status_code, 500)
+
+    def test_frontend_modifier_guard_and_scrape_escape_safety(self) -> None:
+        app_js = Path(os.path.join(os.path.dirname(__file__), "webui", "app.js")).read_text(encoding="utf-8")
+        self.assertIn("if (e.ctrlKey || e.metaKey || e.altKey) return;", app_js)
+        self.assertIn("clearContextState()", app_js)
+        self.assertIn("scrape-result-content", app_js)
+
+    def test_post_root_redirects_308_with_form_query_and_persists_default_mode(self) -> None:
+        app = Flask(__name__)
+
+        @app.route("/", methods=["GET", "POST"])
+        def index() -> str:
+            return "legacy"
+
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        r = client.post("/", data={"q": "redirect_test"}, follow_redirects=False)
+        self.assertEqual(r.status_code, 308)
+        loc = r.headers.get("Location", "")
+        self.assertIn("/search", loc)
+        self.assertIn("q=redirect_test", loc)
+
+        resp = Response("ok")
+        webui_next.apply_settings_cookies(resp, {"default_mode": "classic"})
+        self.assertIn("sxng_pref_mode=classic", "\n".join(resp.headers.getlist("Set-Cookie")))
+
+    def test_bundle_py_prevents_placeholder_injection_and_style_breakout(self) -> None:
+        import importlib.util
+
+        bundle_path = os.path.join(os.path.dirname(__file__), "webui", "bundle.py")
+        spec = importlib.util.spec_from_file_location("webui_bundle", bundle_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with self.assertRaises(ValueError):
+            mod.validate_assets("body { color: red; }</style><script>alert(1)</script>", "<div></div>", "var x = 1;")
+
+        orig_read = Path.read_text
+
+        def _fake_read(self_path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            if self_path.name == "styles.css":
+                return "/* {{ JS }} */"
+            if self_path.name == "body.html":
+                return "<p>ok</p>"
+            if self_path.name == "app.js":
+                return "var a = 1;"
+            return orig_read(self_path, encoding=encoding, errors=errors)
+
+        with patch.object(Path, "read_text", _fake_read):
+            out = mod.build_ai_workspace_html()
+        self.assertIn("/* {{ JS }} */", out)
+        self.assertNotIn("/* var a = 1; */", out)
 
 
 if __name__ == "__main__":

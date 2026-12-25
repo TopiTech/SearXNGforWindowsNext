@@ -16,7 +16,10 @@ import json
 import math
 import os
 import sys
+import threading
+import time
 import urllib.parse
+from collections.abc import Callable
 from typing import Any
 
 # Ensure the tools directory is in sys.path so searxng_client can be imported
@@ -177,7 +180,13 @@ CONSOLIDATED_TOOLS_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Optional natural-language focus instructions to rank pages/chunks.",
                 },
                 "max_depth": {"type": "integer", "default": 1, "minimum": 1, "maximum": 3},
-                "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
+                "limit": {
+                    "type": "integer",
+                    "default": 10,
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Max items (crawl: max 30, map: max 100).",
+                },
                 "select_paths": {"type": "array", "items": {"type": "string"}},
                 "exclude_paths": {"type": "array", "items": {"type": "string"}},
                 "allow_external": {"type": "boolean", "default": False},
@@ -615,6 +624,150 @@ def _clean_domain_list(raw: Any) -> list[str] | None:
     return cleaned if cleaned else None
 
 
+def _validate_optional_str_list_arg(arguments: dict[str, Any], key: str) -> tuple[list[str] | None, str | None]:
+    raw = arguments.get(key)
+    if raw is None:
+        return None, None
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        return None, f"Invalid params: '{key}' must be an array of strings"
+    cleaned = [item.strip() for item in raw if item.strip()]
+    return (cleaned or None), None
+
+
+def _build_inprocess_client(
+    search_func: Callable[..., dict[str, Any]] | None,
+    scrape_func: Callable[..., dict[str, Any]] | None,
+    cache: Any = None,
+) -> Any:
+    """Return a thin adapter matching searxng_client API backed by in-process callables."""
+    if search_func is None and scrape_func is None:
+        return searxng_client
+
+    import agentic_search
+    import compat_api
+
+    s_fn = search_func or searxng_client.search
+    sc_fn = scrape_func or searxng_client.scrape
+
+    class _InProcessClient:
+        @staticmethod
+        def search(**kwargs: Any) -> dict[str, Any]:
+            return s_fn(**kwargs)
+
+        @staticmethod
+        def scrape(**kwargs: Any) -> dict[str, Any]:
+            return sc_fn(**kwargs)
+
+        @staticmethod
+        def unified_search(**kwargs: Any) -> dict[str, Any]:
+            return agentic_search.execute_unified_search(search_func=s_fn, scrape_func=sc_fn, **kwargs)
+
+        @staticmethod
+        def search_deep(**kwargs: Any) -> dict[str, Any]:
+            return agentic_search.execute_deep_search(search_func=s_fn, scrape_func=sc_fn, **kwargs)
+
+        @staticmethod
+        def retrieval_search(include_answer: bool = False, **kwargs: Any) -> dict[str, Any]:
+            resp = agentic_search.execute_retrieval_search(
+                search_func=s_fn,
+                scrape_func=sc_fn,
+                cache=cache,
+                **kwargs,
+            )
+            data = resp.to_dict()
+            data["markdown"] = resp.to_markdown()
+            if include_answer and resp.results:
+                import llm_layer
+
+                synth = llm_layer.OptionalLLMLayer().synthesize_answer(
+                    kwargs.get("query", ""), resp.results, depth="basic"
+                )
+                if synth.get("answer"):
+                    data["answer"] = synth["answer"]
+                    data["answer_mode"] = synth.get("answer_mode", "extractive")
+                    data["citations"] = synth.get("citations", [])
+                else:
+                    data["answer_mode"] = synth.get("answer_mode") or "blocked"
+            if not resp.results and resp.warnings:
+                data["error"] = "; ".join(resp.warnings)
+            return data
+
+        @staticmethod
+        def extract_urls(
+            urls: Any,
+            *,
+            output_format: str = "markdown",
+            query: str = "",
+            chunks_per_source: int = 3,
+            max_length: int | None = None,
+            **_: Any,
+        ) -> dict[str, Any]:
+            payload: dict[str, Any] = {
+                "urls": urls,
+                "format": output_format,
+                "query": query,
+                "chunks_per_source": chunks_per_source,
+            }
+            if max_length is not None:
+                payload["max_length"] = max_length
+            body, _status = compat_api.handle_tavily_extract(payload, scrape_func=sc_fn, cache=cache)
+            return body
+
+        @staticmethod
+        def crawl_url(url: str, *, output_format: str = "markdown", **kwargs: Any) -> dict[str, Any]:
+            body, _ = compat_api.handle_tavily_crawl(
+                {"url": url, "format": output_format, **kwargs}, scrape_func=sc_fn, cache=cache
+            )
+            return body
+
+        @staticmethod
+        def map_url(url: str, **kwargs: Any) -> dict[str, Any]:
+            body, _ = compat_api.handle_tavily_map({"url": url, **kwargs}, scrape_func=sc_fn, cache=cache)
+            return body
+
+        @staticmethod
+        def find_similar_urls(
+            url: str,
+            *,
+            num_results: int = 10,
+            exclude_source_domain: bool = True,
+            include_domains: Any = None,
+            exclude_domains: Any = None,
+            category: str = "",
+            **_: Any,
+        ) -> dict[str, Any]:
+            body, _status = compat_api.handle_exa_find_similar(
+                {
+                    "url": url,
+                    "numResults": num_results,
+                    "excludeSourceDomain": exclude_source_domain,
+                    "includeDomains": include_domains,
+                    "excludeDomains": exclude_domains,
+                    "category": category,
+                },
+                search_func=s_fn,
+                scrape_func=sc_fn,
+                cache=cache,
+            )
+            return body
+
+        @staticmethod
+        def research_query(**kwargs: Any) -> dict[str, Any]:
+            body, _ = compat_api.handle_research(kwargs, search_func=s_fn, scrape_func=sc_fn, cache=cache)
+            return body
+
+        @staticmethod
+        def check_health() -> tuple[bool, str]:
+            return True, "In-process SearXNG server active"
+
+        format_markdown = staticmethod(searxng_client.format_markdown)
+        format_search_markdown = staticmethod(searxng_client.format_search_markdown)
+        format_scrape_markdown = staticmethod(searxng_client.format_scrape_markdown)
+        format_deep_search_markdown = staticmethod(searxng_client.format_deep_search_markdown)
+
+    return _InProcessClient
+
+
 def _build_structured_content(data: Any, defaults: dict[str, Any]) -> dict[str, Any]:
     """Sanitize a dict payload for MCP ``structuredContent`` and ensure schema-expected keys exist."""
     raw = _sanitize_json_value(dict(data)) if isinstance(data, dict) else {}
@@ -624,13 +777,31 @@ def _build_structured_content(data: Any, defaults: dict[str, Any]) -> dict[str, 
     return out
 
 
-def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+def handle_tools_call(
+    msg_id: Any,
+    params: dict[str, Any],
+    *,
+    search_func: Callable[..., dict[str, Any]] | None = None,
+    scrape_func: Callable[..., dict[str, Any]] | None = None,
+    cache: Any = None,
+) -> dict[str, Any]:
     """Handle tools/call request by executing the specified SearXNG tool."""
     tool_name = params.get("name")
+    if not isinstance(tool_name, str) or not tool_name:
+        return make_jsonrpc_error(msg_id, -32602, "Invalid params: tool name must be a non-empty string")
     raw_args = params.get("arguments")
     if "arguments" in params and raw_args is not None and not isinstance(raw_args, dict):
         return make_jsonrpc_error(msg_id, -32602, "Invalid params: arguments must be an object")
     arguments: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+
+    client = _build_inprocess_client(search_func, scrape_func, cache)
+
+    # Validate filter array types strictly so malformed strings never widen scope silently.
+    for filter_key in ("include_domains", "exclude_domains", "select_paths", "exclude_paths"):
+        if filter_key in arguments:
+            _, f_err = _validate_optional_str_list_arg(arguments, filter_key)
+            if f_err:
+                return make_jsonrpc_error(msg_id, -32602, f_err)
 
     # Log only the tool name: full arguments can contain sensitive user
     # queries/URLs and stderr is often captured by clients.
@@ -662,6 +833,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         )
 
         if mode == "balanced":
+            max_tokens = _parse_bounded_int(arguments.get("max_tokens", 3000), default=3000, minimum=500, maximum=16000)
             ret_kwargs: dict[str, Any] = {
                 "query": query,
                 "mode": "balanced",
@@ -671,12 +843,13 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
                 "time_range": time_range,
                 "include_domains": include_domains,
                 "exclude_domains": exclude_domains,
+                "max_tokens": max_tokens,
             }
             if page > 1:
                 ret_kwargs["pageno"] = page
-            data = searxng_client.retrieval_search(**ret_kwargs)
+            data = client.retrieval_search(**ret_kwargs)
             is_error = bool(data.get("error"))
-            formatted_text = searxng_client.format_markdown(data)
+            formatted_text = client.format_markdown(data)
         elif use_unified:
             max_tokens = _parse_bounded_int(arguments.get("max_tokens", 3000), default=3000, minimum=500, maximum=16000)
             effective_mode = _resolve_effective_mode(mode, search_depth, query)
@@ -695,9 +868,9 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             }
             if page > 1:
                 uni_kwargs["pageno"] = page
-            data = searxng_client.unified_search(**uni_kwargs)
+            data = client.unified_search(**uni_kwargs)
             is_error = bool(data.get("error"))
-            formatted_text = searxng_client.format_markdown(data)
+            formatted_text = client.format_markdown(data)
         else:
             search_kwargs: dict[str, Any] = {
                 "query": query,
@@ -708,9 +881,9 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             }
             if page > 1:
                 search_kwargs["pageno"] = page
-            data = searxng_client.search(**search_kwargs)
+            data = client.search(**search_kwargs)
             is_error = bool(data.get("error"))
-            formatted_text = searxng_client.format_search_markdown(data)
+            formatted_text = client.format_search_markdown(data)
 
         return {
             "jsonrpc": "2.0",
@@ -749,12 +922,12 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         }
         if page > 1:
             ret_kwargs["pageno"] = page
-        data = searxng_client.retrieval_search(**ret_kwargs)
+        data = client.retrieval_search(**ret_kwargs)
         is_error = bool(data.get("error"))
         if out_format == "json_ai":
             formatted_text = json.dumps(_sanitize_json_value(data), ensure_ascii=False, indent=2, allow_nan=False)
         else:
-            formatted_text = searxng_client.format_markdown(data)
+            formatted_text = client.format_markdown(data)
 
         return {
             "jsonrpc": "2.0",
@@ -771,18 +944,18 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         focus_query = str(arguments.get("query") or "").strip()
 
         if focus_query:
-            data = searxng_client.unified_search(
+            data = client.unified_search(
                 query=url,
                 mode="scrape",
                 focus_query=focus_query,
                 max_scrape_length=max_length,
             )
             is_error = bool(data.get("error"))
-            formatted_text = searxng_client.format_markdown(data)
+            formatted_text = client.format_markdown(data)
         else:
-            data = searxng_client.scrape(url=url, max_length=max_length)
+            data = client.scrape(url=url, max_length=max_length)
             is_error = bool(data.get("error"))
-            formatted_text = searxng_client.format_scrape_markdown(data)
+            formatted_text = client.format_scrape_markdown(data)
 
         return {
             "jsonrpc": "2.0",
@@ -831,9 +1004,9 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             deep_kwargs["engines"] = engines
         if time_range:
             deep_kwargs["time_range"] = time_range
-        data = searxng_client.search_deep(**deep_kwargs)
+        data = client.search_deep(**deep_kwargs)
         is_error = bool(data.get("error"))
-        formatted_text = searxng_client.format_deep_search_markdown(data)
+        formatted_text = client.format_deep_search_markdown(data)
 
         return {
             "jsonrpc": "2.0",
@@ -845,7 +1018,10 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         }
 
     elif tool_name == "web_search":
-        query = str(arguments.get("query") or "")
+        raw_query = arguments.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            return make_jsonrpc_error(msg_id, -32602, "Invalid params: missing required field 'query'")
+        query = raw_query
         w_mode = str(arguments.get("mode") or "balanced").strip().lower()
         count = _parse_bounded_int(_first_present(arguments.get("count"), 5), default=5, minimum=1, maximum=50)
         topic = str(arguments.get("topic") or "").strip()
@@ -886,7 +1062,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
                 res_kwargs["start_date"] = str(start_date)
             if end_date:
                 res_kwargs["end_date"] = str(end_date)
-            data = searxng_client.research_query(**res_kwargs)
+            data = client.research_query(**res_kwargs)
             is_error = bool(data.get("error"))
             structured_research = _build_structured_content(
                 data,
@@ -935,10 +1111,18 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             ret_kwargs["pageno"] = page
         if include_answer:
             ret_kwargs["include_answer"] = True
-        data = searxng_client.retrieval_search(**ret_kwargs)
-        if include_answer and not data.get("error") and not data.get("answer") and data.get("results"):
+        data = client.retrieval_search(**ret_kwargs)
+        # Never re-synthesize over results that retrieval_search already excluded (e.g. prompt injection).
+        if (
+            include_answer
+            and not data.get("error")
+            and not data.get("answer")
+            and data.get("answer_mode") not in ("blocked", "none")
+            and data.get("results")
+        ):
             import llm_layer
             import retrieval_models
+            from passage_chunker import EvidencePassage
 
             def _safe_score(raw_sc: Any) -> float:
                 if isinstance(raw_sc, bool) or raw_sc is None:
@@ -949,17 +1133,35 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
                 except TypeError, ValueError, OverflowError:
                     return 0.0
 
-            r_items = [
-                retrieval_models.RetrievalResultItem(
-                    id=str(r.get("id") or f"src_{idx:02d}"),
-                    url=str(r.get("url") or ""),
-                    title=str(r.get("title") or ""),
-                    snippet=str(r.get("snippet") or r.get("content") or ""),
-                    score=_safe_score(r.get("score")),
+            r_items: list[retrieval_models.RetrievalResultItem] = []
+            for idx, r in enumerate(data.get("results") or [], start=1):
+                if not isinstance(r, dict):
+                    continue
+                ev_list: list[EvidencePassage] = []
+                for ev in r.get("evidence") or []:
+                    if isinstance(ev, dict) and ev.get("text"):
+                        ev_list.append(
+                            EvidencePassage(
+                                id=str(ev.get("id") or ""),
+                                source_id=str(ev.get("source_id") or r.get("id") or f"src_{idx:02d}"),
+                                text=str(ev.get("text") or ""),
+                                heading=str(ev.get("heading") or "General"),
+                                score=_safe_score(ev.get("score")),
+                            )
+                        )
+                raw_flags = r.get("security_flags")
+                sec_flags = [f for f in raw_flags if isinstance(f, str)] if isinstance(raw_flags, list) else []
+                r_items.append(
+                    retrieval_models.RetrievalResultItem(
+                        id=str(r.get("id") or f"src_{idx:02d}"),
+                        url=str(r.get("url") or ""),
+                        title=str(r.get("title") or ""),
+                        snippet=str(r.get("snippet") or r.get("content") or ""),
+                        score=_safe_score(r.get("score")),
+                        evidence=ev_list,
+                        security_flags=sec_flags,
+                    )
                 )
-                for idx, r in enumerate(data.get("results") or [], start=1)
-                if isinstance(r, dict)
-            ]
             if r_items:
                 synth = llm_layer.OptionalLLMLayer().synthesize_answer(query, r_items, depth="basic")
                 if synth.get("answer"):
@@ -971,7 +1173,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             formatted_text = json.dumps(_sanitize_json_value(data), ensure_ascii=False, indent=2, allow_nan=False)
         else:
             ans_prefix = f"**Answer:** {data['answer']}\n\n" if data.get("answer") else ""
-            formatted_text = ans_prefix + searxng_client.format_markdown(data)
+            formatted_text = ans_prefix + client.format_markdown(data)
 
         return {
             "jsonrpc": "2.0",
@@ -1004,7 +1206,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         chunks_per_source = _parse_bounded_int(arguments.get("chunks_per_source", 3), default=3, minimum=1, maximum=8)
 
         if len(url_list) == 1 and not focus_q and fmt == "markdown":
-            single_res = searxng_client.scrape(url=url_list[0], max_length=max_length)
+            single_res = client.scrape(url=url_list[0], max_length=max_length)
             if single_res.get("error"):
                 err_msg = str(single_res.get("error") or "Scrape failed")
                 err_data: dict[str, Any] = {
@@ -1025,7 +1227,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
                 "results": [{"url": url_list[0], "raw_content": single_res.get("content", "")}],
                 "failed_results": [],
             }
-            text_out = searxng_client.format_scrape_markdown(single_res)
+            text_out = client.format_scrape_markdown(single_res)
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -1036,7 +1238,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
                 },
             }
 
-        data = searxng_client.extract_urls(
+        data = client.extract_urls(
             url_list,
             output_format=fmt,
             query=focus_q,
@@ -1069,17 +1271,20 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
 
     elif tool_name == "web_crawl":
         url = str(arguments.get("url") or "").strip()
+        if not url:
+            return make_jsonrpc_error(msg_id, -32602, "Invalid params: missing required field 'url'")
         c_mode = str(arguments.get("mode") or "crawl").strip().lower()
         instructions = str(arguments.get("instructions") or "").strip()
         max_depth = _parse_bounded_int(arguments.get("max_depth", 1), default=1, minimum=1, maximum=3)
-        limit = _parse_bounded_int(arguments.get("limit", 10), default=10, minimum=1, maximum=50)
+        limit_max = 100 if c_mode == "map" else 30
+        limit = _parse_bounded_int(arguments.get("limit", 10), default=10, minimum=1, maximum=limit_max)
         select_paths = _clean_domain_list(arguments.get("select_paths"))
         exclude_paths = _clean_domain_list(arguments.get("exclude_paths"))
         allow_external = _parse_bool(arguments.get("allow_external"), default=False)
         fmt = "text" if str(arguments.get("format") or "markdown").strip().lower() == "text" else "markdown"
 
         if c_mode == "map":
-            data = searxng_client.map_url(
+            data = client.map_url(
                 url,
                 instructions=instructions,
                 max_depth=max_depth,
@@ -1091,7 +1296,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             urls_found = data.get("results") or []
             md_out = f"## Site Map: `{url}` ({len(urls_found)} URLs)\n\n" + "\n".join(f"- {u}" for u in urls_found)
         else:
-            data = searxng_client.crawl_url(
+            data = client.crawl_url(
                 url,
                 instructions=instructions,
                 max_depth=max_depth,
@@ -1124,13 +1329,15 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
 
     elif tool_name == "find_similar":
         url = str(arguments.get("url") or "").strip()
+        if not url:
+            return make_jsonrpc_error(msg_id, -32602, "Invalid params: missing required field 'url'")
         num_results = _parse_bounded_int(arguments.get("num_results", 10), default=10, minimum=1, maximum=50)
         exc_src = _parse_bool(arguments.get("exclude_source_domain"), default=True)
         include_domains = _clean_domain_list(arguments.get("include_domains"))
         exclude_domains = _clean_domain_list(arguments.get("exclude_domains"))
         category = str(arguments.get("category") or "").strip()
 
-        data = searxng_client.find_similar_urls(
+        data = client.find_similar_urls(
             url,
             num_results=num_results,
             exclude_source_domain=exc_src,
@@ -1143,9 +1350,17 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             md_out = f"### Similar Search Error\n\n{data.get('error')}"
         else:
             rows = data.get("results") or []
-            md_out = f"## Similar Pages to `{url}`\n\n" + "\n".join(
-                f"- [{r.get('title') or r.get('url')}]({r.get('url')}) (score: {r.get('score', 0)})" for r in rows
-            )
+            lines = []
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                st, su = searxng_client._escape_markdown_link(
+                    str(r.get("title") or r.get("url") or ""), str(r.get("url") or "")
+                )
+                lines.append(
+                    f"- [{st}]({su}) (score: {r.get('score', 0)})" if su else f"- {st} (score: {r.get('score', 0)})"
+                )
+            md_out = f"## Similar Pages to `{url}`\n\n" + "\n".join(lines)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1157,7 +1372,7 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         }
 
     elif tool_name == "searxng_health":
-        is_healthy, status_msg = searxng_client.check_health()
+        is_healthy, status_msg = client.check_health()
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1168,21 +1383,21 @@ def handle_tools_call(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         }
 
     else:
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "result": {
-                "content": [{"type": "text", "text": f"不明なツール名です: '{tool_name}'"}],
-                "isError": True,
-            },
-        }
+        return make_jsonrpc_error(msg_id, -32602, f"Unknown tool: '{tool_name}'")
 
 
 def _reject_json_constant(const: str) -> Any:
     raise ValueError(f"Non-standard JSON constant not allowed: {const}")
 
 
-def process_message(line: str, *, consolidated: bool | None = None) -> dict[str, Any] | None:
+def process_message(
+    line: str,
+    *,
+    consolidated: bool | None = None,
+    search_func: Callable[..., dict[str, Any]] | None = None,
+    scrape_func: Callable[..., dict[str, Any]] | None = None,
+    cache: Any = None,
+) -> dict[str, Any] | None:
     """Process a single JSON-RPC request/notification line."""
     clean_line = line.strip()
     if not clean_line:
@@ -1200,8 +1415,9 @@ def process_message(line: str, *, consolidated: bool | None = None) -> dict[str,
     msg_id = req.get("id")
     if has_id and not (
         msg_id is None
-        or (isinstance(msg_id, str))
-        or (isinstance(msg_id, (int, float)) and not isinstance(msg_id, bool) and math.isfinite(float(msg_id)))
+        or isinstance(msg_id, str)
+        or (isinstance(msg_id, int) and not isinstance(msg_id, bool))
+        or (isinstance(msg_id, float) and math.isfinite(msg_id))
     ):
         return make_jsonrpc_error(None, -32600, "Invalid Request: id must be a string, number, or null")
 
@@ -1234,7 +1450,13 @@ def process_message(line: str, *, consolidated: bool | None = None) -> dict[str,
         return handle_tools_list(msg_id, params, consolidated=consolidated)
     elif method == "tools/call":
         try:
-            return handle_tools_call(msg_id, params)
+            return handle_tools_call(
+                msg_id,
+                params,
+                search_func=search_func,
+                scrape_func=scrape_func,
+                cache=cache,
+            )
         except Exception as exc:  # noqa: BLE001 - keep stdio loop alive
             log_debug(f"tools/call handler failed: {exc}")
             return make_jsonrpc_error(msg_id, -32603, "Internal error")
@@ -1247,88 +1469,28 @@ def process_message(line: str, *, consolidated: bool | None = None) -> dict[str,
 
 
 _MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+_MAX_HTTP_CONCURRENCY = 32
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_extract_host_port = searxng_client.extract_host_port
 
 
-def _extract_host_port(raw_host: str) -> tuple[str, int | None]:
-    h = (raw_host or "").strip().lower()
-    if not h:
-        return "", None
-    if h.startswith("[") and "]" in h:
-        end = h.index("]")
-        name = h[1:end]
-        rest = h[end + 1 :]
-        if rest.startswith(":") and rest[1:].isdigit():
-            p = int(rest[1:])
-            return (name, p) if 1 <= p <= 65535 else ("", None)
-        return (name, None) if not rest else ("", None)
-    if h.count(":") == 1:
-        name, port_s = h.rsplit(":", 1)
-        if port_s.isdigit():
-            p = int(port_s)
-            return (name, p) if 1 <= p <= 65535 else ("", None)
-        return "", None
-    return h, None
-
-
-def _validate_mcp_http_headers(headers: Any, *, require_json_ct: bool = False) -> tuple[int, str] | None:
+def _validate_mcp_http_headers(
+    headers: Any,
+    *,
+    require_json_ct: bool = False,
+    bind_host: str | None = None,
+    bind_port: int | None = None,
+) -> tuple[int, str] | None:
     """Validate Host, Origin, Sec-Fetch-Site, optional API key, and Content-Type for MCP HTTP."""
-    configured_base = (os.environ.get("SEARXNG_BASE_URL") or "").strip()
-    base_host = ""
-    base_port: int | None = None
-    if configured_base:
-        with contextlib.suppress(ValueError):
-            bp = urllib.parse.urlsplit(configured_base)
-            base_host = (bp.hostname or "").lower()
-            base_scheme = (bp.scheme or "").lower()
-            base_port = bp.port or (443 if base_scheme == "https" else (80 if base_scheme == "http" else None))
-    bind_addr = (os.environ.get("SEARXNG_BIND_ADDRESS") or "").strip().lower().strip("[]")
+    host_err = searxng_client.validate_host_and_origin(headers, bind_host=bind_host, bind_port=bind_port)
+    if host_err is not None:
+        return host_err
 
-    host_hdr = str(headers.get("Host") or "").strip() if headers else ""
-    if not host_hdr:
-        return 403, "Forbidden: Missing Host header"
-    host_name, host_port = _extract_host_port(host_hdr)
-    trusted_hosts = set(_LOOPBACK_HOSTS)
-    if base_host:
-        trusted_hosts.add(base_host)
-    if bind_addr and bind_addr not in ("0.0.0.0", "::"):
-        trusted_hosts.add(bind_addr)
-    if not host_name or host_name not in trusted_hosts:
-        return 403, "Forbidden: Untrusted Host header"
-
-    sec_fetch_site = str(headers.get("Sec-Fetch-Site") or "").strip().lower() if headers else ""
-    if sec_fetch_site == "cross-site":
-        return 403, "Forbidden: Cross-site request rejected"
-
-    origin_hdr = str(headers.get("Origin") or "").strip() if headers else ""
-    if origin_hdr:
-        if origin_hdr.lower() == "null":
-            return 403, "Forbidden: Null Origin rejected"
-        try:
-            o_parsed = urllib.parse.urlsplit(origin_hdr)
-            o_scheme = (o_parsed.scheme or "").lower()
-            o_host = (o_parsed.hostname or "").lower()
-            o_port = o_parsed.port or (443 if o_scheme == "https" else (80 if o_scheme == "http" else None))
-        except ValueError:
-            return 403, "Forbidden: Malformed Origin header"
-        allowed_origin_hosts = set(_LOOPBACK_HOSTS) if (not host_name or host_name in _LOOPBACK_HOSTS) else {host_name}
-        if base_host:
-            allowed_origin_hosts.add(base_host)
-        if o_scheme not in ("http", "https") or o_host not in allowed_origin_hosts:
-            return 403, "Forbidden: Cross-origin request rejected"
-        target_port = host_port if host_port is not None else base_port
-        if target_port is not None and o_port != target_port:
-            return 403, "Forbidden: Cross-origin port rejected"
-
-    try:
-        import compat_api
-
-        if compat_api.get_configured_api_keys():
-            ok_auth, auth_msg = compat_api.verify_api_key(headers)
-            if not ok_auth:
-                return 401, auth_msg
-    except ImportError:
-        pass
+    # Fail closed using stdlib-only auth helpers (zero risk of ImportError disabling auth).
+    if searxng_client.is_api_key_auth_configured() or searxng_client.get_configured_api_keys():
+        ok_auth, auth_msg = searxng_client.verify_api_key(headers)
+        if not ok_auth:
+            return 401, auth_msg
 
     if require_json_ct:
         ctype = str(headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() if headers else ""
@@ -1338,112 +1500,163 @@ def _validate_mcp_http_headers(headers: Any, *, require_json_ct: bool = False) -
     return None
 
 
-def _create_mcp_http_handler(use_consolidated: bool | None) -> type[Any]:
+def _create_mcp_http_handler(
+    use_consolidated: bool | None,
+    *,
+    bind_host: str | None = None,
+    bind_port: int | None = None,
+) -> type[Any]:
     """Build the BaseHTTPRequestHandler subclass for ``--transport http``."""
     from http.server import BaseHTTPRequestHandler
+
+    conn_sem = threading.BoundedSemaphore(_MAX_HTTP_CONCURRENCY)
 
     class _MCPHandler(BaseHTTPRequestHandler):
         timeout = 30.0
 
+        def _safe_write(self, data: bytes) -> None:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.wfile.write(data)
+
         def _send_json_error(self, status_code: int, message: str, rpc_code: int = -32600) -> None:
             out_bytes = json.dumps(
-                make_jsonrpc_error(None, rpc_code, message),
+                _sanitize_json_value(make_jsonrpc_error(None, rpc_code, message)),
                 ensure_ascii=False,
                 allow_nan=False,
             ).encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(out_bytes)))
-            self.end_headers()
-            self.wfile.write(out_bytes)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(out_bytes)))
+                self.end_headers()
+                self.wfile.write(out_bytes)
 
         def do_GET(self) -> None:
-            parsed_path = urllib.parse.urlsplit(self.path)
-            if parsed_path.path.rstrip("/") not in ("/mcp", ""):
-                self.send_response(404)
+            if not conn_sem.acquire(blocking=False):
+                self._send_json_error(503, "Server busy: too many concurrent MCP connections")
+                return
+            try:
+                parsed_path = urllib.parse.urlsplit(self.path)
+                if parsed_path.path.rstrip("/") not in ("/mcp", ""):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                header_err = _validate_mcp_http_headers(
+                    self.headers, require_json_ct=False, bind_host=bind_host, bind_port=bind_port
+                )
+                if header_err is not None:
+                    self._send_json_error(header_err[0], header_err[1])
+                    return
+                qs = urllib.parse.parse_qs(parsed_path.query)
+                req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
+                if req_toolset == "legacy":
+                    req_consolidated_get: bool | None = False
+                elif req_toolset == "consolidated":
+                    req_consolidated_get = True
+                else:
+                    req_consolidated_get = use_consolidated
+                effective_consolidated = _use_consolidated_toolset(req_consolidated_get)
+                out_bytes = json.dumps(
+                    {
+                        "transport": "streamable-http",
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "server": SERVER_NAME,
+                        "toolset": "consolidated" if effective_consolidated else "full",
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(out_bytes)))
                 self.end_headers()
-                return
-            header_err = _validate_mcp_http_headers(self.headers, require_json_ct=False)
-            if header_err is not None:
-                self._send_json_error(header_err[0], header_err[1])
-                return
-            qs = urllib.parse.parse_qs(parsed_path.query)
-            req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
-            if req_toolset == "legacy":
-                req_consolidated_get: bool | None = False
-            elif req_toolset == "consolidated":
-                req_consolidated_get = True
-            else:
-                req_consolidated_get = use_consolidated
-            effective_consolidated = _use_consolidated_toolset(req_consolidated_get)
-            out_bytes = json.dumps(
-                {
-                    "transport": "streamable-http",
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "server": SERVER_NAME,
-                    "toolset": "consolidated" if effective_consolidated else "full",
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(out_bytes)))
-            self.end_headers()
-            self.wfile.write(out_bytes)
+                self._safe_write(out_bytes)
+            finally:
+                conn_sem.release()
 
         def do_POST(self) -> None:
-            parsed_path = urllib.parse.urlsplit(self.path)
-            if parsed_path.path.rstrip("/") not in ("/mcp", ""):
-                self.send_response(404)
-                self.end_headers()
+            if not conn_sem.acquire(blocking=False):
+                self._send_json_error(503, "Server busy: too many concurrent MCP connections")
                 return
+            try:
+                parsed_path = urllib.parse.urlsplit(self.path)
+                if parsed_path.path.rstrip("/") not in ("/mcp", ""):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
 
-            header_err = _validate_mcp_http_headers(self.headers, require_json_ct=True)
-            if header_err is not None:
-                self._send_json_error(header_err[0], header_err[1])
-                return
+                header_err = _validate_mcp_http_headers(
+                    self.headers, require_json_ct=True, bind_host=bind_host, bind_port=bind_port
+                )
+                if header_err is not None:
+                    self._send_json_error(header_err[0], header_err[1])
+                    return
 
-            raw_cl = self.headers.get("Content-Length")
-            if raw_cl is None:
-                length = 0
-            else:
+                if self.headers.get("Transfer-Encoding") is not None:
+                    self._send_json_error(400, "Transfer-Encoding is not supported; send Content-Length")
+                    return
+                cl_values = self.headers.get_all("Content-Length") if hasattr(self.headers, "get_all") else None
+                if cl_values is not None and len(cl_values) > 1:
+                    self._send_json_error(400, "Multiple Content-Length headers rejected")
+                    return
+                raw_cl = cl_values[0] if cl_values else self.headers.get("Content-Length")
+                if raw_cl is None:
+                    length = 0
+                else:
+                    cl_s = raw_cl.strip()
+                    if not (cl_s.isascii() and cl_s.isdigit()):
+                        self._send_json_error(400, "Invalid Content-Length header")
+                        return
+                    length = int(cl_s)
+                    if length > _MAX_HTTP_BODY_BYTES:
+                        self._send_json_error(413, "Request body too large")
+                        return
+
+                raw_chunks: list[bytes] = []
+                read_bytes = 0
+                read_timeout = float(self.timeout) if self.timeout is not None else 30.0
+                deadline = time.monotonic() + read_timeout
+                while read_bytes < length:
+                    if time.monotonic() >= deadline:
+                        self._send_json_error(408, "Request body read timed out")
+                        return
+                    chunk = self.rfile.read(min(65536, length - read_bytes))
+                    if not chunk:
+                        self._send_json_error(400, "Incomplete request body")
+                        return
+                    raw_chunks.append(chunk)
+                    read_bytes += len(chunk)
                 try:
-                    length = int(raw_cl.strip())
-                except ValueError:
-                    self._send_json_error(400, "Invalid Content-Length header")
-                    return
-                if length < 0:
-                    self._send_json_error(400, "Negative Content-Length header")
-                    return
-                if length > _MAX_HTTP_BODY_BYTES:
-                    self._send_json_error(413, "Request body too large")
+                    raw_body = b"".join(raw_chunks).decode("utf-8", errors="strict") if length > 0 else ""
+                except UnicodeDecodeError:
+                    self._send_json_error(400, "Invalid UTF-8 in request body", rpc_code=-32700)
                     return
 
-            raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
-            if not raw_body.strip():
-                self._send_json_error(400, "Empty JSON-RPC body", rpc_code=-32700)
-                return
+                if not raw_body.strip():
+                    self._send_json_error(400, "Empty JSON-RPC body", rpc_code=-32700)
+                    return
 
-            qs = urllib.parse.parse_qs(parsed_path.query)
-            req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
-            if req_toolset == "legacy":
-                req_consolidated: bool | None = False
-            elif req_toolset == "consolidated":
-                req_consolidated = True
-            else:
-                req_consolidated = use_consolidated
+                qs = urllib.parse.parse_qs(parsed_path.query)
+                req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
+                if req_toolset == "legacy":
+                    req_consolidated: bool | None = False
+                elif req_toolset == "consolidated":
+                    req_consolidated = True
+                else:
+                    req_consolidated = use_consolidated
 
-            resp = process_message(raw_body, consolidated=req_consolidated)
-            if resp is None:
-                self.send_response(202)
+                resp = process_message(raw_body, consolidated=req_consolidated)
+                if resp is None:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                out_bytes = json.dumps(_sanitize_json_value(resp), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(out_bytes)))
                 self.end_headers()
-                return
-            out_bytes = json.dumps(_sanitize_json_value(resp), ensure_ascii=False, allow_nan=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(out_bytes)))
-            self.end_headers()
-            self.wfile.write(out_bytes)
+                self._safe_write(out_bytes)
+            finally:
+                conn_sem.release()
 
         def log_message(self, format: str, *log_args: Any) -> None:
             log_debug(format % log_args)
@@ -1464,14 +1677,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--transport", choices=["stdio", "http"], default="stdio", help="MCP transport mode")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8899, help="HTTP port when --transport http")
-    args, _ = parser.parse_known_args(argv)
+    args = parser.parse_args(argv)
+    if not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535")
 
     use_consolidated = True if args.consolidated else None
 
     if args.transport == "http":
         from http.server import ThreadingHTTPServer
 
-        handler_cls = _create_mcp_http_handler(use_consolidated)
+        handler_cls = _create_mcp_http_handler(use_consolidated, bind_host=args.host, bind_port=args.port)
         log_debug(
             f"Starting {SERVER_NAME} v{SERVER_VERSION} (Streamable HTTP on http://{args.host}:{args.port}/mcp)..."
         )
@@ -1479,7 +1694,9 @@ def main(argv: list[str] | None = None) -> None:
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
-            srv.shutdown()
+            pass
+        finally:
+            srv.server_close()
         return
 
     # Ensure Windows stdio uses UTF-8
@@ -1496,7 +1713,15 @@ def main(argv: list[str] | None = None) -> None:
     log_debug(f"Starting {SERVER_NAME} v{SERVER_VERSION} (stdio mode)...")
 
     try:
-        for line in sys.stdin:
+        while True:
+            line = sys.stdin.readline(_MAX_HTTP_BODY_BYTES + 1)
+            if not line:
+                break
+            if len(line) > _MAX_HTTP_BODY_BYTES:
+                send_response(make_jsonrpc_error(None, -32600, "Invalid Request: line exceeds maximum size"))
+                while line and not line.endswith("\n"):
+                    line = sys.stdin.readline(_MAX_HTTP_BODY_BYTES)
+                continue
             resp = process_message(line, consolidated=use_consolidated)
             if resp is not None:
                 send_response(resp)

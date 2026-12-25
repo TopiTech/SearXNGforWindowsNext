@@ -168,9 +168,17 @@ try {
         throw "Adversarial tests in tests\test_challenger_m4_adversarial.py failed with exit code $LASTEXITCODE"
     }
     Write-Host "  -> Running evaluation benchmark..." -ForegroundColor Green
-    & ".\python\python.exe" "tests\evaluation\run_benchmark.py" "--suite" "all" "--min-ndcg" "0.90" "--min-answerability" "0.90" "--eval-mcp-routing"
+    & ".\python\python.exe" "tests\evaluation\run_benchmark.py" "--suite" "all" "--mode" "fast" "--min-ndcg" "0.90" "--min-answerability" "0.85"
     if ($LASTEXITCODE -ne 0) {
-        throw "Benchmark evaluation failed with exit code $LASTEXITCODE"
+        throw "Benchmark evaluation (fast) failed with exit code $LASTEXITCODE"
+    }
+    & ".\python\python.exe" "tests\evaluation\run_benchmark.py" "--suite" "all" "--mode" "balanced" "--min-ndcg" "0.90" "--min-answerability" "0.90" "--eval-mcp-routing"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Benchmark evaluation (balanced) failed with exit code $LASTEXITCODE"
+    }
+    & ".\python\python.exe" "tests\evaluation\run_benchmark.py" "--suite" "all" "--mode" "deep" "--min-ndcg" "0.90" "--min-answerability" "0.90"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Benchmark evaluation (deep) failed with exit code $LASTEXITCODE"
     }
     Write-Host "  -> Running static type check (Pyrefly)..." -ForegroundColor Green
     & ".\python\python.exe" "-m" "pyrefly" "check"

@@ -1,9 +1,10 @@
-﻿[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 $OutputEncoding = [System.Text.UTF8Encoding]::new()
 $ErrorActionPreference = "Stop"
 
 $port = if ($env:SEARXNG_PORT) { $env:SEARXNG_PORT } else { "8888" }
 $base = if ($env:SEARXNG_BASE_URL) { $env:SEARXNG_BASE_URL } else { "http://127.0.0.1:$port" }
+$base = $base.TrimEnd("/")
 $scriptDir = Split-Path -Parent $PSCommandPath
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
 
@@ -150,8 +151,8 @@ try {
     Write-Host "  [OK] Content extracted: $($scrapeGet.content.Length) chars" -ForegroundColor Green
     Write-Host ""
 
-    # Test 7-27: SSRF Protection
-    Write-Host "Test 7-27: SSRF Protection" -ForegroundColor Cyan
+    # Test 7+: SSRF Protection Matrix
+    Write-Host "Test 7+: SSRF Protection" -ForegroundColor Cyan
     Assert-Blocked -Uri "$base/scrape?url=http://127.0.0.1/" -Label "loopback IP (127.0.0.1)"
     Assert-Blocked -Uri "$base/scrape?url=http://localhost/" -Label "bare reserved host (localhost)"
     Assert-Blocked -Uri "$base/scrape?url=http://0.0.0.0/" -Label "unspecified address (0.0.0.0)"

@@ -450,13 +450,21 @@ class TestColorContrastOracle(unittest.TestCase):
             f"Old amber {amber_old} had contrast {cr_old:.3f}:1 which failed WCAG AA",
         )
 
+    def _light_theme_tokens(self) -> dict[str, str]:
+        html = webui_next.AI_WORKSPACE_HTML
+        m = re.search(r'\[data-theme=["\']light["\']\]\s*\{(.*?)\}', html, re.DOTALL)
+        self.assertIsNotNone(m, "[data-theme='light'] block not found")
+        assert m is not None
+        return {k: v.strip().lower() for k, v in re.findall(r"(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})\s*;", m.group(1))}
+
     def test_amber_contrast_on_all_light_theme_backgrounds(self) -> None:
-        """Verify #b45309 maintains >= 4.5:1 contrast against all light theme background surfaces."""
-        amber_new = "#b45309"
+        """Verify live light-theme --amber token achieves >= 4.5:1 across all live light surfaces."""
+        tokens = self._light_theme_tokens()
+        amber_new = tokens["--amber"]
         light_backgrounds = {
-            "--bg-surface": "#ffffff",
-            "--bg-base": "#f8fafc",
-            "--bg-elevated": "#f1f5f9",
+            "--bg-surface": tokens["--bg-surface"],
+            "--bg-base": tokens["--bg-base"],
+            "--bg-elevated": tokens["--bg-elevated"],
         }
 
         for var_name, bg_hex in light_backgrounds.items():
@@ -465,21 +473,25 @@ class TestColorContrastOracle(unittest.TestCase):
                 self.assertGreaterEqual(
                     cr,
                     4.5,
-                    f"Amber on {var_name} ({bg_hex}) contrast {cr:.3f}:1 is below 4.5:1",
+                    f"Amber {amber_new} on {var_name} ({bg_hex}) contrast {cr:.3f}:1 is below 4.5:1",
                 )
 
     def test_light_theme_css_contains_updated_amber_value(self) -> None:
-        """Verify webui_next.py CSS contains --amber: #b45309 in [data-theme='light']."""
-        html = webui_next.AI_WORKSPACE_HTML
-        light_block_match = re.search(r'\[data-theme=["\']light["\']\]\s*\{(.*?)\}', html, re.DOTALL)
-        self.assertIsNotNone(light_block_match, "[data-theme='light'] block not found")
-        assert light_block_match is not None
-        light_css = light_block_match.group(1)
-
-        amber_match = re.search(r"--amber:\s*(#[0-9a-fA-F]{6});", light_css)
-        self.assertIsNotNone(amber_match, "--amber variable not defined in light theme")
-        assert amber_match is not None
-        self.assertEqual(amber_match.group(1).lower(), "#b45309")
+        """Verify webui_next.py CSS defines an AA-compliant light --amber token (e.g. #92400e)."""
+        tokens = self._light_theme_tokens()
+        self.assertIn("--amber", tokens)
+        amber_hex = tokens["--amber"]
+        self.assertGreaterEqual(
+            self.contrast_ratio(amber_hex, tokens["--bg-surface"]),
+            4.5,
+            f"Light --amber {amber_hex} failed WCAG AA on --bg-surface",
+        )
+        # Also verify contrast on pill-amber tinted background (#fdf3df approx rgba(245,158,11,0.12) on #fff)
+        self.assertGreaterEqual(
+            self.contrast_ratio(amber_hex, "#fdf3df"),
+            4.5,
+            f"Light --amber {amber_hex} failed WCAG AA on .pill-amber tint (#fdf3df)",
+        )
 
     def test_dark_theme_amber_and_semantic_colors_contrast(self) -> None:
         """Audit dark theme --amber (#f59e0b) and other semantic colors."""

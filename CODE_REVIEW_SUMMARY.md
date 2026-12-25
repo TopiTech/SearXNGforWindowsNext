@@ -1,9 +1,11 @@
 # SearXNG for Windows — Code Review & Fixes Summary
 
-**Date**: 2026-09-30  
-**Reviewer**: Antigravity Autonomous Code Review & Engineering Agent  
-**Scope**: Comprehensive architecture, security, robustness, UI accessibility, and test suite audit  
-**Overall Status**: ✅ **PRODUCTION-READY (localhost & API environments)**
+> [!NOTE]
+> **Historical Snapshot (Archived)**: This document records an earlier review cycle from `2026-09-30` (before the `2026-12` comprehensive audit and expansion to 33 PatchSpecs). Some file paths, patch counts, and test totals below reflect that earlier point in time. Refer to `README.md`, `DEVELOPMENT.md`, `SECURITY.md`, and `tools/apply-patches.py` for current authoritative documentation and defaults.
+
+**Date**: 2026-09-30 (Archived snapshot)
+**Reviewer**: Engineering Review Agent
+**Scope**: Earlier architecture, security, robustness, UI accessibility, and test suite audit
 
 ---
 
@@ -71,8 +73,8 @@ A comprehensive codebase audit was conducted across all components (`tools/`, `c
 # Old:
 with httpx.Client(..., verify=False, ...)
 
-# New:
-verify_ssl = os.environ.get('SEARXNG_SCRAPE_VERIFY_SSL', 'false').lower() in ('true', '1', 'yes')
+# New (fail-closed default: SSL verification enabled unless explicitly disabled):
+verify_ssl = os.environ.get('SEARXNG_SCRAPE_VERIFY_SSL', 'true').lower() in ('true', '1', 'yes')
 with httpx.Client(..., verify=verify_ssl, ...)
 ```
 
