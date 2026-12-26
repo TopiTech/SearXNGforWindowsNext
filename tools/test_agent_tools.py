@@ -2028,5 +2028,94 @@ class TestUnit1SearxngClientRegressions(unittest.TestCase):
         self.assertEqual(res400.get("error_code"), "blocked")
 
 
+class TestLayerCFixes(unittest.TestCase):
+    """Regression coverage for API client, MCP, and patched upstream security boundaries."""
+
+    def test_post_local_json_retries_transient_without_redirects(self) -> None:
+        import urllib.error
+        import urllib.request
+        from contextlib import nullcontext
+
+        hdrs = email.message.Message()
+        err_503 = urllib.error.HTTPError("http://127.0.0.1:8888/api/answer", 503, "Unavailable", hdrs, io.BytesIO(b""))
+        ok_body = io.BytesIO(b'{"answer": "ok"}')
+
+        attempts = 0
+
+        def _fake_urlopen(req: Any, *, timeout: float, allow_redirects: bool = True) -> Any:
+            nonlocal attempts
+            attempts += 1
+            self.assertFalse(allow_redirects)
+            if attempts == 1:
+                raise err_503
+            return nullcontext(ok_body)
+
+        try:
+            with (
+                patch("searxng_client._safe_urlopen", side_effect=_fake_urlopen),
+                patch("searxng_client.time.sleep"),
+            ):
+                res = searxng_client._post_local_json("/api/answer", {"query": "q"}, timeout=5.0)
+            self.assertEqual(attempts, 2)
+            self.assertEqual(res, {"answer": "ok"})
+        finally:
+            err_503.close()
+
+    def test_post_local_json_truncates_oversized_upstream_error(self) -> None:
+        import urllib.error
+
+        hdrs = email.message.Message()
+        huge = json.dumps({"error": "E" * 5000}).encode("utf-8")
+        err_400 = urllib.error.HTTPError("http://127.0.0.1:8888/api/answer", 400, "Bad Request", hdrs, io.BytesIO(huge))
+        try:
+            with patch("searxng_client._safe_urlopen", side_effect=err_400):
+                res = searxng_client._post_local_json("/api/answer", {"query": "q"}, timeout=5.0)
+            self.assertLess(len(res.get("error", "")), 400)
+        finally:
+            err_400.close()
+
+    def test_research_query_default_timeout_exceeds_server_budget(self) -> None:
+        captured: dict[str, Any] = {}
+
+        def _fake_post(path: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            captured["timeout"] = kwargs.get("timeout")
+            return {"report": "ok"}
+
+        with patch("searxng_client._post_local_json", side_effect=_fake_post):
+            searxng_client.research_query("python")
+        self.assertGreaterEqual(captured["timeout"], 30.0)
+
+    def test_deployed_scrape_and_webui_guards_match_patch_generator(self) -> None:
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        patch_src = (root / "tools" / "apply-patches.py").read_text(encoding="utf-8")
+        webapp_src = (root / "python" / "Lib" / "site-packages" / "searx" / "webapp.py").read_text(encoding="utf-8")
+        for src in (patch_src, webapp_src):
+            self.assertIn("norm_scheme = (parsed.scheme or '').lower()", src)
+            self.assertIn("(parsed.scheme or '').lower() not in ('http', 'https')", src)
+            self.assertIn(
+                "raise RuntimeError('SearXNG Next AI WebUI initialization failed while API key auth is configured')",
+                src,
+            )
+
+    def test_web_search_mcp_exposes_and_forwards_timeout(self) -> None:
+        tool = next(t for t in mcp_server.CONSOLIDATED_TOOLS_DEFINITIONS if t["name"] == "web_search")
+        self.assertIn("timeout", tool["inputSchema"]["properties"])
+
+        captured: dict[str, Any] = {}
+
+        class _Client:
+            def research_query(self, **kwargs: Any) -> dict[str, Any]:
+                captured.update(kwargs)
+                return {"report": "ok", "sources": []}
+
+        with patch("mcp_server._build_inprocess_client", return_value=_Client()):
+            mcp_server.handle_tools_call(
+                1, {"name": "web_search", "arguments": {"query": "python", "mode": "research", "timeout": 45}}
+            )
+        self.assertEqual(captured.get("timeout"), 45.0)
+
+
 if __name__ == "__main__":
     unittest.main()

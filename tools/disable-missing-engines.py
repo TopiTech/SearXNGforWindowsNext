@@ -102,6 +102,31 @@ def _strip_yaml_comment(value_str: str) -> str:
     return value_str.strip()
 
 
+def _split_yaml_comment(value_str: str) -> tuple[str, str]:
+    """Split a YAML scalar into (value, trailing comment), ignoring '#' inside quotes."""
+    in_quote: str | None = None
+    i = 0
+    n = len(value_str)
+    while i < n:
+        ch = value_str[i]
+        if in_quote is None:
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "#" and (i == 0 or value_str[i - 1].isspace()):
+                return value_str[:i].strip(), value_str[i:].rstrip()
+        else:
+            if in_quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == in_quote:
+                if in_quote == "'" and i + 1 < n and value_str[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+        i += 1
+    return value_str.strip(), ""
+
+
 def parse_engines_fallback(yaml_content):
     """Parse engine entries using only the standard library.
 
@@ -294,15 +319,15 @@ def disable_engine_in_text(yaml_content, engine_name):
         if parsed_name != engine_name:
             continue
 
-        inactive_match = re.search(rf"(?m)^{re.escape(child_indent)}inactive:\s*([^\r\n]*)", block)
+        inactive_match = re.search(rf"(?m)^{re.escape(child_indent)}inactive:[ \t]*([^\r\n]*)", block)
         inline_inactive_match = (
-            re.match(rf"^({re.escape(item_indent)}-[ \t]*)inactive:\s*([^\r\n]*)", block)
+            re.match(rf"^({re.escape(item_indent)}-[ \t]*)inactive:[ \t]*([^\r\n]*)", block)
             if inactive_match is None
             else None
         )
         if inactive_match:
-            val = re.split(r"\s+#", inactive_match.group(1), maxsplit=1)[0].strip().lower()
-            if val in ("true", "yes", "on", "1"):
+            val, comment = _split_yaml_comment(inactive_match.group(1))
+            if val.lower() in ("true", "yes", "on", "1"):
                 return yaml_content
             line_end = (
                 "\r\n"
@@ -311,11 +336,12 @@ def disable_engine_in_text(yaml_content, engine_name):
                 if block[inactive_match.end() :].startswith("\n")
                 else ""
             )
-            replacement = f"{child_indent}inactive: true{line_end}"
+            suffix = f"  {comment}" if comment else ""
+            replacement = f"{child_indent}inactive: true{suffix}{line_end}"
             new_block = block[: inactive_match.start()] + replacement + block[inactive_match.end() + len(line_end) :]
         elif inline_inactive_match:
-            val = re.split(r"\s+#", inline_inactive_match.group(2), maxsplit=1)[0].strip().lower()
-            if val in ("true", "yes", "on", "1"):
+            val, comment = _split_yaml_comment(inline_inactive_match.group(2))
+            if val.lower() in ("true", "yes", "on", "1"):
                 return yaml_content
             line_end = (
                 "\r\n"
@@ -324,7 +350,8 @@ def disable_engine_in_text(yaml_content, engine_name):
                 if block[inline_inactive_match.end() :].startswith("\n")
                 else ""
             )
-            replacement = f"{inline_inactive_match.group(1)}inactive: true{line_end}"
+            suffix = f"  {comment}" if comment else ""
+            replacement = f"{inline_inactive_match.group(1)}inactive: true{suffix}{line_end}"
             new_block = (
                 block[: inline_inactive_match.start()]
                 + replacement
@@ -362,8 +389,10 @@ def process_file(settings_path, engines_dir):
 
     # newline="" keeps the file's original line endings (the rewrite preserves
     # them per engine block, and the docstring promises formatting retention).
-    with open(settings_path, "r", encoding="utf-8-sig", newline="") as f:
-        yaml_content = f.read()
+    with open(settings_path, "r", encoding="utf-8", newline="") as f:
+        raw_content = f.read()
+    has_bom = raw_content.startswith("\ufeff")
+    yaml_content = raw_content[1:] if has_bom else raw_content
 
     engines = extract_engines(yaml_content)
     if not engines:
@@ -395,8 +424,9 @@ def process_file(settings_path, engines_dir):
         modified_content = disable_engine_in_text(modified_content, name)
 
     if modified_content != yaml_content:
-        # Write back updated content while preserving all formatting and comments
-        _atomic_write(settings_path, modified_content, encoding="utf-8", newline="")
+        # Write back updated content while preserving all formatting, comments and BOM
+        out_content = ("\ufeff" if has_bom else "") + modified_content
+        _atomic_write(settings_path, out_content, encoding="utf-8", newline="")
         print(f"settings.yml updated successfully (comments preserved): {settings_path}")
         return True
 

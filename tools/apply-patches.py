@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import time
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -88,6 +89,18 @@ class PatchSpec:
     diagnostic_hint: str = ""
 
 
+def _strip_url_credentials(url: str) -> str:
+    """Remove userinfo from a URL authority so tokens are never persisted or reported."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if not parsed.netloc or "@" not in parsed.netloc:
+            return url
+        hostport = parsed.netloc.rpartition("@")[2]
+        return urllib.parse.urlunsplit(parsed._replace(netloc=hostport))
+    except ValueError:
+        return url
+
+
 class PatchTransaction:
     """Manages file backups and atomic rollback for patch operations."""
 
@@ -112,15 +125,14 @@ class PatchTransaction:
             manifest_file = os.path.join(self.backup_dir, "manifest.json")
             meta_file = os.path.join(self.backup_dir, "meta.json")
             current_commit = get_upstream_version_info().get("resolved_commit", "")
-            same_commit = True
+            same_commit = False
             if current_commit and os.path.exists(meta_file):
                 try:
                     with open(meta_file, "r", encoding="utf-8") as mtf:
                         prev_meta = json.load(mtf)
-                    if isinstance(prev_meta, dict) and prev_meta.get("resolved_commit") not in ("", current_commit):
-                        same_commit = False
+                    same_commit = isinstance(prev_meta, dict) and prev_meta.get("resolved_commit") == current_commit
                 except OSError, json.JSONDecodeError:
-                    pass
+                    same_commit = False
             if not same_commit:
                 shutil.rmtree(self.backup_dir, ignore_errors=True)
                 os.makedirs(self.backup_dir, exist_ok=True)
@@ -242,7 +254,10 @@ def get_upstream_version_info() -> dict[str, str]:
                     line = line.strip()
                     if "=" in line:
                         k, v = line.split("=", 1)
-                        info[k.strip()] = v.strip()
+                        key, value = k.strip(), v.strip()
+                        if key == "upstream_url":
+                            value = _strip_url_credentials(value)
+                        info[key] = value
         except OSError:
             pass
     return info
@@ -629,7 +644,10 @@ def update_file(
         if not dry_run:
             # Record original content in transaction for safe rollback before modifying
             if transaction is not None:
-                transaction.record_original(file_path, content)
+                rollback_content = ("\ufeff" + content) if has_bom else content
+                if "\r\n" in content:
+                    rollback_content = rollback_content.replace("\n", "\r\n")
+                transaction.record_original(file_path, rollback_content)
             orig_nl = "\r\n" if "\r\n" in content else "\n"
             out_encoding = "utf-8-sig" if has_bom else "utf-8"
             out_content = result.replace("\n", "\r\n") if orig_nl == "\r\n" else result
@@ -767,16 +785,22 @@ def patch_settings_defaults(content, path):
     if re.search(r"['\"]json_lite['\"]", body):
         return "ALREADY_APPLIED"
 
-    if re.search(r"(?m)^\s*['\"]json['\"]\s*,?\s*$", body):
-        body = body.rstrip()
-        if not body.endswith(","):
-            body += ","
-        body += "\n    'json_lite'"
+    json_line = re.search(r"(?m)^([ \t]*)(['\"]json['\"])(\s*,?)([ \t]*(?:#[^\r\n]*)?)$", body)
+    if json_line:
+        indent, literal, _comma, comment = json_line.groups()
+        indent = indent or "    "
+        replacement = f"{indent}{literal},{comment}\n{indent}'json_lite',"
+        body = body[: json_line.start()] + replacement + body[json_line.end() :]
+    elif "#" in body:
+        # Trailing comment on the final body line: insert a new line instead of appending into the comment
+        body = body.rstrip() + f"\n    'json_lite'{',' if not is_list else ''}"
     else:
-        # Handle empty list/tuple case
+        # Handle single-line and empty list/tuple cases (strip trailing comma)
         body = body.rstrip()
+        if "," in body:
+            body = body.rstrip().rstrip(",")
         if body:
-            body += ", 'json_lite'"
+            body += f", 'json_lite'{',' if not is_list else ''}"
         elif is_list:
             body = "'json_lite'"
         else:
@@ -864,14 +888,21 @@ def get_json_lite_response(sq: "SearchQuery", rc: "ResultContainer") -> str:
             'content': d.get('content') or '',
             'source': _format_source(d),
             'score': _clean_score(d.get('score', 0)),
-            'published_date': pub,
             'author': d.get('author') or '',
             'category': d.get('category') or '',
         }
-        for k in ('img_src', 'thumbnail_src', 'thumbnail', 'resolution', 'iframe_src', 'length', 'template', 'engine'):
+        if pub is not None:
+            r_item['publishedDate'] = pub
+        for k in ('img_src', 'thumbnail', 'iframe_src', 'audio_src', 'length', 'engine'):
             val = d.get(k)
             if val is not None and str(val).strip():
                 r_item[k] = str(val)
+        meta = d.get('metadata')
+        if isinstance(meta, (dict, list)) and meta:
+            r_item['metadata'] = meta
+        engs = d.get('engines')
+        if isinstance(engs, (list, tuple)) and engs:
+            r_item['engines'] = [str(e) for e in engs if e is not None]
         return r_item
 
     raw_results = []
@@ -1510,9 +1541,14 @@ class _SxngHTMLTextExtractor(_SxngHTMLParser):
     def handle_starttag(self, tag, attrs):
         tag_l = tag.lower()
         if self._ignore_depth:
-            if tag_l == self._ignore_tag and tag_l not in ('br', 'img', 'hr', 'meta', 'link', 'input'):
+            if self._ignore_tag == 'head' and tag_l == 'body':
+                self._ignore_depth = 0
+                self._ignore_tag = ''
+            elif tag_l == self._ignore_tag and tag_l not in ('br', 'img', 'hr', 'meta', 'link', 'input'):
                 self._ignore_depth += 1
-            return
+                return
+            else:
+                return
         if tag_l in self._IGNORE_DEPTH_TAGS:
             self._ignore_depth = 1
             self._ignore_tag = tag_l
@@ -2193,7 +2229,8 @@ def scrape():
 
         def _get_safe_ip_url(url_to_resolve):
             parsed = urllib.parse.urlparse(url_to_resolve)
-            if parsed.scheme not in ('http', 'https'):
+            norm_scheme = (parsed.scheme or '').lower()
+            if norm_scheme not in ('http', 'https'):
                 raise _ScrapeBlockedError(f'Blocked invalid scheme: {parsed.scheme}')
 
             host = parsed.hostname
@@ -2491,7 +2528,7 @@ def scrape():
         parsed = _parse_scrape_url(url)
     except _ScrapeBlockedError as e:
         return jsonify({'error': str(e)}), 400
-    if parsed.scheme not in ('http', 'https') or _is_blocked_scrape_host(parsed.hostname, resolve_dns=False):
+    if (parsed.scheme or '').lower() not in ('http', 'https') or _is_blocked_scrape_host(parsed.hostname, resolve_dns=False):
         return jsonify({'error': 'Invalid or blocked URL'}), 400
 
     try:
@@ -2537,23 +2574,21 @@ def scrape():
 
     # Primary anchor: @app.route('/search')
     content, count = re.subn(
-        r"(?m)^(\s*@app\.route\(\s*['\"]/search['\"])", lambda m: scrape_route_code + m.group(1), content, count=1
+        r"(?m)^(@app\.route\(\s*['\"]/search['\"])", lambda m: scrape_route_code + m.group(1), content, count=1
     )
     if count == 0:
         # Fallback 1: any blueprint or route on /search
         content, count = re.subn(
-            r"(?m)^(\s*@\w+\.route\(\s*['\"]/search['\"])", lambda m: scrape_route_code + m.group(1), content, count=1
+            r"(?m)^(@\w+\.route\(\s*['\"]/search['\"])", lambda m: scrape_route_code + m.group(1), content, count=1
         )
     if count == 0:
         # Fallback 2: any route on root '/'
         content, count = re.subn(
-            r"(?m)^(\s*@\w+\.route\(\s*['\"]/['\"])", lambda m: scrape_route_code + m.group(1), content, count=1
+            r"(?m)^(@\w+\.route\(\s*['\"]/['\"])", lambda m: scrape_route_code + m.group(1), content, count=1
         )
     if count == 0:
         # Fallback 3: def search()
-        content, count = re.subn(
-            r"(?m)^(\s*def search\s*\()", lambda m: scrape_route_code + m.group(1), content, count=1
-        )
+        content, count = re.subn(r"(?m)^(def search\s*\()", lambda m: scrape_route_code + m.group(1), content, count=1)
     if count == 0:
         # Fallback 4: append to end of webapp.py
         content = content.rstrip() + "\n\n" + scrape_route_code + "\n"
@@ -3488,9 +3523,15 @@ def patch_raise_for_httperror(content, path):
 
 # --- Patch 12: settings.yml / settings_defaults.py (reduce suspended_times) ---
 def patch_settings_yml(content, path):
-    if "SearxEngineCaptcha: 900" in content and (
-        "cf_SearxEngineAccessDenied" not in content or "cf_SearxEngineAccessDenied: 1800" in content
-    ):
+    targets = (
+        "SearxEngineCaptcha: 900",
+        "SearxEngineAccessDenied: 900",
+        "SearxEngineTooManyRequests: 600",
+        "cf_SearxEngineCaptcha: 3600",
+        "cf_SearxEngineAccessDenied: 1800",
+        "recaptcha_SearxEngineCaptcha: 3600",
+    )
+    if all(target in content for target in targets):
         return "ALREADY_APPLIED"
     patched = re.sub(r"SearxEngineCaptcha:\s*\d+", "SearxEngineCaptcha: 900", content)
     patched = re.sub(r"SearxEngineAccessDenied:\s*\d+", "SearxEngineAccessDenied: 900", patched)
@@ -3501,6 +3542,46 @@ def patch_settings_yml(content, path):
     if patched == content:
         return "ALREADY_APPLIED"
     return patched
+
+
+def patch_config_settings_yml_json_lite_format(content, path):
+    """Ensure an existing user config/settings.yml permits the json_lite output format."""
+    lines = content.splitlines(keepends=True)
+    in_search = False
+    for idx, line in enumerate(lines):
+        if re.match(r"^search\s*:", line):
+            in_search = True
+            continue
+        if in_search and re.match(r"^\S", line):
+            in_search = False
+        if not in_search:
+            continue
+        match = re.match(r"^(  formats\s*:\s*)(.*?)(\r?\n?)$", line)
+        if not match:
+            continue
+        prefix, rest, nl = match.groups()
+        nl = nl or "\n"
+        if re.search(r"\bjson_lite\b", rest):
+            return "ALREADY_APPLIED"
+        if rest.startswith("["):
+            inline_raw = rest.rstrip()
+            comment_start = inline_raw.find(" #")
+            inline = inline_raw[:comment_start].rstrip() if comment_start != -1 else inline_raw
+            if not inline.endswith("]"):
+                continue
+            inner = inline[:-1].rstrip()
+            sep = ", " if inner and not inner.endswith(",") else " "
+            suffix = inline_raw[len(inline) :]
+            return "".join(lines[:idx]) + f"{prefix}{inner}{sep}json_lite]{suffix}{nl}" + "".join(lines[idx + 1 :])
+        if rest.strip() and not rest.strip().startswith("#"):
+            continue
+        insert_at = idx + 1
+        while insert_at < len(lines) and (re.match(r"^    -\s", lines[insert_at]) or not lines[insert_at].strip()):
+            if re.search(r"\bjson_lite\b", lines[insert_at]):
+                return "ALREADY_APPLIED"
+            insert_at += 1
+        return "".join(lines[:insert_at]) + f"    - json_lite{nl}" + "".join(lines[insert_at:])
+    return "ALREADY_APPLIED"
 
 
 def patch_config_settings_yml(content, path):
@@ -3528,10 +3609,10 @@ def patch_webapp_ai_webui(content, path):
         "# --- GenAI Next WebUI Integration ---",
         "_webui_next.register_next_webui(app, sys.modules.get(__name__))",
     )
-    has_def_run = bool(re.search(r"(?m)^\s*def run\s*\(", content))
+    has_def_run = bool(re.search(r"(?m)^def run\s*\(", content))
     already_at_run = bool(
         re.search(
-            r"(?m)# --- GenAI Next WebUI Integration ---[\s\S]{1,1200}?^\s*def run\s*\(",
+            r"(?m)# --- GenAI Next WebUI Integration ---[\s\S]{1,1200}?^def run\s*\(",
             content,
         )
     )
@@ -3554,6 +3635,8 @@ try:
     import webui_next as _webui_next
     _webui_next.register_next_webui(app, sys.modules.get(__name__))
 except Exception as _webui_exc:
+    if os.environ.get('SEARXNG_API_KEY') or os.environ.get('SEARXNG_API_KEYS'):
+        raise RuntimeError('SearXNG Next AI WebUI initialization failed while API key auth is configured') from _webui_exc
     logger.warning('Could not initialize SearXNG Next AI WebUI: %s', _webui_exc)
 
 """
@@ -3561,14 +3644,14 @@ except Exception as _webui_exc:
     count = 0
     if has_def_run:
         content, count = re.subn(
-            r"(?m)^(\s*def run\s*\()",
+            r"(?m)^(def run\s*\()",
             lambda m: integration_code + m.group(1),
             content,
             count=1,
         )
     if count == 0:
         content, count = re.subn(
-            r"(?m)^(\s*@app\.route\(\s*['\"]/search['\"])",
+            r"(?m)^(@app\.route\(\s*['\"]/search['\"])",
             lambda m: integration_code + m.group(1),
             content,
             count=1,
@@ -5213,6 +5296,15 @@ PATCH_SPECS = [
         diagnostic_hint="Reduces suspension times in user config/settings.yml while preserving custom overrides.",
     ),
     PatchSpec(
+        name="config_settings_yml_json_lite_format",
+        target_path=os.path.join(REPO_ROOT, "config", "settings.yml"),
+        description="config/settings.yml (enable json_lite format)",
+        patch_func=patch_config_settings_yml_json_lite_format,
+        severity=PatchSeverity.FEATURE,
+        required_file=False,
+        diagnostic_hint="Adds json_lite to search.formats in an existing user config/settings.yml.",
+    ),
+    PatchSpec(
         name="preferences_validation",
         target_path=os.path.join(SITE_PACKAGES, "searx", "preferences.py"),
         description="preferences.py (safe category validation & non-fatal parse_dict)",
@@ -5443,6 +5535,8 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Output summary in JSON format to stdout")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose debug logging")
     args = parser.parse_args()
+    if args.check and args.rollback:
+        parser.error("--check cannot be combined with --rollback (read-only verification)")
 
     if args.report:
         norm_report = os.path.realpath(args.report)
@@ -5506,7 +5600,7 @@ def main() -> int:
                     os.path.join(SITE_PACKAGES, "searx", "settings.yml"),
                 ):
                     if os.path.exists(cfg_file):
-                        with open(cfg_file, "r", encoding="utf-8-sig", newline="") as orig_f:
+                        with open(cfg_file, "r", encoding="utf-8", newline="") as orig_f:
                             pre_cfg = orig_f.read()
                         if mod.process_file(cfg_file, engines_dir):
                             transaction.record_original(cfg_file, pre_cfg)

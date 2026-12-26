@@ -26,7 +26,7 @@ from concurrent.futures import Future
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from callable_compat import call_with_supported_kwargs, run_daemon_tasks
+from callable_compat import call_with_supported_kwargs, run_daemon_tasks, supported_kwargs
 from content_extractor import extract_html_content, extract_links_and_assets, parse_iso_datetime
 from cross_encoder_rerank import CrossEncoderReranker
 from deduplication import ResultDeduplicator, deduplicate_scraped_mirrors
@@ -43,6 +43,7 @@ from retrieval_models import (
     RetrievalResultItem,
     classify_source_type,
     compute_source_quality,
+    sanitize_error_text,
 )
 from semantic_rerank import SemanticReranker, apply_mmr_diversity, get_shared_semantic_reranker
 from telemetry import get_telemetry
@@ -150,7 +151,7 @@ class RetrievalService:
             res = call_with_supported_kwargs(self.search_func, **kwargs)
         except Exception as exc:  # noqa: BLE001 - surface backend failures as partial results
             logger.warning("Search query failed: %s", exc)
-            return {"error": str(exc), "results": []}
+            return {"error": sanitize_error_text(exc), "results": []}
 
         if isinstance(res, dict):
             return res
@@ -186,7 +187,7 @@ class RetrievalService:
                 time_range=tr,
                 pageno=pageno,
                 count=count,
-                country=country,
+                country=country if official_active else "",
             )
             cached = self.cache.get_search(cache_key, max_age_sec=max_age_sec)
             if cached is not None:
@@ -288,13 +289,29 @@ class RetrievalService:
         return raw_res
 
     def _scrape_page(self, url: str, **kwargs: Any) -> dict[str, Any]:
-        """Scrape page content using self.scrape_func."""
+        """Scrape page content using self.scrape_func with a bounded wall-clock timeout."""
         if not self.scrape_func:
             return {"error": "no scraper configured"}
+        eff_timeout = self._safe_float(kwargs.get("timeout"), default=15.0, minimum=0.05)
+        forwarded = dict(kwargs)
+        forwarded["timeout"] = eff_timeout
+        if "timeout" not in supported_kwargs(self.scrape_func, {"timeout": eff_timeout}):
+            completed, errors, timed_out = run_daemon_tasks(
+                [(url, lambda: call_with_supported_kwargs(self.scrape_func, url, **kwargs))],
+                max_workers=1,
+                timeout=eff_timeout,
+                thread_prefix="sxng-scrape-guard",
+            )
+            if completed:
+                return completed[0][1]
+            if timed_out:
+                return {"error": "Scrape timed out"}
+            return {"error": sanitize_error_text(errors[0][1])} if errors else {"error": "Scrape failed"}
         try:
-            return call_with_supported_kwargs(self.scrape_func, url, **kwargs)
+            return call_with_supported_kwargs(self.scrape_func, url, **forwarded)
         except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc)}
+            logger.warning("Scrape page failed: %s", sanitize_error_text(exc))
+            return {"error": sanitize_error_text(exc)}
 
     @staticmethod
     def _format_cached_page(
@@ -305,10 +322,12 @@ class RetrievalService:
         include_images: bool,
     ) -> dict[str, Any]:
         body = entry.markdown if (output_format == "markdown" and entry.markdown) else entry.content
-        meta = entry.metadata or {}
+        meta = entry.metadata if isinstance(entry.metadata, dict) else {}
         images: list[str] = []
         if include_images:
-            images = list(meta.get("images") or [])
+            raw_images = meta.get("images")
+            if isinstance(raw_images, list):
+                images = [img for img in raw_images if isinstance(img, str)]
             if not images and entry.raw_html:
                 images = list(extract_links_and_assets(entry.raw_html, base_url=entry.url or url).get("images") or [])
         return {
@@ -341,8 +360,8 @@ class RetrievalService:
         if use_cache and self.cache is not None and livecrawl != "always":
             cached = self.cache.get_page(url, max_age_sec=max_age_sec, allow_stale=True)
             if cached is not None:
-                c_meta = cached.metadata or {}
-                c_max_len = int(c_meta.get("scraped_max_length") or 0)
+                c_meta = cached.metadata if isinstance(cached.metadata, dict) else {}
+                c_max_len = self._safe_int(c_meta.get("scraped_max_length"), default=0, minimum=0)
                 c_truncated = bool(c_meta.get("is_truncated", False))
                 too_short = req_max_len > 0 and c_truncated and c_max_len < req_max_len
                 if not cached.is_stale and not too_short:
@@ -597,7 +616,7 @@ class RetrievalService:
                 for it in items_for_fut:
                     it["raw_content"] = ""
                     it["is_scraped"] = False
-                    it["scrape_error"] = str(exc)
+                    it["scrape_error"] = sanitize_error_text(exc)
 
         for fut in not_done:
             fut.cancel()
@@ -921,7 +940,7 @@ class RetrievalService:
             try:
                 t_val = float(timeout)
                 if math.isfinite(t_val) and t_val > 0:
-                    eff_timeout = t_val
+                    eff_timeout = min(eff_timeout, t_val)
                     caller_timeout = t_val
             except ValueError, TypeError, OverflowError:
                 pass
@@ -935,6 +954,7 @@ class RetrievalService:
         safe_query = query if isinstance(query, str) else ""
         processed_q = self.query_processor.parse_and_normalize(safe_query)
         if not processed_q.clean_text:
+            telemetry.record_request("/api/retrieval", norm_mode, (time.perf_counter() - t0) * 1000.0, error=True)
             return RetrievalResponse(
                 query=processed_q,
                 mode=norm_mode,
@@ -954,10 +974,11 @@ class RetrievalService:
             eff_categories = route.searx_categories
             auto_routed_categories = True
 
-        all_inc_domains = sorted(
-            set(processed_q.include_domains + normalize_domain_list(include_domains) + list(route.include_domains_hint))
-        )
+        explicit_inc_domains = set(processed_q.include_domains + normalize_domain_list(include_domains))
         all_exc_domains = sorted(set(processed_q.exclude_domains + normalize_domain_list(exclude_domains)))
+        # Vertical hints are advisory and must never override explicit caller include/exclude filters.
+        hint_domains = list(route.include_domains_hint) if not explicit_inc_domains and not all_exc_domains else []
+        all_inc_domains = sorted((explicit_inc_domains | set(hint_domains)) - set(all_exc_domains))
 
         # 2. Deterministic Query Expansion (budget-limited)
         expanded_q_list = self.query_processor.expand_query(processed_q, mode=norm_mode)
@@ -1027,7 +1048,7 @@ class RetrievalService:
             if raw_run_res.get("_cache_hit"):
                 any_cache_hit = True
             if raw_run_res.get("error"):
-                warnings_list.append(f"Query '{q_exec}' error: {raw_run_res['error']}")
+                warnings_list.append(f"Query '{q_exec}' error: {sanitize_error_text(str(raw_run_res['error']))}")
                 is_partial = True
             if raw_run_res.get("partial") or raw_run_res.get("is_partial"):
                 is_partial = True
@@ -1183,7 +1204,7 @@ class RetrievalService:
                             _ingest_run_response(q_tail, res)
                         for q_tail, exc in failed_runs:
                             executed_queries.append(q_tail)
-                            warnings_list.append(f"Query '{q_tail}' error: {exc}")
+                            warnings_list.append(f"Query '{q_tail}' error: {sanitize_error_text(exc)}")
                             is_partial = True
                         if timed_out_runs:
                             is_partial = True
@@ -1364,6 +1385,7 @@ class RetrievalService:
                 if isinstance(sf, Future):
                     sf.cancel()
             warnings_list.append("start_date is after end_date; returning empty results.")
+            telemetry.record_request("/api/retrieval", norm_mode, (time.perf_counter() - t0) * 1000.0, error=True)
             return RetrievalResponse(
                 schema_version="1.0",
                 query=processed_q,
@@ -1506,6 +1528,8 @@ class RetrievalService:
 
         for item in selected_candidates:
             url = str(item.get("url") or "")
+            if not is_safe_retrieval_url(url, resolve_dns=False):
+                continue
             norm_url = normalize_url(url)
             dom = item.get("domain") or extract_domain(url)
             src_type = classify_source_type(dom)

@@ -550,7 +550,13 @@ def _parse_retry_after_seconds(headers: Any) -> float | None:
     return None
 
 
-def _urlopen_with_retry(req: urllib.request.Request, timeout: float, max_bytes: int) -> bytes:
+def _urlopen_with_retry(
+    req: urllib.request.Request,
+    timeout: float,
+    max_bytes: int,
+    *,
+    allow_redirects: bool = True,
+) -> bytes:
     """Execute urllib request with bounded backoff retry on transient 429/502/503/504."""
     deadline = time.monotonic() + max(0.1, timeout)
     for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
@@ -558,7 +564,7 @@ def _urlopen_with_retry(req: urllib.request.Request, timeout: float, max_bytes: 
         if rem <= 0:
             raise TimeoutError(f"Request timed out after {timeout}s")
         try:
-            with _safe_urlopen(req, timeout=max(0.05, rem)) as resp:
+            with _safe_urlopen(req, timeout=max(0.05, rem), allow_redirects=allow_redirects) as resp:
                 return _read_limited(resp, max_bytes)
         except urllib.error.HTTPError as exc:
             if exc.code not in _TRANSIENT_HTTP_CODES or attempt >= _MAX_TRANSIENT_RETRIES:
@@ -580,6 +586,15 @@ def _urlopen_with_retry(req: urllib.request.Request, timeout: float, max_bytes: 
 def get_timeout() -> float:
     """Return the configured request timeout in seconds (invalid values ignored)."""
     return _resolve_timeout(None)
+
+
+def sanitize_error_text(exc: BaseException | str) -> str:
+    """Redact credentials and local paths from client-visible error messages."""
+    text = str(exc)
+    text = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/@:@]+):([^\s/@]+)@", r"\1***:***@", text)
+    text = re.sub(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>|]{2,}", "<path>", text)
+    text = re.sub(r"(?<![A-Za-z0-9_/\-])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+", "<path>", text)
+    return re.sub(r"\s+", " ", text).strip()[:300]
 
 
 def _make_offline_error_message(base_url: str, error_detail: str = "") -> str:
@@ -1226,7 +1241,7 @@ def retrieval_search(
     data["markdown"] = resp.to_markdown()
     if include_answer and resp.results:
         llm_mod = _load_tool_module("llm_layer")
-        rem_timeout = max(0.5, eff_timeout - (time.monotonic() - t0))
+        rem_timeout = eff_timeout - (time.monotonic() - t0)
         synth = llm_mod.OptionalLLMLayer().synthesize_answer(query, resp.results, depth="basic", timeout=rem_timeout)
         if synth.get("answer"):
             data["answer"] = synth["answer"]
@@ -1303,10 +1318,9 @@ def _post_local_json(
     body = dump_json_safe(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with _safe_urlopen(req, timeout=t, allow_redirects=False) as resp:
-            raw_bytes = _read_limited(resp, _MAX_RESPONSE_BYTES)
-            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-            return data if isinstance(data, dict) else {"results": data}
+        raw_bytes = _urlopen_with_retry(req, t, _MAX_RESPONSE_BYTES, allow_redirects=False)
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {"results": data}
     except urllib.error.HTTPError as e:
         with contextlib.closing(e):
             err_msg = f"HTTP エラー {e.code}: {e.reason}"
@@ -1314,14 +1328,14 @@ def _post_local_json(
                 err_body = _read_limited(e, _MAX_ERROR_BYTES).decode("utf-8", errors="replace")
                 parsed_err = json.loads(err_body)
                 if isinstance(parsed_err, dict) and parsed_err.get("error"):
-                    err_msg = f"{err_msg} - {parsed_err['error']}"
+                    err_msg = f"{err_msg} - {sanitize_error_text(parsed_err['error'])[:300]}"
             return {"error": err_msg}
     except urllib.error.URLError as e:
-        return {"error": _make_offline_error_message(target_base, str(e.reason))}
+        return {"error": _make_offline_error_message(target_base, sanitize_error_text(e.reason))}
     except TimeoutError:
         return {"error": f"リクエストがタイムアウトしました ({t}秒)"}
     except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError) as e:
-        return {"error": f"通信/解析エラー: {e}"}
+        return {"error": f"通信/解析エラー: {sanitize_error_text(e)}"}
 
 
 def extract_urls(
@@ -1506,9 +1520,12 @@ def research_query(
         payload["start_date"] = start_date
     if end_date:
         payload["end_date"] = end_date
+    # The server's run_research() default budget is 25s, so the default client
+    # timeout must exceed it; an explicit caller timeout is still honoured.
+    eff_timeout = _resolve_timeout(timeout) if timeout is not None else max(_resolve_timeout(None), 30.0)
     return _post_local_json(
         "/api/research",
         payload,
         base_url=base_url,
-        timeout=timeout,
+        timeout=eff_timeout,
     )

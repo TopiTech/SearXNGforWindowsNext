@@ -74,8 +74,11 @@ def _read_key(path: str) -> str | None:
     return value or None
 
 
-def set_file_permissions(path: str) -> None:
-    """Lock down file permissions: icacls on Windows, chmod 600 on POSIX."""
+def set_file_permissions(path: str) -> bool:
+    """Lock down file permissions: icacls on Windows, chmod 600 on POSIX.
+
+    Returns True only when restrictive permissions were successfully applied.
+    """
     if sys.platform == "win32":
         username = os.environ.get("USERNAME") or os.environ.get("USER") or os.environ.get("LOGNAME")
         if not username:
@@ -97,19 +100,25 @@ def set_file_permissions(path: str) -> None:
                 )
                 if isinstance(result.returncode, int) and result.returncode != 0:
                     print(
-                        f"[WARN] icacls exited with status {result.returncode} for {path}",
+                        f"[ERROR] icacls exited with status {result.returncode} for {path}",
                         file=sys.stderr,
                     )
+                    return False
+                return isinstance(result.returncode, int) and result.returncode == 0
             except (subprocess.SubprocessError, OSError) as exc:
-                print(f"[WARN] Could not apply icacls permissions to {path}: {exc}", file=sys.stderr)
+                print(f"[ERROR] Could not apply icacls permissions to {path}: {exc}", file=sys.stderr)
+                return False
         else:
-            print(f"[WARN] Could not determine current user for icacls on {path}", file=sys.stderr)
+            print(f"[ERROR] Could not determine current user for icacls on {path}", file=sys.stderr)
+            return False
     else:
         try:
             if hasattr(os, "chmod"):
                 os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:
-            pass
+            return True
+        except OSError as exc:
+            print(f"[ERROR] Could not chmod {path} to 0600: {exc}", file=sys.stderr)
+            return False
 
 
 def _write_key(path: str, key: str) -> bool:
@@ -120,7 +129,8 @@ def _write_key(path: str, key: str) -> bool:
         fd_closed = False
         try:
             # Lock down the temp file ACL before writing the secret key to close the TOCTOU window.
-            set_file_permissions(tmp_path)
+            if not set_file_permissions(tmp_path):
+                return False
             try:
                 with open(temp_fd, "w", encoding="utf-8", newline="\n") as f:
                     fd_closed = True
@@ -196,8 +206,7 @@ def _write_key(path: str, key: str) -> bool:
         print(f"[ERROR] Could not write {path}: {exc}", file=sys.stderr)
         return False
 
-    set_file_permissions(path)
-    return True
+    return set_file_permissions(path)
 
 
 def _ensure_settings_file() -> None:
@@ -322,7 +331,9 @@ def main() -> int:
                 file=sys.stderr,
             )
 
-    set_file_permissions(SECRET_KEY_PATH)
+    if not set_file_permissions(SECRET_KEY_PATH):
+        print("[ERROR] Refusing to emit SEARXNG_SECRET without restrictive file permissions.", file=sys.stderr)
+        return 1
 
     # The launcher parses this single line via `for /f`. Keep the format
     # stable; downstream code (and the tests) depend on it.

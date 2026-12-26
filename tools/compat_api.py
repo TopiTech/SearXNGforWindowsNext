@@ -208,9 +208,9 @@ def handle_tavily_search(
         with contextlib.suppress(ValueError, TypeError, OverflowError):
             raw_days = float(payload["days"])
             if math.isfinite(raw_days):
-                if raw_days <= 0:
+                if raw_days < 1:
                     return {
-                        "error": "Invalid field 'days': must be a positive number",
+                        "error": "Invalid field 'days': must be at least 1 day",
                         "results": [],
                         "request_id": req_id,
                     }, 400

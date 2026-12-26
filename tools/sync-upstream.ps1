@@ -24,18 +24,26 @@ function Initialize-Directory {
     }
 }
 
+function Remove-UrlCredentials {
+    param([string]$Url)
+    if ($Url -match '^([a-z][a-z0-9+.-]*://)[^/@\s]+@(.+)$') {
+        return ($Matches[1] + $Matches[2])
+    }
+    return $Url
+}
+
 function Assert-UpstreamUrl {
     param([string]$Url, [switch]$AllowInsecure)
     if ([string]::IsNullOrWhiteSpace($Url)) {
         throw "UpstreamUrl must not be empty."
     }
     if ($Url -match '[\r\n\x00-\x1f\x7f]' -or $Url.TrimStart().StartsWith("-")) {
-        throw "Invalid UpstreamUrl: $Url"
+        throw "Invalid UpstreamUrl: $(Remove-UrlCredentials $Url)"
     }
     $pattern = if ($AllowInsecure) { '^(https?|git)://[^\s]+$' } else { '^https://[^\s]+$' }
     if ($Url -notmatch $pattern) {
         $expected = if ($AllowInsecure) { 'http://, https://, or git://' } else { 'https:// (pass -AllowInsecureUrl to permit http:// or git://)' }
-        throw "Unsupported UpstreamUrl scheme (expected $expected): $Url"
+        throw "Unsupported UpstreamUrl scheme (expected $expected): $(Remove-UrlCredentials $Url)"
     }
 }
 
@@ -165,7 +173,8 @@ function Sync-MirrorItem {
 
 function Invoke-GitAction {
     param([string[]]$GitArgs, [string]$WorkingDirectory)
-    Write-Host ("→ git " + ($GitArgs -join " ")) -ForegroundColor Cyan
+    $displayArgs = $GitArgs | ForEach-Object { Remove-UrlCredentials $_ }
+    Write-Host ("→ git " + ($displayArgs -join " ")) -ForegroundColor Cyan
     Push-Location $WorkingDirectory
     try {
         & git @GitArgs
@@ -188,13 +197,15 @@ Write-Host ""
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $tempRoot = Resolve-WorkspaceChildPath -Root $repoRoot -RelativePath $TempDir -Label "TempDir"
+$safeUpstreamUrl = Remove-UrlCredentials $UpstreamUrl
+Push-Location $repoRoot
 
 try {
     Write-Host "Workspace configuration:" -ForegroundColor Cyan
     Write-Host "  Repo root:     $repoRoot"
     Write-Host "  Temp staging:  $tempRoot"
     Write-Host "  Upstream ref:  $Ref"
-    Write-Host "  Upstream URL:  $UpstreamUrl"
+    Write-Host "  Upstream URL:  $safeUpstreamUrl"
     Write-Host ""
 
     # Clean temp directory
@@ -309,6 +320,8 @@ try {
 
     if (Test-Path -LiteralPath (Join-Path $tempRoot "requirements-server.txt")) {
         Copy-Item -LiteralPath (Join-Path $tempRoot "requirements-server.txt") $oldSrvReqPath -Force
+    } elseif (Test-Path -LiteralPath $oldSrvReqPath) {
+        Remove-Item -LiteralPath $oldSrvReqPath -Force
     }
     if (Test-Path -LiteralPath (Join-Path $tempRoot "setup.py")) {
         Copy-Item -LiteralPath (Join-Path $tempRoot "setup.py") (Join-Path $repoRoot "config\setup.upstream.py") -Force
@@ -332,7 +345,7 @@ try {
 
     Write-Host "Updating UPSTREAM_VERSION.txt..." -ForegroundColor Green
     $versionText = @"
-upstream_url=$UpstreamUrl
+upstream_url=$safeUpstreamUrl
 ref_requested=$Ref
 resolved_commit=$commitSha
 resolved_commit_date=$commitDate
@@ -391,6 +404,7 @@ synced_at=$(Get-Date -Format o)
     Write-Host "[OK] Upstream synchronization complete!" -ForegroundColor Green
 }
 finally {
+    Pop-Location
     if ($CleanTemp -and (Test-Path -LiteralPath $tempRoot)) {
         Write-Host "Cleaning temporary directory..." -ForegroundColor Gray
         try {

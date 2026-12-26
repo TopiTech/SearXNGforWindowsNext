@@ -193,13 +193,15 @@ class ReciprocalRankFusion:
             engine_groups: dict[str, list[dict[str, Any]]] = {}
             for item in dict_results:
                 raw_eng = item.get("engine") or item.get("source")
-                if not raw_eng:
-                    raw_engines_val = item.get("engines")
-                    if isinstance(raw_engines_val, (list, tuple)) and len(raw_engines_val) == 1:
-                        raw_eng = raw_engines_val[0]
-                    elif isinstance(raw_engines_val, str):
-                        raw_eng = raw_engines_val
-                eng_key = str(raw_eng or "").strip().lower()
+                raw_engines_val = item.get("engines")
+                if raw_eng:
+                    eng_key = str(raw_eng).strip().lower()
+                elif isinstance(raw_engines_val, str):
+                    eng_key = raw_engines_val.strip().lower()
+                elif isinstance(raw_engines_val, (list, tuple)):
+                    eng_key = "|".join(sorted(str(e).strip().lower() for e in raw_engines_val if e is not None))
+                else:
+                    eng_key = ""
                 engine_groups.setdefault(eng_key, []).append(item)
 
             deduped_entries: list[tuple[int, dict[str, Any]]] = []

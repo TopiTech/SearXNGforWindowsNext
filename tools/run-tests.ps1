@@ -116,8 +116,9 @@ try {
     } else {
         & ".\python\python.exe" "tools\apply-patches.py"
     }
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to apply/verify patches via apply-patches.py"
+    # Exit code 2 is the documented non-fatal notice for FEATURE/OPTIONAL patch drift.
+    if ($LASTEXITCODE -notin @(0, 2)) {
+        throw "Failed to apply/verify patches via apply-patches.py (exit code $LASTEXITCODE)"
     }
 
     # 4. Run Unit Tests (patch idempotency, engine disabling, secret key generation, agent tools)

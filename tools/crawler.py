@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import html as _html_mod
 import importlib
+import logging
 import math
 import re
 
@@ -34,7 +35,7 @@ from content_extractor import (
 )
 from lexical_rerank import MultilingualTokenizer
 from passage_chunker import HeadingPassageChunker, SecurityScanner
-from retrieval_models import RetrievalResponse, RetrievalResultItem
+from retrieval_models import RetrievalResponse, RetrievalResultItem, sanitize_error_text
 from retrieval_service import RetrievalService
 from semantic_rerank import get_shared_semantic_reranker
 from url_normalizer import (
@@ -45,6 +46,8 @@ from url_normalizer import (
     normalize_domain_list,
     normalize_url,
 )
+
+logger = logging.getLogger(__name__)
 
 _MAX_SAFE_LIMIT = 100
 _MAX_CRAWL_PAGES = 30
@@ -227,7 +230,11 @@ def _dns_cache_key(candidate_url: str) -> str:
     return f"{norm_host}:{port}"
 
 
-def _is_safe_url_cached(candidate_url: str, host_dns_cache: dict[str, bool] | None = None) -> bool:
+def _is_safe_url_cached(
+    candidate_url: str,
+    host_dns_cache: dict[str, bool] | None = None,
+    dns_lookups_left: list[int] | None = None,
+) -> bool:
     if not is_safe_retrieval_url(candidate_url, resolve_dns=False):
         return False
     if host_dns_cache is None:
@@ -238,8 +245,12 @@ def _is_safe_url_cached(candidate_url: str, host_dns_cache: dict[str, bool] | No
     cached = host_dns_cache.get(key)
     if cached is not None:
         return cached
+    if dns_lookups_left is not None and dns_lookups_left[0] <= 0:
+        return False
     ok = is_safe_retrieval_url(candidate_url, resolve_dns=True)
     host_dns_cache[key] = ok
+    if dns_lookups_left is not None:
+        dns_lookups_left[0] -= 1
     return ok
 
 
@@ -253,8 +264,9 @@ def _url_matches_filters(
     select_domains: list[str],
     exclude_domains: list[str],
     host_dns_cache: dict[str, bool] | None = None,
+    dns_lookups_left: list[int] | None = None,
 ) -> bool:
-    if not _is_safe_url_cached(candidate_url, host_dns_cache):
+    if not _is_safe_url_cached(candidate_url, host_dns_cache, dns_lookups_left):
         return False
     dom = extract_domain(candidate_url).lower().removeprefix("www.")
     if not dom:
@@ -334,6 +346,7 @@ def map_site(
     seed_dom = extract_domain(seed_norm)
     seed_cache_key = _dns_cache_key(seed_norm)
     host_dns_cache: dict[str, bool] = {seed_cache_key: True} if seed_cache_key else {}
+    dns_lookups_left = [64]
     sel_paths = _compile_path_patterns(select_paths)
     exc_paths = _compile_path_patterns(exclude_paths)
     sel_doms = normalize_domain_list(select_domains)
@@ -349,6 +362,7 @@ def map_site(
         select_domains=sel_doms,
         exclude_domains=exc_doms,
         host_dns_cache=host_dns_cache,
+        dns_lookups_left=dns_lookups_left,
     ):
         discovered[seed_norm] = {"url": seed_norm, "depth": 0, "score": 1.0}
     queue: deque[tuple[str, int]] = deque([(seed_norm, 0)])
@@ -356,7 +370,9 @@ def map_site(
     page_cache: dict[str, dict[str, Any]] = {}
 
     def _fetch(target_u: str) -> dict[str, Any]:
-        rem = max(0.5, deadline - time.monotonic())
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return {"error": "Request deadline reached"}
         res = call_with_supported_kwargs(
             scrape_func,
             target_u,
@@ -375,7 +391,8 @@ def map_site(
         try:
             page_res = _fetch(cur_url)
         except Exception as exc:  # noqa: BLE001
-            page_res = {"error": str(exc)}
+            logger.warning("Map BFS fetch failed: %s", sanitize_error_text(exc))
+            page_res = {"error": sanitize_error_text(exc)}
         page_cache[cur_url] = page_res
 
         if cur_depth >= eff_depth:
@@ -401,6 +418,7 @@ def map_site(
                 select_domains=sel_doms,
                 exclude_domains=exc_doms,
                 host_dns_cache=host_dns_cache,
+                dns_lookups_left=dns_lookups_left,
             ):
                 continue
             discovered[norm_link] = {
@@ -412,24 +430,21 @@ def map_site(
             if cur_depth + 1 < eff_depth:
                 queue.append((norm_link, cur_depth + 1))
 
-        # Limit BFS page fetches during map phase
-        if len(fetched) >= min(eff_breadth, 10):
-            break
-
     # Optional sitemap.xml probe on seed origin to fill remaining discovery budget
     parsed_seed = urllib.parse.urlsplit(seed_norm)
     sitemap_url = f"{parsed_seed.scheme}://{parsed_seed.netloc}/sitemap.xml"
     if (
         len(discovered) < eff_limit
         and time.monotonic() < deadline
-        and is_safe_retrieval_url(sitemap_url, resolve_dns=True)
+        and _is_safe_url_cached(sitemap_url, host_dns_cache, dns_lookups_left)
+        and time.monotonic() < deadline
     ):
         with contextlib.suppress(Exception):
             sm_res = _fetch(sitemap_url)
             sm_body = str(sm_res.get("raw_html") or sm_res.get("content") or "")
             for sm_u in _extract_sitemap_urls(sm_body, limit=max(eff_limit * 5, 200)):
                 norm_sm = normalize_url(sm_u) or sm_u
-                if len(discovered) >= eff_limit:
+                if len(discovered) >= eff_limit or time.monotonic() >= deadline:
                     break
                 if norm_sm not in discovered and _url_matches_filters(
                     norm_sm,
@@ -440,6 +455,7 @@ def map_site(
                     select_domains=sel_doms,
                     exclude_domains=exc_doms,
                     host_dns_cache=host_dns_cache,
+                    dns_lookups_left=dns_lookups_left,
                 ):
                     discovered[norm_sm] = {"url": norm_sm, "depth": 1, "score": 0.6}
 
@@ -539,12 +555,14 @@ def crawl_site(
     warnings: list[str] = []
     partial = False
 
-    if missing_urls and time.monotonic() < deadline:
-        rem = max(0.5, deadline - time.monotonic())
+    rem = deadline - time.monotonic()
+    if missing_urls and rem > 0:
 
         def _make_scrape_task(target_u: str) -> Callable[[], dict[str, Any]]:
             def _run() -> dict[str, Any]:
-                task_rem = max(0.5, deadline - time.monotonic())
+                task_rem = deadline - time.monotonic()
+                if task_rem <= 0:
+                    return {"error": "Request deadline reached"}
                 res = call_with_supported_kwargs(
                     scrape_func,
                     target_u,
@@ -564,7 +582,7 @@ def crawl_site(
         for u_res, p_res in completed:
             prefetched[u_res] = p_res
         for u_res, exc in errors:
-            prefetched[u_res] = {"error": str(exc)}
+            prefetched[u_res] = {"error": sanitize_error_text(exc)}
         if timed_out:
             partial = True
             warnings.append("Crawl timed out before fetching all discovered pages.")
@@ -704,12 +722,12 @@ def find_similar(
         # The seed page supplies the similarity signature. A scraper backend
         # failure (network error, unexpected exception) must degrade to a
         # URL/keyword-based query, not abort the whole request with a 500.
-        seed_scrape = {"error": str(exc)}
-        seed_scrape_error = str(exc)
+        seed_scrape = {"error": sanitize_error_text(exc)}
+        seed_scrape_error = sanitize_error_text(exc)
     seed_body = str(seed_scrape.get("content") or "") if isinstance(seed_scrape, dict) else ""
     seed_title = str(seed_scrape.get("title") or "") if isinstance(seed_scrape, dict) else ""
     if not seed_scrape_error and isinstance(seed_scrape, dict) and seed_scrape.get("error"):
-        seed_scrape_error = str(seed_scrape["error"])
+        seed_scrape_error = sanitize_error_text(seed_scrape["error"])
     if not seed_title and isinstance(seed_scrape, dict) and seed_scrape.get("raw_html"):
         seed_title = extract_html_title(str(seed_scrape["raw_html"]))
 

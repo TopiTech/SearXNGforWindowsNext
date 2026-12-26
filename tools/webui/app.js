@@ -61,6 +61,16 @@
           try { ctrl.abort(); } catch (e) {}
         });
         activeInlineControllers.clear();
+        document.querySelectorAll('.inline-scrape-drawer[data-loading="1"]').forEach(function (drawer) {
+          delete drawer.dataset.loading;
+          drawer.dataset.failed = '1';
+          drawer.textContent = '抽出が中断されました。再試行できます。';
+          var card = drawer.closest('.result-card');
+          if (card) {
+            var btn = card.querySelector('[data-action="toggle-scrape"]');
+            if (btn) btn.disabled = false;
+          }
+        });
       }
       function cancelPingRequests() {
         activePingControllers.forEach(function (ctrl) {
@@ -1397,6 +1407,7 @@
 
       function runUnifiedSearch(query) {
         cancelPendingRequest();
+        var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
@@ -1469,7 +1480,7 @@
               container.innerHTML = '<div class="empty-state"><h2>検索結果なし</h2><p>' + escapeHtml(norm.warnings.join(' / ')) + '</p></div>';
             }
             updateContextView();
-            if (state.mode === 'deep') updateUrlState(false);
+            if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
             if (signal.aborted || reqId !== activeRequestId) {
@@ -1928,6 +1939,7 @@
 
       function runClassicSearch(query, page) {
         cancelPendingRequest();
+        var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
@@ -1940,6 +1952,11 @@
 
         var container = document.getElementById('classic-results-container');
         var telPill = document.getElementById('classic-telemetry-pill');
+        var ansContainer = document.getElementById('classic-answers-container');
+        var pagBar = document.getElementById('classic-pagination-bar');
+        if (telPill) telPill.style.display = 'none';
+        if (ansContainer) ansContainer.innerHTML = '';
+        if (pagBar) pagBar.style.display = 'none';
         activeRequestContainer = container;
         renderSkeletonCards(container, parseInt(count, 10) || 5);
 
@@ -1998,7 +2015,7 @@
             }
 
             renderClassicSearchResults(res.results || [], query, page);
-            updateUrlState(false);
+            updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
             if (signal.aborted) {
@@ -2069,6 +2086,7 @@
        * ------------------------------------------------------------- */
       function runScrapeMode(targetUrl) {
         cancelPendingRequest();
+        var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
@@ -2142,7 +2160,7 @@
             card.appendChild(pre);
             container.appendChild(card);
             updateContextView();
-            if (state.mode === 'deep') updateUrlState(false);
+            if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
             if (signal.aborted) {
@@ -2180,6 +2198,16 @@
         }
       }
 
+      var engineSettingsGeneration = 0;
+      function setEngineMutationControlsDisabled(disabled) {
+        document.querySelectorAll(
+          '#settings-view input[type="checkbox"], #btn-enable-all-cat, #btn-disable-all-cat, ' +
+          '#btn-reset-engines-def, #btn-save-settings-engines, #btn-save-unsaved, #btn-discard-unsaved'
+        ).forEach(function (el) {
+          el.disabled = disabled;
+        });
+      }
+
       window.addEventListener('beforeunload', function (e) {
         if (state.togglesModified) {
           e.preventDefault();
@@ -2189,10 +2217,12 @@
       });
 
       addListener('btn-discard-unsaved', 'click', function () {
-        var discardBtn = document.getElementById('btn-discard-unsaved');
-        if (discardBtn) discardBtn.disabled = true;
+        engineSettingsGeneration += 1;
+        var capturedGen = engineSettingsGeneration;
+        setEngineMutationControlsDisabled(true);
         Promise.resolve(loadSettingsDashboard(true))
           .then(function (ok) {
+            if (engineSettingsGeneration !== capturedGen) return;
             if (ok !== false) {
               setUnsavedChanges(false);
               showToast('変更を破棄しました');
@@ -2201,7 +2231,7 @@
             }
           })
           .finally(function () {
-            if (discardBtn) discardBtn.disabled = false;
+            setEngineMutationControlsDisabled(false);
           });
       });
 
@@ -2284,6 +2314,7 @@
           chk.checked = !!e.enabled;
           chk.setAttribute('aria-label', (e.name || '検索エンジン') + ' の有効化/無効化');
           chk.addEventListener('change', function () {
+            engineSettingsGeneration += 1;
             e.enabled = chk.checked;
             e.status = e.enabled ? 'online' : 'disabled';
             dot.style.background = e.enabled ? 'var(--emerald)' : 'var(--text-muted)';
@@ -2521,6 +2552,7 @@
       });
 
       addListener('btn-enable-all-cat', 'click', function () {
+        engineSettingsGeneration += 1;
         var cat = state.settingsCurrentCat;
         state.settingsEngines.forEach(function (e) {
           if (!cat || (e.categories && e.categories.indexOf(cat) !== -1)) {
@@ -2535,6 +2567,7 @@
       });
 
       addListener('btn-disable-all-cat', 'click', function () {
+        engineSettingsGeneration += 1;
         var cat = state.settingsCurrentCat;
         state.settingsEngines.forEach(function (e) {
           if (!cat || (e.categories && e.categories.indexOf(cat) !== -1)) {
@@ -2549,6 +2582,7 @@
       });
 
       addListener('btn-reset-engines-def', 'click', function () {
+        engineSettingsGeneration += 1;
         state.settingsEngines.forEach(function (e) {
           e.enabled = !!e.default_enabled;
           e.status = e.enabled ? 'online' : 'disabled';
@@ -2564,11 +2598,13 @@
         if (saveBtn && saveBtn.disabled) return;
         var disabled = [];
         var enabled = [];
+        var submittedEnabled = {};
         state.settingsEngines.forEach(function (e) {
           var isEn = !!e.enabled;
           var defEn = !!e.default_enabled;
           var origEn = (e._origEnabled !== undefined) ? !!e._origEnabled : defEn;
           if (isEn !== defEn || isEn !== origEn) {
+            submittedEnabled[e.name] = isEn;
             if (isEn) enabled.push(e.name);
             else disabled.push(e.name);
           }
@@ -2582,6 +2618,8 @@
 
         var unsavedSaveBtn = document.getElementById('btn-save-unsaved');
         var unsavedDiscardBtn = document.getElementById('btn-discard-unsaved');
+        var capturedGen = ++engineSettingsGeneration;
+        setEngineMutationControlsDisabled(true);
         if (saveBtn) saveBtn.disabled = true;
         if (unsavedSaveBtn) unsavedSaveBtn.disabled = true;
         if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = true;
@@ -2592,18 +2630,22 @@
         })
           .then(parseJsonResponse)
           .then(function () {
+            if (engineSettingsGeneration !== capturedGen) return;
             state.settingsEngines.forEach(function (e) {
-              e._origEnabled = !!e.enabled;
+              if (Object.prototype.hasOwnProperty.call(submittedEnabled, e.name)) {
+                e._origEnabled = submittedEnabled[e.name];
+              }
             });
             showToast('検索エンジン構成を保存しました');
-            // Clear the dirty flag only after a confirmed save so the
-            // beforeunload guard stays active if the POST failed.
+            // Clear the dirty flag only after a confirmed save and only if no
+            // newer local edit occurred while the POST was in flight.
             setUnsavedChanges(false);
           })
           .catch(function (err) {
             showToast('保存に失敗しました' + (err && err.message ? ': ' + err.message : ''), true);
           })
           .finally(function () {
+            setEngineMutationControlsDisabled(false);
             if (saveBtn) saveBtn.disabled = false;
             if (unsavedSaveBtn) unsavedSaveBtn.disabled = false;
             if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = false;

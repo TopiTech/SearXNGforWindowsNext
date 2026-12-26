@@ -5,6 +5,7 @@ REM Usage:
 REM   Update-Upstream.bat
 REM   Update-Upstream.bat 74f1ca2
 
+cd /d "%~dp0"
 set "SYNC_SCRIPT=%~dp0tools\sync-upstream.ps1"
 set "SYNC_REF=%~1"
 if not defined SYNC_REF set "SYNC_REF=master"

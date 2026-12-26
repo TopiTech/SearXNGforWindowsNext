@@ -134,6 +134,12 @@ CONSOLIDATED_TOOLS_DEFINITIONS: list[dict[str, Any]] = [
                 "max_tokens": {"type": "integer", "default": 3000, "minimum": 500, "maximum": 16000},
                 "page": {"type": "integer", "default": 1, "minimum": 1},
                 "format": {"type": "string", "enum": ["markdown", "json_ai"], "default": "markdown"},
+                "timeout": {
+                    "type": "number",
+                    "description": "Optional request timeout in seconds (default 30 for research).",
+                    "minimum": 1,
+                    "maximum": 120,
+                },
             },
             "required": ["query"],
         },
@@ -675,6 +681,7 @@ def _build_inprocess_client(
 
         @staticmethod
         def retrieval_search(include_answer: bool = False, **kwargs: Any) -> dict[str, Any]:
+            t0 = time.monotonic()
             resp = agentic_search.execute_retrieval_search(
                 search_func=s_fn,
                 scrape_func=sc_fn,
@@ -686,8 +693,17 @@ def _build_inprocess_client(
             if include_answer and resp.results:
                 import llm_layer
 
+                raw_timeout = kwargs.get("timeout")
+                if raw_timeout is None:
+                    eff_timeout = searxng_client.get_timeout()
+                else:
+                    try:
+                        eff_timeout = float(raw_timeout)
+                    except TypeError, ValueError, OverflowError:
+                        eff_timeout = searxng_client.get_timeout()
+                rem_timeout = eff_timeout - (time.monotonic() - t0)
                 synth = llm_layer.OptionalLLMLayer().synthesize_answer(
-                    kwargs.get("query", ""), resp.results, depth="basic"
+                    kwargs.get("query", ""), resp.results, depth="basic", timeout=rem_timeout
                 )
                 if synth.get("answer"):
                     data["answer"] = synth["answer"]
@@ -1045,6 +1061,15 @@ def handle_tools_call(
             _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1
         )
         out_format = str(arguments.get("format") or "markdown").strip().lower()
+        parsed_timeout: float | None = None
+        raw_timeout = arguments.get("timeout")
+        if raw_timeout is not None and not isinstance(raw_timeout, bool):
+            try:
+                t_val = float(raw_timeout)
+                if math.isfinite(t_val) and 1.0 <= t_val <= 120.0:
+                    parsed_timeout = t_val
+            except TypeError, ValueError, OverflowError:
+                pass
 
         if w_mode == "research":
             res_kwargs: dict[str, Any] = {"query": query, "max_results": count}
@@ -1069,6 +1094,8 @@ def handle_tools_call(
                 res_kwargs["start_date"] = str(start_date)
             if end_date:
                 res_kwargs["end_date"] = str(end_date)
+            if parsed_timeout is not None:
+                res_kwargs["timeout"] = parsed_timeout
             data = client.research_query(**res_kwargs)
             is_error = bool(data.get("error"))
             structured_research = _build_structured_content(
@@ -1118,6 +1145,8 @@ def handle_tools_call(
             ret_kwargs["pageno"] = page
         if include_answer:
             ret_kwargs["include_answer"] = True
+        if parsed_timeout is not None:
+            ret_kwargs["timeout"] = parsed_timeout
         data = client.retrieval_search(**ret_kwargs)
         # Never re-synthesize over results that retrieval_search already excluded (e.g. prompt injection).
         if (

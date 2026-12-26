@@ -624,7 +624,7 @@ def _scrape_url_direct(
                         impersonate="chrome",
                         allow_redirects=False,
                         verify=verify_ssl,
-                        timeout=max(0.5, remaining_s),
+                        timeout=remaining_s,
                         stream=True,
                     )
                     if fb_resp.status_code in (301, 302, 303, 307, 308):
@@ -1584,15 +1584,20 @@ def _resolve_active_general_defaults(webapp_mod: Any = None, cookies: dict[str, 
             sxng_req = getattr(webapp_mod, "sxng_request", None)
             prefs = getattr(sxng_req, "preferences", None) if sxng_req else None
             if prefs and hasattr(prefs, "get_value"):
-                val_ac = str(prefs.get_value("autocomplete") or "").strip().lower()
-                if val_ac:
-                    pref_ac = val_ac
+                raw_ac = prefs.get_value("autocomplete")
+                if raw_ac is not None:
+                    val_ac = str(raw_ac).strip().lower()
+                    pref_ac = "off" if val_ac in ("", "off", "none", "0", "false") else val_ac
                 val_ss = str(prefs.get_value("safesearch") or "").strip()
                 if val_ss in ("0", "1", "2"):
                     pref_ss = val_ss
 
-    cookie_ac = (req_cookies.get("autocomplete") or "").strip().lower()
-    eff_ac = cookie_ac or pref_ac or default_ac
+    cookie_ac_raw = req_cookies.get("autocomplete")
+    if cookie_ac_raw is not None:
+        val_cookie_ac = cookie_ac_raw.strip().lower()
+        eff_ac = "off" if val_cookie_ac in ("", "off", "none", "0", "false") else val_cookie_ac
+    else:
+        eff_ac = pref_ac or default_ac
     cookie_ss = (req_cookies.get("safesearch") or "").strip()
     eff_ss = cookie_ss if cookie_ss in ("0", "1", "2") else (pref_ss or default_ss)
     return eff_ac, eff_ss
@@ -2166,7 +2171,13 @@ def sync_engines_to_settings_file_result(
             return EngineSyncResult(changed=False, settings_path=settings_path)
         except Exception as exc:  # noqa: BLE001 - safely handle file I/O or parsing failures without crashing
             logger.warning("Failed to sync engines to settings.yml: %s", exc)
-            return EngineSyncResult(changed=False, settings_path=settings_path, error=str(exc))
+            if isinstance(exc, PermissionError):
+                public_error = "settings.yml is not writable"
+            elif isinstance(exc, OSError):
+                public_error = "settings.yml could not be read or written"
+            else:
+                public_error = "settings.yml could not be parsed"
+            return EngineSyncResult(changed=False, settings_path=settings_path, error=public_error)
 
 
 def sync_engines_to_settings_file(
@@ -5110,6 +5121,16 @@ footer.ws-footer {
           try { ctrl.abort(); } catch (e) {}
         });
         activeInlineControllers.clear();
+        document.querySelectorAll('.inline-scrape-drawer[data-loading="1"]').forEach(function (drawer) {
+          delete drawer.dataset.loading;
+          drawer.dataset.failed = '1';
+          drawer.textContent = '抽出が中断されました。再試行できます。';
+          var card = drawer.closest('.result-card');
+          if (card) {
+            var btn = card.querySelector('[data-action="toggle-scrape"]');
+            if (btn) btn.disabled = false;
+          }
+        });
       }
       function cancelPingRequests() {
         activePingControllers.forEach(function (ctrl) {
@@ -6446,6 +6467,7 @@ footer.ws-footer {
 
       function runUnifiedSearch(query) {
         cancelPendingRequest();
+        var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
@@ -6518,7 +6540,7 @@ footer.ws-footer {
               container.innerHTML = '<div class="empty-state"><h2>検索結果なし</h2><p>' + escapeHtml(norm.warnings.join(' / ')) + '</p></div>';
             }
             updateContextView();
-            if (state.mode === 'deep') updateUrlState(false);
+            if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
             if (signal.aborted || reqId !== activeRequestId) {
@@ -6977,6 +6999,7 @@ footer.ws-footer {
 
       function runClassicSearch(query, page) {
         cancelPendingRequest();
+        var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
@@ -6989,6 +7012,11 @@ footer.ws-footer {
 
         var container = document.getElementById('classic-results-container');
         var telPill = document.getElementById('classic-telemetry-pill');
+        var ansContainer = document.getElementById('classic-answers-container');
+        var pagBar = document.getElementById('classic-pagination-bar');
+        if (telPill) telPill.style.display = 'none';
+        if (ansContainer) ansContainer.innerHTML = '';
+        if (pagBar) pagBar.style.display = 'none';
         activeRequestContainer = container;
         renderSkeletonCards(container, parseInt(count, 10) || 5);
 
@@ -7047,7 +7075,7 @@ footer.ws-footer {
             }
 
             renderClassicSearchResults(res.results || [], query, page);
-            updateUrlState(false);
+            updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
             if (signal.aborted) {
@@ -7118,6 +7146,7 @@ footer.ws-footer {
        * ------------------------------------------------------------- */
       function runScrapeMode(targetUrl) {
         cancelPendingRequest();
+        var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
         var signal = currentAbortController.signal;
@@ -7191,7 +7220,7 @@ footer.ws-footer {
             card.appendChild(pre);
             container.appendChild(card);
             updateContextView();
-            if (state.mode === 'deep') updateUrlState(false);
+            if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
             if (signal.aborted) {
@@ -7229,6 +7258,16 @@ footer.ws-footer {
         }
       }
 
+      var engineSettingsGeneration = 0;
+      function setEngineMutationControlsDisabled(disabled) {
+        document.querySelectorAll(
+          '#settings-view input[type="checkbox"], #btn-enable-all-cat, #btn-disable-all-cat, ' +
+          '#btn-reset-engines-def, #btn-save-settings-engines, #btn-save-unsaved, #btn-discard-unsaved'
+        ).forEach(function (el) {
+          el.disabled = disabled;
+        });
+      }
+
       window.addEventListener('beforeunload', function (e) {
         if (state.togglesModified) {
           e.preventDefault();
@@ -7238,10 +7277,12 @@ footer.ws-footer {
       });
 
       addListener('btn-discard-unsaved', 'click', function () {
-        var discardBtn = document.getElementById('btn-discard-unsaved');
-        if (discardBtn) discardBtn.disabled = true;
+        engineSettingsGeneration += 1;
+        var capturedGen = engineSettingsGeneration;
+        setEngineMutationControlsDisabled(true);
         Promise.resolve(loadSettingsDashboard(true))
           .then(function (ok) {
+            if (engineSettingsGeneration !== capturedGen) return;
             if (ok !== false) {
               setUnsavedChanges(false);
               showToast('変更を破棄しました');
@@ -7250,7 +7291,7 @@ footer.ws-footer {
             }
           })
           .finally(function () {
-            if (discardBtn) discardBtn.disabled = false;
+            setEngineMutationControlsDisabled(false);
           });
       });
 
@@ -7333,6 +7374,7 @@ footer.ws-footer {
           chk.checked = !!e.enabled;
           chk.setAttribute('aria-label', (e.name || '検索エンジン') + ' の有効化/無効化');
           chk.addEventListener('change', function () {
+            engineSettingsGeneration += 1;
             e.enabled = chk.checked;
             e.status = e.enabled ? 'online' : 'disabled';
             dot.style.background = e.enabled ? 'var(--emerald)' : 'var(--text-muted)';
@@ -7570,6 +7612,7 @@ footer.ws-footer {
       });
 
       addListener('btn-enable-all-cat', 'click', function () {
+        engineSettingsGeneration += 1;
         var cat = state.settingsCurrentCat;
         state.settingsEngines.forEach(function (e) {
           if (!cat || (e.categories && e.categories.indexOf(cat) !== -1)) {
@@ -7584,6 +7627,7 @@ footer.ws-footer {
       });
 
       addListener('btn-disable-all-cat', 'click', function () {
+        engineSettingsGeneration += 1;
         var cat = state.settingsCurrentCat;
         state.settingsEngines.forEach(function (e) {
           if (!cat || (e.categories && e.categories.indexOf(cat) !== -1)) {
@@ -7598,6 +7642,7 @@ footer.ws-footer {
       });
 
       addListener('btn-reset-engines-def', 'click', function () {
+        engineSettingsGeneration += 1;
         state.settingsEngines.forEach(function (e) {
           e.enabled = !!e.default_enabled;
           e.status = e.enabled ? 'online' : 'disabled';
@@ -7613,11 +7658,13 @@ footer.ws-footer {
         if (saveBtn && saveBtn.disabled) return;
         var disabled = [];
         var enabled = [];
+        var submittedEnabled = {};
         state.settingsEngines.forEach(function (e) {
           var isEn = !!e.enabled;
           var defEn = !!e.default_enabled;
           var origEn = (e._origEnabled !== undefined) ? !!e._origEnabled : defEn;
           if (isEn !== defEn || isEn !== origEn) {
+            submittedEnabled[e.name] = isEn;
             if (isEn) enabled.push(e.name);
             else disabled.push(e.name);
           }
@@ -7631,6 +7678,8 @@ footer.ws-footer {
 
         var unsavedSaveBtn = document.getElementById('btn-save-unsaved');
         var unsavedDiscardBtn = document.getElementById('btn-discard-unsaved');
+        var capturedGen = ++engineSettingsGeneration;
+        setEngineMutationControlsDisabled(true);
         if (saveBtn) saveBtn.disabled = true;
         if (unsavedSaveBtn) unsavedSaveBtn.disabled = true;
         if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = true;
@@ -7641,18 +7690,22 @@ footer.ws-footer {
         })
           .then(parseJsonResponse)
           .then(function () {
+            if (engineSettingsGeneration !== capturedGen) return;
             state.settingsEngines.forEach(function (e) {
-              e._origEnabled = !!e.enabled;
+              if (Object.prototype.hasOwnProperty.call(submittedEnabled, e.name)) {
+                e._origEnabled = submittedEnabled[e.name];
+              }
             });
             showToast('検索エンジン構成を保存しました');
-            // Clear the dirty flag only after a confirmed save so the
-            // beforeunload guard stays active if the POST failed.
+            // Clear the dirty flag only after a confirmed save and only if no
+            // newer local edit occurred while the POST was in flight.
             setUnsavedChanges(false);
           })
           .catch(function (err) {
             showToast('保存に失敗しました' + (err && err.message ? ': ' + err.message : ''), true);
           })
           .finally(function () {
+            setEngineMutationControlsDisabled(false);
             if (saveBtn) saveBtn.disabled = false;
             if (unsavedSaveBtn) unsavedSaveBtn.disabled = false;
             if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = false;
@@ -8905,6 +8958,30 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         exc_domains = _extract_domain_param(payload, "exclude_domains", "exclude_site")
 
         if out_fmt in ("json_ai", "evidence_json", "ai") or mode in ("balanced", "retrieval") or depth == "balanced":
+            unsupported = [
+                name
+                for name, raw in (
+                    (
+                        "focus_query",
+                        _first_present(
+                            request.values.get("focus_query"),
+                            request.values.get("focus_q"),
+                            payload.get("focus_query"),
+                            payload.get("focus_q"),
+                        ),
+                    ),
+                    ("max_scrape_length", raw_scrape_len),
+                    (
+                        "include_highlights",
+                        _first_present(request.values.get("include_highlights"), payload.get("include_highlights")),
+                    ),
+                )
+                if raw is not None and str(raw).strip() != ""
+            ]
+            if unsupported:
+                return jsonify(
+                    {"error": "Unsupported parameters for balanced/retrieval mode: " + ", ".join(unsupported)}
+                ), 400
             ret_mode = "balanced" if mode in ("balanced", "retrieval", "auto") or depth == "balanced" else mode
             res = execute_server_retrieval_search(
                 query=query.strip(),
@@ -8922,9 +8999,10 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                 timeout=timeout,
                 no_fallback=no_fallback,
             )
+            res_status = 400 if res.get("error_code") == "blocked" else 200
             if out_fmt in ("markdown", "md"):
-                return Response(res.get("markdown", ""), status=200, mimetype="text/markdown")
-            return jsonify(res), 200
+                return Response(res.get("markdown", ""), status=res_status, mimetype="text/markdown")
+            return jsonify(res), res_status
 
         res = execute_server_deep_search(
             query=query.strip(),

@@ -160,7 +160,7 @@ class URLNormalizer:
         if not raw:
             return ""
 
-        userinfo, at_sep, hostport = raw.rpartition("@")
+        _userinfo, _at_sep, hostport = raw.rpartition("@")
         h = hostport.strip()
         if not h:
             return raw
@@ -187,7 +187,7 @@ class URLNormalizer:
                     else:
                         port_suffix = port_part
                 norm_hostport = f"{ip6_part.lower()}{port_suffix}"
-                return f"{userinfo}@{norm_hostport}" if at_sep else norm_hostport
+                return norm_hostport
 
         # Standard IPv4 or hostname with optional port
         if h.count(":") == 1:
@@ -208,7 +208,7 @@ class URLNormalizer:
         h_clean = _encode_idna_host(h_part)
 
         norm_hostport = f"{h_clean}{port_suffix}"
-        return f"{userinfo}@{norm_hostport}" if at_sep else norm_hostport
+        return norm_hostport
 
     @classmethod
     def normalize_url(
@@ -249,6 +249,11 @@ class URLNormalizer:
 
         if not parsed.scheme and not parsed.netloc:
             return raw
+
+        # URLs carrying userinfo are rejected by the SSRF validator; never
+        # canonicalise or emit embedded credentials in citations/dedup keys.
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            return ""
 
         parsed_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True) if parsed.query else {}
 

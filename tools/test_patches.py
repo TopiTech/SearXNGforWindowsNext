@@ -5195,7 +5195,7 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
     def test_apply_patches_scrape_route_contains_bounded_decompression_guard(self) -> None:
         from pathlib import Path
 
-        src = Path("tools/apply-patches.py").read_text(encoding="utf-8")
+        src = (Path(__file__).resolve().parent / "apply-patches.py").read_text(encoding="utf-8")
         self.assertIn("iter_raw", src)
         self.assertIn("v26-decomp-bomb-fix", src)
 
@@ -5567,6 +5567,246 @@ class TestUnit4HardeningRegressions(unittest.TestCase):
         src = (Path(__file__).resolve().parent / "apply-patches.py").read_text(encoding="utf-8")
         self.assertIn("not args.json", src)
         self.assertIn("args.rollback_on_failure", src)
+
+
+class TestLayerAFoundationFixes(unittest.TestCase):
+    """Regression coverage for root-cause fixes in patch/config/automation foundations."""
+
+    def test_patch_settings_yml_all_six_targets_required_for_already_applied(self) -> None:
+        mixed = (
+            "SearxEngineCaptcha: 900\n"
+            "SearxEngineAccessDenied: 86400\n"
+            "SearxEngineTooManyRequests: 3600\n"
+            "cf_SearxEngineCaptcha: 1296000\n"
+            "cf_SearxEngineAccessDenied: 86400\n"
+            "recaptcha_SearxEngineCaptcha: 604800\n"
+        )
+        result = apply_patches.patch_settings_yml(mixed, "searx/settings.yml")
+        self.assertNotEqual(result, "ALREADY_APPLIED")
+        self.assertIn("SearxEngineAccessDenied: 900", result)
+        self.assertIn("cf_SearxEngineCaptcha: 3600", result)
+        self.assertIn("recaptcha_SearxEngineCaptcha: 3600", result)
+        self.assertEqual(apply_patches.patch_settings_yml(result, "searx/settings.yml"), "ALREADY_APPLIED")
+
+    def test_patch_settings_defaults_trailing_comment_and_trailing_comma(self) -> None:
+        import ast
+
+        commented = "OUTPUT_FORMATS = [\n    'html',\n    'json',  # keep\n]\n"
+        res = apply_patches.patch_settings_defaults(commented, "settings_defaults.py")
+        ast.parse(res)
+        self.assertIn("'json_lite'", res)
+        self.assertIn("# keep", res)
+
+        trailing_comma = "OUTPUT_FORMATS = ['html', 'json',]\n"
+        res2 = apply_patches.patch_settings_defaults(trailing_comma, "settings_defaults.py")
+        ast.parse(res2)
+        self.assertIn("'json_lite'", res2)
+
+        commented_inline = "OUTPUT_FORMATS = ['html', 'json']  # keep\n"
+        res3 = apply_patches.patch_settings_defaults(commented_inline, "settings_defaults.py")
+        ast.parse(res3)
+        self.assertIn("'json_lite'", res3)
+
+    def test_ai_webui_anchor_requires_module_level_def_run(self) -> None:
+        import ast
+
+        nested = "class Runner:\n    def run(self):\n        pass\n\n@app.route('/search')\ndef search():\n    pass\n"
+        res = apply_patches.patch_webapp_ai_webui(nested, "webapp.py")
+        ast.parse(res)
+        lines = res.splitlines()
+        idx = next(i for i, line in enumerate(lines) if line.startswith("# --- GenAI Next WebUI Integration ---"))
+        self.assertEqual(lines[idx + 1], "try:")
+        self.assertEqual(apply_patches.patch_webapp_ai_webui(res, "webapp.py"), "ALREADY_APPLIED")
+
+    def test_config_settings_json_lite_migration(self) -> None:
+        legacy = "search:\n  formats:\n    - html\n    - json\n\nserver:\n  port: 8888\n"
+        res = apply_patches.patch_config_settings_yml_json_lite_format(legacy, "config/settings.yml")
+        self.assertIn("    - json_lite\n", res)
+        self.assertEqual(
+            apply_patches.patch_config_settings_yml_json_lite_format(res, "config/settings.yml"),
+            "ALREADY_APPLIED",
+        )
+        inline = "search:\n  formats: [html, json]\n"
+        res2 = apply_patches.patch_config_settings_yml_json_lite_format(inline, "config/settings.yml")
+        self.assertIn("formats: [html, json, json_lite]", res2)
+        self.assertEqual(
+            apply_patches.patch_config_settings_yml_json_lite_format(res2, "config/settings.yml"),
+            "ALREADY_APPLIED",
+        )
+        inline_comment = "search:\n  formats: [html, json]  # keep\n"
+        res3 = apply_patches.patch_config_settings_yml_json_lite_format(inline_comment, "config/settings.yml")
+        self.assertIn("formats: [html, json, json_lite]  # keep", res3)
+        self.assertEqual(
+            apply_patches.patch_config_settings_yml_json_lite_format(res3, "config/settings.yml"),
+            "ALREADY_APPLIED",
+        )
+
+    def test_disable_engine_preserves_inline_comment_and_bom(self) -> None:
+        import tempfile
+
+        spec = importlib.util.spec_from_file_location(
+            "disable_missing_engines_layer_a",
+            os.path.join(os.path.dirname(__file__), "disable-missing-engines.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        process_file = mod.process_file
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engines_dir = os.path.join(tmpdir, "engines")
+            os.makedirs(engines_dir)
+            target = os.path.join(tmpdir, "settings.yml")
+            content = (
+                "\ufeffengines:\n"
+                "  - name: missing_mod\n"
+                "    engine: missing_mod\n"
+                "    inactive: false  # re-enable later\n"
+            )
+            with open(target, "w", encoding="utf-8", newline="") as f:
+                f.write(content)
+            self.assertTrue(process_file(target, engines_dir))
+            with open(target, "rb") as f:
+                raw = f.read()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+            text = raw.decode("utf-8")
+            self.assertIn("inactive: true  # re-enable later", text)
+
+            empty_value = (
+                "engines:\n  - name: missing_mod\n    engine: missing_mod\n    inactive:\n    categories: [general]\n"
+            )
+            with open(target, "w", encoding="utf-8", newline="") as f:
+                f.write(empty_value)
+            self.assertTrue(process_file(target, engines_dir))
+            with open(target, "r", encoding="utf-8") as f:
+                patched = f.read()
+            self.assertIn("inactive: true", patched)
+            self.assertIn("categories: [general]", patched)
+
+    def test_transaction_rollback_preserves_bom_and_invalidates_unknown_commit(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = os.path.join(tmpdir, "sample.py")
+            original = "\ufeff# comment\r\nx = 1\r\n"
+            with open(target, "w", encoding="utf-8", newline="") as f:
+                f.write(original)
+            tx = apply_patches.PatchTransaction(backup_dir=os.path.join(tmpdir, "backups"))
+            tx.record_original(target, original)
+            tx.persist_backups()
+            with open(target, "w", encoding="utf-8", newline="") as f:
+                f.write("x = 2\n")
+            tx.rollback()
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), original.encode("utf-8"))
+
+    def test_strip_url_credentials(self) -> None:
+        self.assertEqual(
+            apply_patches._strip_url_credentials("https://user:token@github.com/searxng/searxng.git"),
+            "https://github.com/searxng/searxng.git",
+        )
+        self.assertEqual(
+            apply_patches._strip_url_credentials("https://github.com/searxng/searxng.git"),
+            "https://github.com/searxng/searxng.git",
+        )
+
+    def test_check_and_rollback_are_mutually_exclusive(self) -> None:
+        import subprocess
+        import sys
+
+        script = os.path.join(os.path.dirname(__file__), "apply-patches.py")
+        proc = subprocess.run(
+            [sys.executable, script, "--check", "--rollback"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--check cannot be combined with --rollback", proc.stderr)
+
+    def test_ensure_secret_key_fails_closed_when_icacls_fails(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "ensure_secret_key_fail_closed", os.path.join(os.path.dirname(__file__), "ensure-secret-key.py")
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with (
+            mock.patch("sys.platform", "win32"),
+            mock.patch.dict(os.environ, {"USERNAME": "win_user"}, clear=True),
+            mock.patch("subprocess.run") as mock_run,
+        ):
+            mock_run.return_value = types.SimpleNamespace(returncode=5)
+            self.assertFalse(mod.set_file_permissions(r"C:\fake\secret.key"))
+            with (
+                mock.patch.object(mod, "_read_key", return_value="f" * 64),
+                mock.patch.object(mod, "_ensure_settings_file"),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+            ):
+                self.assertEqual(mod.main(), 1)
+                self.assertEqual(out.getvalue(), "")
+
+    def test_json_lite_serializer_omits_heavy_template_field(self) -> None:
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        deployed = (root / "python" / "Lib" / "site-packages" / "searx" / "webutils.py").read_text(encoding="utf-8")
+        patch_src = (root / "tools" / "apply-patches.py").read_text(encoding="utf-8")
+        for src in (deployed, patch_src):
+            self.assertNotIn("'length', 'template', 'engine'", src)
+
+        import json
+        import urllib.parse
+
+        from searx import webutils
+        from searx.result_types._base import LegacyResult
+        from searx.results import ResultContainer
+        from searx.search.models import SearchQuery
+
+        rc = ResultContainer()
+        rc.extend(
+            None,
+            [
+                LegacyResult(
+                    title="T",
+                    url="https://example.com",
+                    content="C",
+                    template="default.html",
+                    positions=[1, 2],
+                    parsed_url=urllib.parse.urlparse("https://example.com"),
+                    pretty_url="example.com",
+                )
+            ],
+        )
+        payload = json.loads(webutils.get_json_lite_response(SearchQuery("test", []), rc))
+        allowed_lite_keys = {
+            "title",
+            "url",
+            "content",
+            "source",
+            "engine",
+            "engines",
+            "score",
+            "publishedDate",
+            "category",
+            "img_src",
+            "thumbnail",
+            "metadata",
+            "iframe_src",
+            "audio_src",
+            "length",
+            "author",
+        }
+        item_keys = set(payload["results"][0].keys())
+        self.assertEqual(
+            item_keys
+            & {"template", "positions", "parsed_url", "pretty_url", "thumbnail_src", "resolution", "published_date"},
+            set(),
+        )
+        self.assertTrue(item_keys.issubset(allowed_lite_keys))
+        self.assertTrue({"title", "url", "content", "source"}.issubset(item_keys))
 
 
 if __name__ == "__main__":

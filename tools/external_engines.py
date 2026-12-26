@@ -107,7 +107,9 @@ def fetch_official_api_results(
     if brave_key:
 
         def _fetch_brave() -> list[dict[str, Any]]:
-            rem = max(0.2, deadline - time.monotonic())
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return []
             params: dict[str, Any] = {"q": clean_query, "count": eff_count}
             fresh_map = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
             if clean_time_range in fresh_map:
@@ -153,7 +155,9 @@ def fetch_official_api_results(
     if gcse_key and gcse_cx:
 
         def _fetch_gcse() -> list[dict[str, Any]]:
-            rem = max(0.2, deadline - time.monotonic())
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return []
             params: dict[str, Any] = {"cx": gcse_cx, "q": clean_query, "num": min(eff_count, 10)}
             dr_map = {"day": "d1", "week": "w1", "month": "m1", "year": "y1"}
             if clean_time_range in dr_map:
@@ -196,7 +200,9 @@ def fetch_official_api_results(
     if serper_key:
 
         def _fetch_serper() -> list[dict[str, Any]]:
-            rem = max(0.2, deadline - time.monotonic())
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return []
             payload: dict[str, Any] = {"q": clean_query, "num": eff_count}
             tbs_map = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
             if clean_time_range in tbs_map:

@@ -29,6 +29,7 @@ import retrieval_service
 from callable_compat import call_with_supported_kwargs
 from lexical_rerank import MultilingualTokenizer
 from passage_chunker import SecurityScanner
+from retrieval_models import sanitize_error_text
 from url_normalizer import URLNormalizer, get_dedup_key, is_safe_retrieval_url, normalize_domain_list
 
 # High-authority primary domains (Documentation, Source Repositories, Standards)
@@ -912,7 +913,7 @@ class SpeculativeFetcher:
                     return {"is_scraped": True, "full_content": content, "scrape_error": ""}
                 return {"is_scraped": False, "full_content": "", "scrape_error": "本文が見つかりませんでした"}
             except Exception as e:  # noqa: BLE001 - one failed page must not abort the batch
-                return {"is_scraped": False, "full_content": "", "scrape_error": str(e)}
+                return {"is_scraped": False, "full_content": "", "scrape_error": sanitize_error_text(e)}
 
         # Daemon threads are essential here: futures that exceed the wall-clock
         # budget are abandoned, but their underlying scrapes keep running. With the
@@ -981,7 +982,7 @@ class SpeculativeFetcher:
                 item.scrape_error = str(outcome.get("scrape_error") or "")
             except Exception as exc:  # noqa: BLE001
                 item.is_scraped = False
-                item.scrape_error = str(exc)
+                item.scrape_error = sanitize_error_text(exc)
         for fut in not_done:
             fut.cancel()
             item = future_to_item[fut]
@@ -1094,10 +1095,10 @@ class TokenBudgeter:
 
         footer_header = "\n---\n**Citations & Sources:**"
         # Reserve estimated token budget for the citations list so packing respects max_tokens.
-        reserved_lines = [
-            f"- [{i}] [{(it.title or 'Untitled')[:60]}]({it.url}) *(omitted due to token budget)*"
-            for i, it in enumerate(items, 1)
-        ]
+        reserved_lines = []
+        for i, it in enumerate(items, 1):
+            safe_title, safe_url = retrieval_models.escape_markdown_link((it.title or "Untitled")[:60], it.url)
+            reserved_lines.append(f"- [{i}] [{safe_title}]({safe_url}) *(omitted due to token budget)*")
         footer_reserve = cls.estimate_tokens(footer_header + "\n" + "\n".join(reserved_lines))
         effective_budget = max(80, max_tokens - min(footer_reserve, max_tokens // 3))
         current_tokens = cls.estimate_tokens("".join(lines))
@@ -1263,7 +1264,7 @@ def execute_scrape_pipeline(
     try:
         scrape_res = call_with_supported_kwargs(scrape_func, clean_url, **scrape_kwargs)
     except Exception as exc:  # noqa: BLE001 - a scraper backend failure must not crash the pipeline
-        scrape_res = {"error": str(exc)}
+        scrape_res = {"error": sanitize_error_text(exc)}
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     dom = extract_domain(clean_url)
@@ -1460,7 +1461,7 @@ def execute_unified_search(
                 **extra_kwargs,
             )
         except Exception as exc:  # noqa: BLE001 - backend failure must not crash unified search
-            err_text = str(exc)
+            err_text = sanitize_error_text(exc)
             return {
                 "mode": "balanced",
                 "search_depth": norm_depth,
@@ -1568,7 +1569,7 @@ def execute_unified_search(
     try:
         search_res = call_with_supported_kwargs(search_func, **search_kwargs)
     except Exception as exc:  # noqa: BLE001 - a search backend failure must not crash the pipeline
-        search_res = {"error": str(exc)}
+        search_res = {"error": sanitize_error_text(exc)}
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     if not isinstance(search_res, dict):

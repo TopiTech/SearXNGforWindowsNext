@@ -2691,5 +2691,220 @@ class TestUnit2And3PipelineRegressions(unittest.TestCase):
         self.assertIn("after", md)
 
 
+class TestLayerBCFixes(unittest.TestCase):
+    """Regression coverage for root-cause fixes in data, budget, API and prompt boundaries."""
+
+    def test_caller_timeout_cannot_exceed_enforced_per_engine_budget(self) -> None:
+        seen: list[float] = []
+
+        def _search(**kwargs: Any) -> dict[str, Any]:
+            seen.append(float(kwargs["timeout"]))
+            return {"results": []}
+
+        svc = RetrievalService(search_func=_search)
+        svc.search("python", mode="balanced", timeout=20.0)
+        self.assertTrue(seen)
+        self.assertLessEqual(max(seen), BUDGETS["balanced"].per_engine_timeout_ms / 1000.0)
+
+    def test_vertical_domain_hint_does_not_override_explicit_exclude(self) -> None:
+        def _search(**kwargs: Any) -> dict[str, Any]:
+            return {
+                "results": [
+                    {"url": "https://github.com/org/repo", "title": "Repo", "content": "code"},
+                    {"url": "https://example.com/docs", "title": "Docs", "content": "guide"},
+                ]
+            }
+
+        svc = RetrievalService(search_func=_search)
+        resp = svc.search("python", mode="fast", category="github", exclude_domains="github.com")
+        urls = [r.url for r in resp.results]
+        self.assertIn("https://example.com/docs", urls)
+        self.assertNotIn("https://github.com/org/repo", urls)
+
+    def test_userinfo_urls_are_never_normalized_or_emitted_as_citations(self) -> None:
+        from url_normalizer import normalize_url
+
+        self.assertEqual(normalize_url("https://user:pass@example.com/a"), "")
+        self.assertEqual(URLNormalizer.normalize_host("user:pass@example.com:8080", "https"), "example.com:8080")
+        self.assertEqual(URLNormalizer.normalize_host("[::1]:8080", "https"), "[::1]:8080")
+
+        def _search(**kwargs: Any) -> dict[str, Any]:
+            return {
+                "results": [
+                    {"url": "https://user:pass@example.com/secret", "title": "Cred", "content": "hidden"},
+                    {"url": "https://example.com/public", "title": "Public", "content": "ok"},
+                ]
+            }
+
+        resp = RetrievalService(search_func=_search).search("python", mode="fast")
+        self.assertEqual([r.url for r in resp.results], ["https://example.com/public"])
+
+    def test_country_does_not_split_cache_key_without_official_apis(self) -> None:
+        import retrieval_service
+        from retrieval_cache import RetrievalCache
+
+        cache = RetrievalCache(db_path=":memory:", enabled=True)
+        calls: list[str] = []
+
+        def _search(**kwargs: Any) -> dict[str, Any]:
+            calls.append(kwargs["query"])
+            return {"results": [{"url": "https://example.com/a", "title": "A", "content": "a"}]}
+
+        svc = RetrievalService(search_func=_search, cache=cache)
+        with patch.object(retrieval_service, "has_official_apis_configured", return_value=False):
+            svc._fetch_query_results_cached(query="asyncio", country="JP")
+            svc._fetch_query_results_cached(query="asyncio", country="US")
+        self.assertEqual(len(calls), 1)
+
+    def test_narrow_scrape_backend_is_bounded_by_wall_clock(self) -> None:
+        def _slow_scrape(url: str) -> dict[str, Any]:
+            time.sleep(0.3)
+            return {"url": url, "content": "late"}
+
+        svc = RetrievalService(scrape_func=_slow_scrape)
+        t0 = time.monotonic()
+        res = svc._scrape_page("https://example.com/slow", timeout=0.05)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res, {"error": "Scrape timed out"})
+        self.assertLess(elapsed, 0.25)
+
+    def test_rank_fusion_does_not_collapse_distinct_multi_engine_items(self) -> None:
+        from rank_fusion import ReciprocalRankFusion
+
+        runs = [
+            {
+                "query": "q",
+                "results": [
+                    {"url": "https://a.example/1", "title": "A1", "engines": ["alpha", "beta"]},
+                    {"url": "https://a.example/2", "title": "A2", "engines": ["alpha", "beta"]},
+                ],
+            }
+        ]
+        fused = ReciprocalRankFusion().fuse_query_runs(runs)
+        self.assertEqual({it["url"] for it in fused}, {"https://a.example/1", "https://a.example/2"})
+
+    def test_malformed_cached_page_metadata_is_tolerated(self) -> None:
+        from types import SimpleNamespace
+
+        svc = RetrievalService()
+        entry = SimpleNamespace(
+            url="https://example.com/p",
+            content="body",
+            markdown="body",
+            raw_html="",
+            title="T",
+            metadata={"images": 42, "scraped_max_length": "500", "is_truncated": True},
+            is_stale=False,
+        )
+        formatted = svc._format_cached_page(
+            entry, "https://example.com/p", output_format="markdown", include_images=True
+        )
+        self.assertEqual(formatted["images"], [])
+
+        cache = MagicMock()
+        cache.enabled = True
+        cache.get_page.return_value = entry
+        svc.cache = cache
+        res = svc._scrape_page_cached("https://example.com/p", max_length=500)
+        self.assertTrue(res.get("_cache_hit"))
+        bad_meta = SimpleNamespace(
+            **{**entry.__dict__, "metadata": {"images": 42, "scraped_max_length": "invalid", "is_truncated": True}}
+        )
+        cache.get_page.return_value = bad_meta
+        res2 = svc._scrape_page_cached("https://example.com/p")
+        self.assertTrue(res2.get("_cache_hit"))
+        self.assertEqual(res2.get("images"), [])
+
+    def test_error_text_sanitization_redacts_credentials_and_paths(self) -> None:
+        from retrieval_models import sanitize_error_text
+
+        msg = sanitize_error_text(
+            RuntimeError("failed https://alice:s3cr3t@example.com/x C:\\Users\\alice\\secret.key /etc/passwd")
+        )
+        self.assertNotIn("s3cr3t", msg)
+        self.assertNotIn("C:\\Users", msg)
+        self.assertNotIn("/etc/passwd", msg)
+        self.assertIn("<path>", msg)
+
+    def test_tavily_days_fractional_rejected(self) -> None:
+        import compat_api
+
+        res, status = compat_api.handle_tavily_search(
+            {"query": "python", "days": 0.5}, search_func=lambda **k: {}, scrape_func=lambda **k: {}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("days", res["error"])
+
+    def test_telemetry_recorded_on_empty_query(self) -> None:
+        import retrieval_service
+
+        with patch.object(retrieval_service, "get_telemetry") as mock_get:
+            svc = RetrievalService()
+            resp = svc.search("")
+            self.assertEqual(resp.results, [])
+            mock_get.return_value.record_request.assert_called_once()
+
+    def test_map_site_multi_depth_not_blocked_by_global_breadth_cap(self) -> None:
+        from crawler import map_site
+
+        def _scrape(url: str, **kwargs: Any) -> dict[str, Any]:
+            if url.endswith("/a"):
+                html = '<a href="https://example.com/b">b</a>'
+            elif url.endswith("/b"):
+                html = '<a href="https://example.com/c">c</a>'
+            else:
+                html = ""
+            return {"url": url, "raw_html": html, "content": ""}
+
+        res = map_site("https://example.com/a", scrape_func=_scrape, max_depth=3, max_breadth=1, limit=10)
+        self.assertIn("https://example.com/c", res["results"])
+
+    def test_pack_markdown_escapes_omitted_citation_links(self) -> None:
+        from agentic_search import SearchResultItem, TokenBudgeter
+
+        items = [
+            SearchResultItem(
+                title="Bad](https://evil.example)",
+                url="https://example.com/p",
+                domain="example.com",
+                content="x" * 50,
+                score=0.9,
+            )
+            for _ in range(7)
+        ]
+        md = TokenBudgeter.pack_markdown("q", items, max_tokens=180)
+        self.assertIn("omitted due to token budget", md)
+        self.assertNotIn("Bad](https://evil.example)](https://example.com/p)", md)
+
+    def test_cache_pending_touches_bounded_when_sqlite_writes_fail(self) -> None:
+        import sqlite3
+        import tempfile
+
+        from retrieval_cache import RetrievalCache
+
+        class _UnwritableConn(sqlite3.Connection):
+            def executemany(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise sqlite3.Error("database is locked")
+
+        real_connect = sqlite3.connect
+
+        def _connect_with_factory(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            return real_connect(*args, factory=_UnwritableConn, **kwargs)
+
+        import retrieval_cache
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(retrieval_cache.sqlite3, "connect", side_effect=_connect_with_factory):
+                cache = RetrievalCache(db_path=os.path.join(tmpdir, "cache.db"), enabled=True)
+            try:
+                key = cache.build_search_key("bounded touches")
+                cache.put_search(key, "bounded touches", {"results": [{"url": "https://example.com/a"}]})
+                for _ in range(150):
+                    self.assertIsNotNone(cache.get_search(key))
+                self.assertLessEqual(len(cache._pending_search_touch), 64)
+            finally:
+                cache.close()
+
+
 if __name__ == "__main__":
     unittest.main()

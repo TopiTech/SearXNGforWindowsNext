@@ -77,7 +77,7 @@ search:
     recaptcha_SearxEngineCaptcha: 3600
 
   # remove format to deny access, use lower case.
-  # formats: [html, csv, json, rss]
+  # formats: [html, csv, json, json_lite, rss]
   formats:
     - html
     - json

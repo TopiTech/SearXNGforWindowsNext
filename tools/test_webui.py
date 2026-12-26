@@ -3130,18 +3130,9 @@ class TestAIWorkspaceSourceLoading(unittest.TestCase):
 
     def test_embedded_snapshot_matches_webui_sources(self) -> None:
         """The fallback copy must stay identical to the tools/webui sources."""
-        webui_dir = os.path.join(SCRIPT_DIR, "webui")
+        from webui import bundle
 
-        def _read(name: str) -> str:
-            with open(os.path.join(webui_dir, name), encoding="utf-8") as f:
-                return f.read()
-
-        composed = (
-            _read("template.html")
-            .replace("{{ CSS }}", _read("styles.css"))
-            .replace("{{ BODY }}", _read("body.html"))
-            .replace("{{ JS }}", _read("app.js"))
-        )
+        composed = bundle.build_ai_workspace_html()
         self.assertEqual(
             composed,
             webui_next._EMBEDDED_AI_WORKSPACE_HTML,
@@ -3808,6 +3799,84 @@ class TestUnit5And6WebUIRegressions(unittest.TestCase):
         self.assertIn("[^*\\n<>]+", html)
         self.assertIn("ctx-output-panel", html)
         self.assertIn("state.maxTokens", html)
+
+
+class TestLayerDFixes(unittest.TestCase):
+    """Regression coverage for WebUI async state, preference introspection, error and API boundaries."""
+
+    def test_explicit_autocomplete_off_is_not_reported_as_enabled(self) -> None:
+        class _Prefs:
+            def __init__(self, value: str | None) -> None:
+                self._value = value
+
+            def get_value(self, name: str) -> str | None:
+                return self._value if name == "autocomplete" else None
+
+        default_ss = webui_next._resolve_general_defaults(None)[1]
+        fake = types.SimpleNamespace(sxng_request=types.SimpleNamespace(preferences=_Prefs("")))
+        self.assertEqual(webui_next._resolve_active_general_defaults(fake, {}), ("off", default_ss))
+        self.assertEqual(
+            webui_next._resolve_active_general_defaults(fake, {"autocomplete": "off"}), ("off", default_ss)
+        )
+        self.assertEqual(webui_next._resolve_active_general_defaults(None, {"autocomplete": ""}), ("off", default_ss))
+        enabled = types.SimpleNamespace(sxng_request=types.SimpleNamespace(preferences=_Prefs("duckduckgo")))
+        self.assertEqual(webui_next._resolve_active_general_defaults(enabled, {}), ("duckduckgo", default_ss))
+
+    def test_settings_sync_error_does_not_leak_filesystem_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "settings.yml")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("search:\n  formats: [html, json]\n")
+            with patch("webui_next.os.replace", side_effect=PermissionError(13, "Permission denied", path)):
+                res = webui_next.sync_engines_to_settings_file_result(disabled_engines=["google"], settings_path=path)
+            self.assertFalse(res.changed)
+            self.assertNotIn(tmpdir, res.error or "")
+            self.assertNotIn("Permission denied", res.error or "")
+
+    def test_deep_search_balanced_rejects_unsupported_deep_only_params(self) -> None:
+        app = Flask(__name__)
+        fake_webapp = types.SimpleNamespace(app=app, sxng_request=None)
+        webui_next.register_next_webui(app, fake_webapp)
+        client = app.test_client()
+        with patch.object(webui_next, "execute_server_retrieval_search") as mock_exec:
+            resp = client.post("/deep_search", json={"query": "python", "mode": "balanced", "focus_query": "asyncio"})
+            self.assertEqual(resp.status_code, 400)
+            self.assertIn("focus_query", resp.get_json()["error"])
+            self.assertEqual(mock_exec.call_count, 0)
+        with patch.object(
+            webui_next, "execute_server_retrieval_search", return_value={"error_code": "blocked", "error": "x"}
+        ):
+            resp2 = client.post("/deep_search", json={"query": "python", "mode": "balanced"})
+            self.assertEqual(resp2.status_code, 400)
+
+    def test_frontend_async_cleanup_and_state_guard_invariants(self) -> None:
+        html = webui_next.AI_WORKSPACE_HTML
+        self.assertIn('.inline-scrape-drawer[data-loading="1"]', html)
+        self.assertIn("engineSettingsGeneration !== capturedGen", html)
+        self.assertIn("var urlSyncReplace = suppressUrlSync;", html)
+        self.assertIn("if (ansContainer) ansContainer.innerHTML = '';", html)
+        self.assertIn("setEngineMutationControlsDisabled(true);", html)
+        self.assertIn("setEngineMutationControlsDisabled(false);", html)
+
+    def test_deployed_scrape_html_extractor_handles_omitted_head_close(self) -> None:
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        site_packages = str(root / "python" / "Lib" / "site-packages")
+        webapp_src = (root / "python" / "Lib" / "site-packages" / "searx" / "webapp.py").read_text(encoding="utf-8")
+        patch_src = (root / "tools" / "apply-patches.py").read_text(encoding="utf-8")
+        for src in (webapp_src, patch_src):
+            self.assertIn("if self._ignore_tag == 'head' and tag_l == 'body':", src)
+
+        if site_packages not in sys.path:
+            sys.path.insert(0, site_packages)
+        with patch.dict(os.environ, {"SEARXNG_SECRET": "a" * 64}):
+            from searx import webapp as deployed_webapp
+
+            extractor = deployed_webapp._SxngHTMLTextExtractor()
+            extractor.feed("<html><head><title>Ignored</title><body><p>Visible Body</p></body></html>")
+            extractor.close()
+            self.assertIn("Visible Body", extractor.get_text())
 
 
 if __name__ == "__main__":

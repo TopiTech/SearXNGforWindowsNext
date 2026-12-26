@@ -740,9 +740,12 @@ class RetrievalCache:
         rows = [(ts, key) for key, ts in pending.items()]
         try:
             self._conn.executemany(f"UPDATE {table} SET last_accessed = ? WHERE {key_col} = ?", rows)
-            pending.clear()
         except sqlite3.Error:
             pass
+        finally:
+            # Touch timestamps are best-effort LRU hints; dropping them on a
+            # failed write keeps the pending buffer bounded under DB errors.
+            pending.clear()
 
     def invalidate_search(self) -> int:
         """Clear cached search results while leaving scraped page cache and engine stats intact."""

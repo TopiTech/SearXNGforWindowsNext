@@ -20,6 +20,25 @@ from query_pipeline import ProcessedQuery
 from rank_fusion import ScoreComponents
 from url_normalizer import extract_domain
 
+_CREDENTIAL_IN_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/@:@]+):([^\s/@]+)@")
+_WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>|]{2,}")
+_POSIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/\-])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
+
+
+def sanitize_error_text(exc: BaseException | str) -> str:
+    """Return a client-safe error string without credentials, local paths, or stack traces.
+
+    Short exception messages (used by tests and API consumers) are preserved,
+    while sensitive tokens embedded in URLs/paths are redacted and unbounded
+    messages are capped.
+    """
+    text = str(exc)
+    text = _CREDENTIAL_IN_URL_RE.sub(r"\1***:***@", text)
+    text = _WINDOWS_PATH_RE.sub("<path>", text)
+    text = _POSIX_PATH_RE.sub("<path>", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:300]
+
 
 @dataclass(frozen=True)
 class ModeBudget:
