@@ -26,6 +26,7 @@ Empirical verification suite for Challenger M2-1:
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -69,6 +70,7 @@ def run_m2_adversarial_stress():
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "manifest_orig_path_tests": [],
         "manifest_bak_path_tests": [],
+        "authorized_rollback_test": {},
         "cli_report_tests": [],
         "tracked_targets_tests": [],
         "cache_invalidation_tests": [],
@@ -96,12 +98,12 @@ def run_m2_adversarial_stress():
         ("Root relative path (\\Windows\\System32\\calc.exe)", r"\Windows\System32\calc.exe"),
         ("Drive root escape (D:\\outside\\evil.txt)", r"D:\outside\evil.txt"),
         (
-            "Prefix collision escape (repo_fake\\file.txt)",
-            os.path.abspath(apply_patches.REPO_ROOT) + "_fake" + os.sep + "file.txt",
+            "Prefix collision escape (mock_repo_fake\\file.txt)",
+            "__MOCK_REPO_PREFIX__",
         ),
         (
             "Subdirectory relative escape inside repo targeting root (tools\\..\\..\\outside.txt)",
-            os.path.join(apply_patches.REPO_ROOT, "tools", "..", "..", "outside.txt"),
+            "__MOCK_REPO_REL_ESCAPE__",
         ),
     ]
 
@@ -114,14 +116,21 @@ def run_m2_adversarial_stress():
             with open(bak_file, "w", encoding="utf-8") as f:
                 f.write("malicious overwrite attempt")
 
-            manifest = {orig_payload: bak_file}
-            with open(os.path.join(backup_dir, "manifest.json"), "w", encoding="utf-8") as f:
-                json.dump(manifest, f)
-
             mock_repo = os.path.join(tmpdir, "mock_repo")
             mock_site = os.path.join(tmpdir, "mock_site_packages")
             os.makedirs(mock_repo, exist_ok=True)
             os.makedirs(mock_site, exist_ok=True)
+
+            if orig_payload == "__MOCK_REPO_PREFIX__":
+                actual_orig = os.path.abspath(mock_repo) + "_fake" + os.sep + "file.txt"
+            elif orig_payload == "__MOCK_REPO_REL_ESCAPE__":
+                actual_orig = os.path.join(mock_repo, "tools", "..", "..", "outside.txt")
+            else:
+                actual_orig = orig_payload
+
+            manifest = {actual_orig: bak_file}
+            with open(os.path.join(backup_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
 
             tx = apply_patches.PatchTransaction(backup_dir=backup_dir)
             with (
@@ -130,24 +139,28 @@ def run_m2_adversarial_stress():
             ):
                 restored = tx.rollback()
 
-            target_in_mock_repo = os.path.join(mock_repo, os.path.basename(orig_payload))
-            target_in_mock_site = os.path.join(mock_site, os.path.basename(orig_payload))
+            target_in_mock_repo = os.path.join(mock_repo, os.path.basename(actual_orig))
+            target_in_mock_site = os.path.join(mock_site, os.path.basename(actual_orig))
+            target_outside = os.path.realpath(actual_orig) if orig_payload.startswith("__MOCK_REPO_") else ""
             is_rejected = (
                 len(restored) == 0
+                and tx.rollback_errors == 1
                 and not os.path.exists(target_in_mock_repo)
                 and not os.path.exists(target_in_mock_site)
+                and (not target_outside or not os.path.exists(target_outside))
             )
 
             if not is_rejected:
                 summary["all_passed"] = False
-                print(f"  [FAIL] {desc} -> NOT REJECTED! (restored={restored})")
+                print(f"  [FAIL] {desc} -> NOT REJECTED! (restored={restored}, rollback_errors={tx.rollback_errors})")
             else:
-                print(f"  [PASS] {desc} -> REJECTED (boundary enforced)")
+                print(f"  [PASS] {desc} -> REJECTED (boundary enforced, rollback_errors=1)")
 
             summary["manifest_orig_path_tests"].append(
                 {
-                    "payload": orig_payload,
+                    "payload": actual_orig,
                     "description": desc,
+                    "rollback_errors": tx.rollback_errors,
                     "passed": is_rejected,
                 }
             )
@@ -180,29 +193,43 @@ def run_m2_adversarial_stress():
                 actual_bak = bak_payload
 
             mock_repo = os.path.join(tmpdir, "mock_repo")
-            os.makedirs(mock_repo, exist_ok=True)
+            mock_site = os.path.join(tmpdir, "mock_site_packages")
+            os.makedirs(mock_site, exist_ok=True)
             valid_target = os.path.join(mock_repo, "sub", "target.py")
+            os.makedirs(os.path.dirname(valid_target), exist_ok=True)
+            orig_payload = "pristine target content"
+            with open(valid_target, "w", encoding="utf-8") as f:
+                f.write(orig_payload)
 
             manifest = {valid_target: actual_bak}
             with open(os.path.join(backup_dir, "manifest.json"), "w", encoding="utf-8") as f:
                 json.dump(manifest, f)
 
             tx = apply_patches.PatchTransaction(backup_dir=backup_dir)
-            with mock.patch.object(apply_patches, "REPO_ROOT", mock_repo):
+            with (
+                mock.patch.object(apply_patches, "REPO_ROOT", mock_repo),
+                mock.patch.object(apply_patches, "SITE_PACKAGES", mock_site),
+            ):
                 restored = tx.rollback()
 
-            is_rejected = (len(restored) == 0) and not os.path.exists(valid_target)
+            with open(valid_target, "r", encoding="utf-8") as f:
+                target_after = f.read()
+            is_rejected = len(restored) == 0 and tx.rollback_errors == 1 and target_after == orig_payload
 
             if not is_rejected:
                 summary["all_passed"] = False
-                print(f"  [FAIL] {desc} -> NOT REJECTED! (restored={restored})")
+                print(
+                    f"  [FAIL] {desc} -> NOT REJECTED! (restored={restored}, "
+                    f"rollback_errors={tx.rollback_errors}, untouched={target_after == orig_payload})"
+                )
             else:
-                print(f"  [PASS] {desc} -> REJECTED (boundary enforced)")
+                print(f"  [PASS] {desc} -> REJECTED (boundary enforced, rollback_errors=1)")
 
             summary["manifest_bak_path_tests"].append(
                 {
                     "payload": bak_payload,
                     "description": desc,
+                    "rollback_errors": tx.rollback_errors,
                     "passed": is_rejected,
                 }
             )
@@ -213,7 +240,9 @@ def run_m2_adversarial_stress():
         backup_dir = os.path.join(tmpdir, "backups")
         os.makedirs(backup_dir, exist_ok=True)
         mock_repo = os.path.join(tmpdir, "mock_repo")
+        mock_site = os.path.join(tmpdir, "mock_site_packages")
         os.makedirs(mock_repo, exist_ok=True)
+        os.makedirs(mock_site, exist_ok=True)
 
         target_file = os.path.join(mock_repo, "legit.py")
         with open(target_file, "w", encoding="utf-8") as f:
@@ -228,7 +257,10 @@ def run_m2_adversarial_stress():
             json.dump(manifest, f)
 
         tx = apply_patches.PatchTransaction(backup_dir=backup_dir)
-        with mock.patch.object(apply_patches, "REPO_ROOT", mock_repo):
+        with (
+            mock.patch.object(apply_patches, "REPO_ROOT", mock_repo),
+            mock.patch.object(apply_patches, "SITE_PACKAGES", mock_site),
+        ):
             restored = tx.rollback()
 
         restored_content = ""
@@ -236,11 +268,16 @@ def run_m2_adversarial_stress():
             with open(target_file, "r", encoding="utf-8") as f:
                 restored_content = f.read()
 
-        restored_ok = len(restored) == 1 and restored_content == "original pristine content"
+        restored_ok = len(restored) == 1 and tx.rollback_errors == 0 and restored_content == "original pristine content"
+        summary["authorized_rollback_test"] = {
+            "passed": restored_ok,
+            "restored_count": len(restored),
+            "rollback_errors": tx.rollback_errors,
+        }
         if restored_ok:
             print("  [PASS] Authorized rollback cleanly restored original content")
         else:
-            print(f"  [FAIL] Authorized rollback failed! (restored={restored})")
+            print(f"  [FAIL] Authorized rollback failed! (restored={restored}, rollback_errors={tx.rollback_errors})")
             summary["all_passed"] = False
 
     # =========================================================================
@@ -248,7 +285,10 @@ def run_m2_adversarial_stress():
     # =========================================================================
     print("\n--- SUITE 3: CLI --report Path Traversal Containment ---")
 
-    with tempfile.TemporaryDirectory() as tmp_repo:
+    with tempfile.TemporaryDirectory() as sandbox_parent:
+        tmp_repo = os.path.join(sandbox_parent, "repo")
+        os.makedirs(tmp_repo, exist_ok=True)
+        prev_cwd = os.getcwd()
         report_payloads = [
             ("Relative upward escape (../report.json)", "../report.json", False),
             ("Double relative upward escape (../../report.json)", "../../report.json", False),
@@ -265,40 +305,69 @@ def run_m2_adversarial_stress():
             ),
         ]
 
-        for desc, r_payload, should_succeed in report_payloads:
-            with (
-                mock.patch.object(apply_patches, "REPO_ROOT", tmp_repo),
-                mock.patch.object(apply_patches, "CACHE_FILE", os.path.join(tmp_repo, ".patch_cache.json")),
-                mock.patch("sys.argv", ["apply-patches.py", "--check", "--report", r_payload]),
-            ):
-                raised_value_error = False
-                exit_code: int | None = None
-                try:
-                    apply_patches.main()
-                except ValueError as ve:
-                    if "Report output must reside within repository directory" in str(ve):
-                        raised_value_error = True
-                except SystemExit as se:
-                    exit_code = se.code if isinstance(se.code, int) else 1
+        try:
+            os.chdir(tmp_repo)
+            for desc, r_payload, should_succeed in report_payloads:
+                stderr_buf: list[str] = []
+                real_atomic_write = apply_patches._atomic_write
+                write_calls: list[str] = []
+
+                def _guarded_atomic_write(
+                    file_path: str,
+                    data: str,
+                    encoding: str = "utf-8",
+                    newline: str = "\n",
+                    _allow: bool = should_succeed,
+                    _real=real_atomic_write,
+                    _calls: list[str] = write_calls,
+                ) -> None:
+                    _calls.append(file_path)
+                    if not _allow:
+                        raise AssertionError(f"_atomic_write invoked for rejected path: {file_path}")
+                    _real(file_path, data, encoding=encoding, newline=newline)
+
+                err_stream = io.StringIO()
+                with (
+                    mock.patch.object(apply_patches, "REPO_ROOT", tmp_repo),
+                    mock.patch.object(apply_patches, "CACHE_FILE", os.path.join(tmp_repo, ".patch_cache.json")),
+                    mock.patch.object(apply_patches, "_atomic_write", side_effect=_guarded_atomic_write),
+                    mock.patch("sys.stderr", err_stream),
+                    mock.patch("sys.argv", ["apply-patches.py", "--check", "--report", r_payload]),
+                ):
+                    rc: int | None = None
+                    exit_code: int | None = None
+                    try:
+                        rc = apply_patches.main()
+                    except SystemExit as se:
+                        exit_code = se.code if isinstance(se.code, int) else 1
+                stderr_buf.append(err_stream.getvalue())
+                stderr_text = "".join(stderr_buf)
 
                 passed = False
-                if not should_succeed and raised_value_error:
-                    passed = True
-                    print(f"  [PASS] {desc} -> REJECTED (ValueError raised as expected)")
-                elif (
-                    should_succeed
-                    and not raised_value_error
-                    and (exit_code is None or exit_code == 0)
-                    and os.path.exists(r_payload)
-                ):
-                    passed = True
-                    print(f"  [PASS] {desc} -> ACCEPTED (Valid path within temp REPO_ROOT)")
-                else:
-                    summary["all_passed"] = False
-                    print(
-                        f"  [FAIL] {desc} -> UNEXPECTED (should_succeed={should_succeed}, "
-                        f"raised_value_error={raised_value_error}, exit_code={exit_code})"
+                if not should_succeed:
+                    passed = (
+                        exit_code == 64
+                        and "Report output must reside within repository directory" in stderr_text
+                        and len(write_calls) == 0
                     )
+                    if passed:
+                        print(f"  [PASS] {desc} -> REJECTED (SystemExit(64), _atomic_write not called)")
+                    else:
+                        summary["all_passed"] = False
+                        print(
+                            f"  [FAIL] {desc} -> UNEXPECTED (exit_code={exit_code}, "
+                            f"rc={rc}, write_calls={write_calls}, stderr={stderr_text.strip()!r})"
+                        )
+                else:
+                    passed = rc == 0 and exit_code is None and len(write_calls) == 1 and os.path.exists(r_payload)
+                    if passed:
+                        print(f"  [PASS] {desc} -> ACCEPTED (rc=0, written within temp REPO_ROOT)")
+                    else:
+                        summary["all_passed"] = False
+                        print(
+                            f"  [FAIL] {desc} -> UNEXPECTED (rc={rc}, exit_code={exit_code}, "
+                            f"write_calls={write_calls}, exists={os.path.exists(r_payload)})"
+                        )
 
                 summary["cli_report_tests"].append(
                     {
@@ -307,6 +376,8 @@ def run_m2_adversarial_stress():
                         "passed": passed,
                     }
                 )
+        finally:
+            os.chdir(prev_cwd)
 
     # =========================================================================
     # SUITE 4: _get_tracked_targets() Completeness & Invalidation

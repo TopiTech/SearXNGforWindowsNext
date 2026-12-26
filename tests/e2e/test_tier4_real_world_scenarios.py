@@ -106,7 +106,8 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
                 "import importlib.util, os, sys; "
                 f"cfg = {tmpdir!r}; "
                 "ex = os.path.join(cfg, 'settings.yml.example'); "
-                "open(ex, 'w', encoding='utf-8').write('server:\\n  secret_key: \"ultrasecretkey\"\\n'); "
+                "f = open(ex, 'w', encoding='utf-8'); "
+                "f.write('server:\\n  secret_key: \"ultrasecretkey\"\\n'); f.close(); "
                 f"spec = importlib.util.spec_from_file_location('esk', {os.path.join(TOOLS_DIR, 'ensure-secret-key.py')!r}); "
                 "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
                 "mod.CONFIG_DIR = cfg; mod.SETTINGS_PATH = os.path.join(cfg, 'settings.yml'); "
@@ -131,7 +132,9 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
         engines_resp = self.client.get("/api/settings/engines")
         self.assertEqual(engines_resp.status_code, 200)
         engines_data = engines_resp.json()
-        self.assertIsInstance(engines_data, (dict, list))
+        self.assertIsInstance(engines_data, dict)
+        self.assertGreater(engines_data.get("total_engines", 0), 0)
+        self.assertGreater(engines_data.get("active_engines", 0), 0)
 
         # 5. Verify CLI health check
         cli_proc = E2ECLIRunner.run_searxng_cli(["health", "--json"], base_url=self.client.base_url)
@@ -154,7 +157,7 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
         # Run 9 concurrent requests simultaneously across 4 worker threads
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
             futures = [executor.submit(_make_req, i) for i in range(9)]
-            results = [f.result() for f in concurrent.futures.as_completed(futures)]
+            results = [f.result(timeout=30.0) for f in concurrent.futures.as_completed(futures, timeout=45.0)]
 
         self.assertEqual(len(results), 9)
         for code in results:

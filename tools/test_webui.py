@@ -42,6 +42,12 @@ if SCRIPT_DIR not in sys.path:
 import webui_next
 
 
+def _reset_rate_buckets() -> None:
+    """Clear shared rate-limit buckets safely under _RATELOCK."""
+    with webui_next._RATELOCK:
+        webui_next._RATE_BUCKETS.clear()
+
+
 class FakeSearxEnginesModule(types.ModuleType):
     """Minimal `searx.engines` stand-in exposing the engine registry dict."""
 
@@ -797,7 +803,7 @@ class TestWebUIClassicPaginationAndListenerHygiene(unittest.TestCase):
     def test_pagination_state_sync_on_init(self) -> None:
         html = webui_next.AI_WORKSPACE_HTML
         self.assertIn("state.classicPage = initPage", html)
-        self.assertIn("runClassicSearch(initQ, initPage)", html)
+        self.assertIn("runClassicSearch(initQ.trim(), initPage)", html)
 
     def test_add_listener_null_guard_helper(self) -> None:
         html = webui_next.AI_WORKSPACE_HTML
@@ -1349,11 +1355,10 @@ class TestWebUIAccessibilityDeepSearchAndKeybindings(unittest.TestCase):
         self.assertIn("window.open(link.href, '_blank', 'noopener,noreferrer')", html)
 
     def test_error_handlers_clear_telemetry_bar(self) -> None:
-        """Unified, Classic, and Scrape error handlers must remove/hide telemetry bars while preserving static bar."""
+        """Unified, Classic, and Scrape error handlers must hide telemetry bar while cleaning dead oldBar logic."""
         html = webui_next.AI_WORKSPACE_HTML
-        self.assertIn("if (oldBar) oldBar.remove();", html)
+        self.assertNotIn("if (oldBar) oldBar.remove();", html)
         self.assertIn("telBar.classList.remove('visible');", html)
-        self.assertIn(".telemetry-bar:not(#telemetry-bar)", html)
 
     def test_copy_buttons_have_aria_label_and_data_action(self) -> None:
         """Deep, classic, video, and image result actions must declare ARIA and data-action attributes."""
@@ -1386,7 +1391,7 @@ class TestWebUIAccessibilityDeepSearchAndKeybindings(unittest.TestCase):
     def test_responsive_options_row_reflow_css(self) -> None:
         """Mobile stylesheet must include width 100% reflow for .options-row .opt-group on <=640px viewports."""
         html = webui_next.AI_WORKSPACE_HTML
-        self.assertIn(".options-row .opt-group { width: 100%; margin-left: 0 !important; }", html)
+        self.assertIn(".options-row .opt-group { width: 100%; margin-left: 0; }", html)
         self.assertIn(".options-row .opt-input { min-width: 0; width: 100%; }", html)
 
     def test_responsive_image_grid_mobile_css(self) -> None:
@@ -1485,9 +1490,9 @@ console.log(JSON.stringify({ out1: out1, out2: out2 }));
         self.assertIn(".image-card.selected-card {", html)
 
     def test_classic_pagination_fraction_indicator_format(self) -> None:
-        """Verify classic-page-indicator displays fraction format 'ページ 1 / 10' and updates dynamically."""
+        """Verify classic-page-indicator avoids hard-coded '/ 10' total and updates dynamically."""
         html = webui_next.AI_WORKSPACE_HTML
-        self.assertIn('id="classic-page-indicator" class="pill">ページ 1 / 10</span>', html)
+        self.assertIn('id="classic-page-indicator" class="pill">ページ 1</span>', html)
         self.assertIn("indicator.textContent = hasMore ? ('ページ ' + page + ' (次あり)') : ('ページ ' + page);", html)
         self.assertIn("updateClassicPagination(page, items)", html)
 
@@ -1523,6 +1528,10 @@ console.log(JSON.stringify({ out1: out1, out2: out2 }));
 
 class TestWebUIRefinedBehaviors(unittest.TestCase):
     """Test rate limiter configurability, single persistence execution, and autocompleter unicode."""
+
+    def setUp(self) -> None:
+        _reset_rate_buckets()
+        self.addCleanup(_reset_rate_buckets)
 
     def test_apply_settings_cookies_sets_cookie_attributes(self) -> None:
         """apply_settings_cookies sets disabled_engines, enabled_engines, safesearch, autocomplete."""
@@ -1585,7 +1594,8 @@ class TestWebUIRefinedBehaviors(unittest.TestCase):
         finally:
             with webui_next._RATELOCK:
                 webui_next._RATE_MAX_BUCKETS = orig_max
-                webui_next._RATE_BUCKETS = orig_buckets
+                webui_next._RATE_BUCKETS.clear()
+                webui_next._RATE_BUCKETS.update(orig_buckets)
 
     def test_settings_engines_post_calls_save_once(self) -> None:
         """POST /api/settings/engines should call save_engines_settings_data once and apply cookies."""
@@ -1960,6 +1970,8 @@ class TestSyncEnginesSettingsFile(unittest.TestCase):
     def test_sync_engines_enables_and_disables_in_yaml(self) -> None:
         import tempfile
 
+        import yaml
+
         initial_yaml = (
             "engines:\n"
             "  - name: google\n"
@@ -1982,8 +1994,10 @@ class TestSyncEnginesSettingsFile(unittest.TestCase):
             self.assertTrue(changed)
             with open(cfg_path, "r", encoding="utf-8") as f:
                 content = f.read()
-            self.assertIn("disabled: true", content)
-            self.assertIn("disabled: false", content)
+            parsed = yaml.safe_load(content)
+            by_name = {entry["name"]: entry["disabled"] for entry in parsed["engines"]}
+            self.assertTrue(by_name["google"])
+            self.assertFalse(by_name["bing"])
 
     def test_sync_engines_retries_on_transient_permission_error(self) -> None:
         import tempfile
@@ -2262,10 +2276,11 @@ class TestSyncEnginesSettingsFile(unittest.TestCase):
         self.assertIn("if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = false;", catch_body)
 
     def test_frontend_xss_and_accessibility_bundle_invariants(self) -> None:
-        """Verify bundled WebUI includes image URL sanitization, ARIA tab/live-region attributes, and modifier guards."""
+        """Verify bundled WebUI includes image URL sanitization, separated unsaved live status, and modifier guards."""
         html = webui_next.AI_WORKSPACE_HTML
         self.assertIn("function safeImageUrl(", html)
-        self.assertIn('id="unsaved-bar" class="unsaved-bar" role="status" aria-live="polite"', html)
+        self.assertIn('id="unsaved-bar" class="unsaved-bar"', html)
+        self.assertIn('<span class="unsaved-text" role="status" aria-live="polite">', html)
         self.assertIn("t.setAttribute('aria-selected'", html)
         self.assertIn("if (e.altKey && !e.ctrlKey && !e.metaKey)", html)
 
@@ -2278,14 +2293,19 @@ class TestSyncEnginesSettingsFile(unittest.TestCase):
         self.assertNotEqual(end, -1)
         btn_handler = html[start:end]
         self.assertIn("fetch('/api/settings/engines'", btn_handler)
-        self.assertIn(".then(function () {", btn_handler)
-        then_block = btn_handler[btn_handler.find(".then(function () {") :]
+        then_idx = btn_handler.find(".then(function () {")
+        self.assertNotEqual(then_idx, -1)
+        then_block = btn_handler[then_idx:]
         self.assertIn("safeSetStorage('sxng_pref_mode', mode)", then_block)
         self.assertIn("safeSetStorage('sxng_pref_safesearch', ss)", then_block)
 
 
 class TestUnit5RegressionFixes(unittest.TestCase):
     """Regression coverage for Unit 5 WebUI backend and frontend fixes."""
+
+    def setUp(self) -> None:
+        _reset_rate_buckets()
+        self.addCleanup(_reset_rate_buckets)
 
     def test_sync_engines_quotes_only_yaml_ambiguous_names(self) -> None:
         import tempfile
@@ -2541,26 +2561,29 @@ class TestUnit5RegressionFixes(unittest.TestCase):
         self.assertIn("deadline", res_timeout.get("error", "").lower())
 
     def test_frontend_bundle_favicon_privacy_state_and_settings_diff(self) -> None:
-        """Verify favicon no-referrer helper, state.lastData usage, and minimal engine settings diff."""
+        """Verify favicon no-referrer helper, removal of dead state.lastData/state.raw, and minimal engine settings diff."""
         html = webui_next.AI_WORKSPACE_HTML
         # All Google favicon requests must go through createFaviconElement with no-referrer
         self.assertEqual(html.count("google.com/s2/favicons"), 1)
         fn_start = html.find("function createFaviconElement(domain)")
         self.assertNotEqual(fn_start, -1)
         fn_end = html.find("return fav;", fn_start)
+        self.assertNotEqual(fn_end, -1)
         self.assertIn("fav.referrerPolicy = 'no-referrer'", html[fn_start:fn_end])
 
-        # state.raw typo must be gone; state.lastData must be populated and cleared on popstate
+        # Dead state.raw typo and unused state.lastData must both be gone
         self.assertNotIn("state.raw =", html)
-        self.assertIn("state.lastData = res;", html)
-        self.assertIn("state.lastData = null;", html)
+        self.assertNotIn("state.lastData", html)
 
         # Engine save uses override/diff tracking instead of posting all engines unconditionally
         self.assertIn("_origEnabled", html)
         self.assertIn("reset_preferences: true", html)
         # Consistent reset count without conflicting '#opt-count = 5' override
         reset_start = html.find("addListener('btn-reset-general-prefs'")
-        reset_block = html[reset_start : html.find("showToast('初期設定を復元しました'", reset_start)]
+        self.assertNotEqual(reset_start, -1)
+        toast_idx = html.find("showToast('初期設定を復元しました'", reset_start)
+        self.assertNotEqual(toast_idx, -1)
+        reset_block = html[reset_start:toast_idx]
         self.assertNotIn("opt-count').value = '5'", reset_block)
 
     def test_reset_preferences_resets_server_prefs_and_returns_defaults(self) -> None:
@@ -2584,14 +2607,24 @@ class TestUnit5RegressionFixes(unittest.TestCase):
         html = webui_next.AI_WORKSPACE_HTML
         reset_start = html.find("addListener('btn-reset-general-prefs'")
         reset_end = html.find("loadAgentHub()", reset_start)
+        self.assertNotEqual(reset_start, -1)
+        self.assertNotEqual(reset_end, -1)
         reset_js = html[reset_start:reset_end]
         self.assertIn("fetch('/api/settings/engines'", reset_js)
-        self.assertLess(reset_js.find(".then(function (res)"), reset_js.find("showToast('初期設定を復元しました'"))
+        then_idx = reset_js.find(".then(function (res)")
+        toast_idx = reset_js.find("showToast('初期設定を復元しました'")
+        self.assertNotEqual(then_idx, -1)
+        self.assertNotEqual(toast_idx, -1)
+        self.assertLess(then_idx, toast_idx)
         self.assertIn("初期設定の復元に失敗しました", reset_js)
 
 
 class TestReviewBatch4WebUIFixes(unittest.TestCase):
     """Regression tests for Batch 4 YAML scoping, ASCII port bounds, Balanced UI, and markdown fixes."""
+
+    def setUp(self) -> None:
+        _reset_rate_buckets()
+        self.addCleanup(_reset_rate_buckets)
 
     def test_webui_bundle_matches_embedded_html(self) -> None:
         from webui import bundle
@@ -3014,6 +3047,10 @@ class TestEngineSettingsEnablementNormalization(unittest.TestCase):
 class TestStateChangeGuardOriginPorts(unittest.TestCase):
     """Malformed Origin/Referer ports must be rejected as 403, never raise a 500."""
 
+    def setUp(self) -> None:
+        _reset_rate_buckets()
+        self.addCleanup(_reset_rate_buckets)
+
     def test_invalid_origin_ports_are_rejected(self) -> None:
         app = Flask(__name__)
         webui_next.register_next_webui(app, None)
@@ -3308,6 +3345,10 @@ class TestPhase3ApiBoundariesAndSsrfGuards(unittest.TestCase):
 class TestPhase4ContextPreferencesAndAutocompleter(unittest.TestCase):
     """Phase 4 regressions: worker-thread request context, /preferences JSON, and autocompleter locale."""
 
+    def setUp(self) -> None:
+        _reset_rate_buckets()
+        self.addCleanup(_reset_rate_buckets)
+
     def test_worker_thread_search_reuses_request_context_without_http_fallback(self) -> None:
         from flask import copy_current_request_context, request
         from werkzeug.local import LocalProxy
@@ -3317,6 +3358,8 @@ class TestPhase4ContextPreferencesAndAutocompleter(unittest.TestCase):
         class _FakeRC:
             pass
 
+        recorded_prefs: list[Any] = []
+
         class _FakeSearchWithPlugins:
             def __init__(self, _sq: Any, req: Any, plugins: list[Any]) -> None:
                 self.req_obj = req._get_current_object() if hasattr(req, "_get_current_object") else req
@@ -3325,7 +3368,7 @@ class TestPhase4ContextPreferencesAndAutocompleter(unittest.TestCase):
             def search(self) -> _FakeRC:
                 @copy_current_request_context
                 def _sub() -> None:
-                    self.seen_prefs = getattr(request, "preferences", None)
+                    recorded_prefs.append(getattr(request, "preferences", None))
 
                 _sub()
                 return _FakeRC()
@@ -3375,6 +3418,8 @@ class TestPhase4ContextPreferencesAndAutocompleter(unittest.TestCase):
                 use_cache=False,
             )
             self.assertEqual(len(res["results"]), 1)
+            self.assertTrue(recorded_prefs)
+            self.assertTrue(all(p == "USER_PREFS" for p in recorded_prefs))
 
     def test_preferences_json_passthrough_and_autocompleter_locale(self) -> None:
         app = Flask(__name__)
@@ -3422,18 +3467,26 @@ class TestPhase5UiSubpathAndPrivacyFixes(unittest.TestCase):
     def test_favicon_defaults_privacy_preserving_and_popstate_clamps_page(self) -> None:
         html = webui_next.AI_WORKSPACE_HTML
         fn_start = html.find("function createFaviconElement(domain)")
+        self.assertNotEqual(fn_start, -1)
         fn_end = html.find("return fav;", fn_start)
+        self.assertNotEqual(fn_end, -1)
         fn_body = html[fn_start:fn_end]
         self.assertIn("safeGetStorage('sxng_pref_ext_favicon', 'off') === 'on'", fn_body)
         self.assertIn("data:image/svg+xml;charset=utf-8,", fn_body)
 
         esc_start = html.find("function escapeShellDoubleQuoted(str)")
-        esc_body = html[esc_start : html.find("function formatMarkdownLink", esc_start)]
+        self.assertNotEqual(esc_start, -1)
+        esc_end = html.find("function formatMarkdownLink", esc_start)
+        self.assertNotEqual(esc_end, -1)
+        esc_body = html[esc_start:esc_end]
         self.assertIn(".replace(/[\\r\\n]+/g, ' ')", esc_body)
         self.assertIn(r'[\\$"`]', esc_body)
 
         pop_start = html.find("window.addEventListener('popstate'")
-        pop_slice = html[pop_start : html.find("suppressUrlSync", pop_start)]
+        self.assertNotEqual(pop_start, -1)
+        pop_end = html.find("suppressUrlSync", pop_start)
+        self.assertNotEqual(pop_end, -1)
+        pop_slice = html[pop_start:pop_end]
         self.assertIn("Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1)", pop_slice)
 
         self.assertIn("_basePrefix", webui_next.SIMPLE_EMBED_JS)
@@ -3441,6 +3494,10 @@ class TestPhase5UiSubpathAndPrivacyFixes(unittest.TestCase):
 
 class TestComprehensiveReviewWebUIRegressions(unittest.TestCase):
     """Regression tests for WebUI API boundary, metrics Host guard, malformed JSON, MCP, and client errors."""
+
+    def setUp(self) -> None:
+        _reset_rate_buckets()
+        self.addCleanup(_reset_rate_buckets)
 
     def test_metrics_endpoints_reject_untrusted_host(self) -> None:
         app = Flask(__name__)
@@ -3679,10 +3736,8 @@ class TestUnit5And6WebUIRegressions(unittest.TestCase):
     """Regression tests for WebUI backend security, YAML sync, HTML5 extraction, and bundled app.js invariants."""
 
     def setUp(self) -> None:
-        webui_next._RATE_BUCKETS.clear()
-
-    def tearDown(self) -> None:
-        webui_next._RATE_BUCKETS.clear()
+        _reset_rate_buckets()
+        self.addCleanup(_reset_rate_buckets)
 
     def test_api_key_misconfigured_fails_closed_and_head_csrf_blocked(self) -> None:
         app = Flask(__name__)
@@ -3698,8 +3753,11 @@ class TestUnit5And6WebUIRegressions(unittest.TestCase):
         with patch.dict(os.environ, {"SEARXNG_API_KEY": "a" * 32}):
             webui_next.register_next_webui(app2, fake_webapp2)
             client2 = app2.test_client()
-            r_head = client2.head("/api/settings/engines", headers={"Origin": "https://evil.example"})
-            self.assertIn(r_head.status_code, (401, 403, 405))
+            r_head = client2.head(
+                "/api/settings/engines",
+                headers={"X-API-Key": "a" * 32, "Origin": "https://evil.example"},
+            )
+            self.assertEqual(r_head.status_code, 403)
             r_search = client2.get("/search?q=test&format=json")
             self.assertEqual(r_search.status_code, 401)
             r_ac = client2.get("/autocompleter?q=py")
@@ -3730,6 +3788,7 @@ class TestUnit5And6WebUIRegressions(unittest.TestCase):
         ext.feed("<html><head><title>Ignored</title><body><p>Visible Body</p></body></html>")
         ext.close()
         self.assertIn("Visible Body", ext.get_text())
+        self.assertNotIn("Ignored", ext.get_text())
 
         results: list[bool] = []
         lock = threading.Lock()
@@ -3739,13 +3798,15 @@ class TestUnit5And6WebUIRegressions(unittest.TestCase):
             with lock:
                 results.append(ok)
 
-        threads = [threading.Thread(target=worker) for _ in range(10)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=5.0)
+        with patch.dict(os.environ, {"SEARXNG_RATE_CAPACITY": "3", "SEARXNG_RATE_REFILL": "0.0001"}):
+            threads = [threading.Thread(target=worker) for _ in range(10)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
         self.assertEqual(len(results), 10)
-        self.assertTrue(any(results))
+        self.assertEqual(results.count(True), 3)
+        self.assertEqual(results.count(False), 7)
 
     def test_stacked_content_encoding_rejected(self) -> None:
         import contextlib
@@ -3804,6 +3865,12 @@ class TestUnit5And6WebUIRegressions(unittest.TestCase):
 class TestLayerDFixes(unittest.TestCase):
     """Regression coverage for WebUI async state, preference introspection, error and API boundaries."""
 
+    def setUp(self) -> None:
+        _reset_rate_buckets()
+        self.addCleanup(_reset_rate_buckets)
+        orig_path = list(sys.path)
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), orig_path))
+
     def test_explicit_autocomplete_off_is_not_reported_as_enabled(self) -> None:
         class _Prefs:
             def __init__(self, value: str | None) -> None:
@@ -3859,24 +3926,786 @@ class TestLayerDFixes(unittest.TestCase):
         self.assertIn("setEngineMutationControlsDisabled(false);", html)
 
     def test_deployed_scrape_html_extractor_handles_omitted_head_close(self) -> None:
+        import ast
+        import importlib.util
         from pathlib import Path
 
         root = Path(__file__).resolve().parent.parent
-        site_packages = str(root / "python" / "Lib" / "site-packages")
         webapp_src = (root / "python" / "Lib" / "site-packages" / "searx" / "webapp.py").read_text(encoding="utf-8")
         patch_src = (root / "tools" / "apply-patches.py").read_text(encoding="utf-8")
-        for src in (webapp_src, patch_src):
-            self.assertIn("if self._ignore_tag == 'head' and tag_l == 'body':", src)
+        for label, src in (("webapp.py", webapp_src), ("apply-patches.py", patch_src)):
+            has_body_exit = "if self._ignore_tag == 'head' and tag_l == 'body':" in src or "_BODY_CONTENT_TAGS" in src
+            self.assertTrue(has_body_exit, f"Missing head-exit handling in {label}")
 
-        if site_packages not in sys.path:
-            sys.path.insert(0, site_packages)
-        with patch.dict(os.environ, {"SEARXNG_SECRET": "a" * 64}):
-            from searx import webapp as deployed_webapp
+        # Load _SxngHTMLTextExtractor via importlib from an isolated temp module so this test
+        # never triggers searx.webapp.init() side effects or depends on test ordering.
+        tree = ast.parse(webapp_src)
+        cls_node = next(
+            (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_SxngHTMLTextExtractor"),
+            None,
+        )
+        self.assertIsNotNone(cls_node, "_SxngHTMLTextExtractor not found in deployed webapp.py")
+        assert cls_node is not None
+        cls_src = ast.get_source_segment(webapp_src, cls_node)
+        self.assertIsNotNone(cls_src)
+        assert cls_src is not None
+        with tempfile.TemporaryDirectory() as td:
+            mod_path = os.path.join(td, "sxng_ext_only.py")
+            Path(mod_path).write_text(
+                "from html.parser import HTMLParser as _SxngHTMLParser\n\n" + cls_src + "\n",
+                encoding="utf-8",
+            )
+            spec = importlib.util.spec_from_file_location("sxng_ext_only", mod_path)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            extractor = mod._SxngHTMLTextExtractor()
+        extractor.feed("<html><head><title>Ignored</title><body><p>Visible Body</p></body></html>")
+        extractor.close()
+        self.assertIn("Visible Body", extractor.get_text())
+        self.assertNotIn("Ignored", extractor.get_text())
 
-            extractor = deployed_webapp._SxngHTMLTextExtractor()
-            extractor.feed("<html><head><title>Ignored</title><body><p>Visible Body</p></body></html>")
-            extractor.close()
-            self.assertIn("Visible Body", extractor.get_text())
+
+class TestLayer6And7Fixes(unittest.TestCase):
+    """Targeted regression tests for Layer 6 (webui_next.py) and Layer 7 (tools/webui/*) root-cause fixes."""
+
+    def setUp(self) -> None:
+        _reset_rate_buckets()
+        self.addCleanup(_reset_rate_buckets)
+
+    # --- Layer 6: Security, CSRF, Cache Invalidation, Timers, Decimal Latency, Privacy ---
+
+    def test_f6_01_autocompleter_csrf_host_guard_and_patch_method(self) -> None:
+        app = Flask(__name__)
+
+        @app.route("/autocompleter")
+        def autocompleter() -> Any:
+            return Response('["py", ["python"]]', mimetype="application/json")
+
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        with patch.dict(os.environ, {"SEARXNG_RATE_CAPACITY": "1", "SEARXNG_RATE_REFILL": "0.0001"}):
+            self.assertEqual(
+                client.get("/autocompleter?q=py", headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403
+            )
+            self.assertEqual(
+                client.get("/autocompleter?q=py", headers={"Origin": "https://evil.example"}).status_code, 403
+            )
+            self.assertEqual(client.get("/autocompleter?q=py", headers={"Host": "attacker.example"}).status_code, 403)
+            # Rejected requests must not have consumed the single rate-limit token.
+            ok = client.get("/autocompleter?q=py", headers={"Host": "127.0.0.1:8888", "Sec-Fetch-Site": "same-origin"})
+            self.assertEqual(ok.status_code, 200)
+
+        # Defensively reject cross-origin PATCH on protected paths.
+        r_patch = client.patch(
+            "/api/settings/engines",
+            json={"safesearch": "2"},
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(r_patch.status_code, 403)
+
+    def test_f6_02_safesearch_and_reset_invalidate_search_cache(self) -> None:
+        app = Flask(__name__)
+        fake_webapp = types.SimpleNamespace(app=app)
+        webui_next.register_next_webui(app, fake_webapp)
+        client = app.test_client()
+        mock_cache = MagicMock()
+
+        with (
+            patch.object(webui_next.retrieval_cache, "get_server_cache", return_value=mock_cache),
+            patch("webui_next.save_engines_settings_data", return_value={"success": True, "synced_settings_yml": True}),
+        ):
+            r1 = client.post("/api/settings/engines", json={"safesearch": "2"})
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(mock_cache.invalidate_search.call_count, 1)
+
+            r2 = client.post("/api/settings/engines", json={"reset_preferences": True})
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(mock_cache.invalidate_search.call_count, 2)
+
+    def test_f6_03_04_05_15_engine_stats_timer_decimal_error_projection_and_lock(self) -> None:
+        from decimal import Decimal
+        from timeit import default_timer
+
+        eng_ok = types.SimpleNamespace(
+            name="alpha",
+            disabled=False,
+            categories=["general"],
+            shortcut="a",
+            about="",
+            safesearch=True,
+            time_range_support=False,
+        )
+        eng_susp = types.SimpleNamespace(
+            name="beta",
+            disabled=False,
+            categories=["general"],
+            shortcut="",
+            about="",
+            safesearch=False,
+            time_range_support=False,
+        )
+        proc_ok = types.SimpleNamespace(suspend_end_time=float("nan"))
+        proc_susp = types.SimpleNamespace(suspend_end_time=default_timer() + 60.0)
+        fake_webapp = types.SimpleNamespace(
+            searx=types.SimpleNamespace(
+                engines=types.SimpleNamespace(engines={"alpha": eng_ok, "beta": eng_susp}, categories={"general": []}),
+                search=types.SimpleNamespace(
+                    processors=types.SimpleNamespace(PROCESSORS={"alpha": proc_ok, "beta": proc_susp})
+                ),
+            ),
+            sxng_request=None,
+        )
+
+        class _FakeHist:
+            def __init__(self, count: int, sec: Decimal) -> None:
+                self.count = count
+                self._sec = sec
+
+            def percentage(self, _p: int) -> Decimal:
+                return self._sec
+
+        def _fake_histogram(_k1: str, name: str, _k2: str, _k3: str) -> _FakeHist:
+            return _FakeHist(3, Decimal("0.42")) if name == "alpha" else _FakeHist(0, Decimal(0))
+
+        raw_rels = {
+            "alpha": {
+                "reliability": 98.5,
+                "errors": [
+                    {
+                        "percentage": 12.34,
+                        "exception_name": "TimeoutException",
+                        "filename": "C:/secret/path/engine.py",
+                        "line_no": 42,
+                        "code": "api_key = 'secret'",
+                        "log_parameters": ("Bearer tok",),
+                    }
+                ],
+            }
+        }
+        fake_metrics = types.SimpleNamespace(get_reliabilities=lambda _e: raw_rels, histogram=_fake_histogram)
+        with patch.dict(sys.modules, {"searx.metrics": fake_metrics}):
+            data = webui_next.get_engines_settings_data(webapp_mod=fake_webapp)
+
+        # Must serialize cleanly under stdlib json.dumps (no Decimal / NaN leakage).
+        dumped = json.dumps(data, allow_nan=False)
+        self.assertIn("TimeoutException", dumped)
+        for leak in ("secret/path", "line_no", "api_key = 'secret'", "log_parameters"):
+            self.assertNotIn(leak, dumped)
+
+        by_name = {e["name"]: e for e in data["engines"]}
+        self.assertEqual(by_name["beta"]["status"], "suspended")
+        self.assertGreater(by_name["beta"]["suspend_remaining_sec"], 0)
+        self.assertEqual(data["suspended_engines"], 1)
+        self.assertIsInstance(by_name["alpha"]["latency_ms"], float)
+        self.assertEqual(by_name["alpha"]["latency_ms"], 420.0)
+        self.assertIsInstance(data["avg_latency_ms"], float)
+        self.assertEqual(data["avg_latency_ms"], 420.0)
+        self.assertEqual(by_name["alpha"]["errors"], [{"percentage": 12.3, "exception_name": "TimeoutException"}])
+
+        # Empty reliability stats report None instead of misleading 100.0%.
+        fake_metrics_empty = types.SimpleNamespace(
+            get_reliabilities=lambda _e: {}, histogram=lambda *_a: _FakeHist(0, Decimal(0))
+        )
+        with patch.dict(sys.modules, {"searx.metrics": fake_metrics_empty}):
+            empty_data = webui_next.get_engines_settings_data(webapp_mod=fake_webapp)
+        self.assertIsNone(empty_data["avg_reliability"])
+        self.assertEqual(empty_data["avg_latency_ms"], 0.0)
+        self.assertIsInstance(empty_data["avg_latency_ms"], float)
+
+    def test_f6_05_get_ai_info_validates_and_quotes_host_url(self) -> None:
+        evil = "http://evil.example;rm -rf / #'\r\nX-Bad: 1"
+        info = webui_next.get_ai_info(host_url=evil)
+        self.assertEqual(info["base_url"], "http://127.0.0.1:8888")
+        self.assertNotIn("evil.example", json.dumps(info))
+        self.assertNotIn("\r", json.dumps(info))
+
+        ok = webui_next.get_ai_info(host_url="https://search.example.com:8443")
+        self.assertEqual(ok["base_url"], "https://search.example.com:8443")
+        self.assertIn("https://search.example.com:8443/deep_search", ok["snippets"]["curl_deep_md"])
+        self.assertIn("'https://search.example.com:8443/deep_search?", ok["snippets"]["pwsh_deep"])
+
+    def test_f6_06_07_15_scrape_private_fallback_exceptions_redirects_charset_and_max_len(self) -> None:
+        import contextlib
+        import socket
+
+        import httpx
+
+        class _EncResp:
+            status_code = 200
+
+            def __init__(self, enc: str) -> None:
+                self.headers = {"content-type": "text/html", "content-encoding": enc}
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_raw(self):
+                yield b"br-bytes"
+
+        # Partial mock WITHOUT _ScrapeBlockedError / _ScrapeResponseTooLargeError
+        addr = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        seen_sock_types: list[Any] = []
+
+        def _spy_getaddrinfo(host: str, port: int, *args: Any, **kwargs: Any):
+            seen_sock_types.append(kwargs.get("type"))
+            return [addr]
+
+        fake_client = MagicMock()
+        fake_client.stream.return_value.__enter__.return_value = _EncResp("br")
+        partial_webapp = types.SimpleNamespace(
+            httpx=httpx,
+            _scrape_client_lock=contextlib.nullcontext(),
+            _scrape_clients={True: fake_client},
+            _scrape_client=fake_client,
+            _scrape_client_verify_ssl=True,
+            pinned_dns=lambda *a: contextlib.nullcontext(),
+            _read_scrape_response=MagicMock(),
+            _is_blocked_scrape_host=MagicMock(return_value=False),
+            _is_reserved_scrape_host=MagicMock(return_value=False),
+            _is_ip_blocked=MagicMock(return_value=False),
+            trafilatura=None,
+        )
+        with patch("webui_next.socket.getaddrinfo", side_effect=_spy_getaddrinfo):
+            br_res = webui_next._scrape_url_direct(partial_webapp, "https://example.com/br", timeout=5.0)
+        self.assertEqual(br_res.get("error_code"), "fetch_error")
+        self.assertEqual(seen_sock_types, [socket.SOCK_STREAM])
+
+        # Port error reports the actual invalid port value.
+        bad_port_res = webui_next._scrape_url_direct(partial_webapp, "https://example.com:70000/", timeout=5.0)
+        self.assertEqual(bad_port_res.get("error_code"), "blocked")
+        self.assertIn("70000", bad_port_res.get("error", ""))
+
+        # _same_origin must reject None == None.
+        with patch.object(webui_next.searxng_client, "_origin_tuple", return_value=None):
+            self.assertFalse(webui_next._same_origin("https://a.example", "https://b.example"))
+
+        # 5th redirect hop returning 429 retries once without 'Too many redirects',
+        # and curl_cffi shares remaining redirect budget and requests Accept-Encoding: identity.
+        cffi_headers_seen: list[str] = []
+        seq = [MagicMock(status_code=302, headers={"location": f"https://example.com/h{i}"}) for i in range(1, 5)]
+        seq.append(MagicMock(status_code=403, headers={}))
+        fake_client.stream.return_value.__enter__.side_effect = seq
+
+        class _FakeCurlOpt:
+            NOPROXY = 1
+            PROXY = 2
+            DNS_CACHE_TIMEOUT = 3
+            MAXFILESIZE_LARGE = 4
+            RESOLVE = 5
+
+        cffi_hops = [
+            types.SimpleNamespace(
+                status_code=302,
+                headers={"location": "https://example.com/c1"},
+                iter_content=lambda chunk_size=16384: iter([]),
+                close=lambda: None,
+            ),
+            types.SimpleNamespace(
+                status_code=302,
+                headers={"location": "https://example.com/c2"},
+                iter_content=lambda chunk_size=16384: iter([]),
+                close=lambda: None,
+            ),
+        ]
+        cffi_idx = 0
+
+        class _FakeCffiSession:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            def get(self, _url: str, headers: dict[str, str] | None = None, **_kw: Any) -> Any:
+                nonlocal cffi_idx
+                cffi_headers_seen.append((headers or {}).get("Accept-Encoding", ""))
+                resp = cffi_hops[cffi_idx]
+                cffi_idx += 1
+                return resp
+
+            def close(self) -> None:
+                pass
+
+        fake_cffi_req = types.SimpleNamespace(Session=_FakeCffiSession)
+        fake_curl_cffi = types.SimpleNamespace(CurlOpt=_FakeCurlOpt, requests=fake_cffi_req)
+        fake_cffi_exc = types.SimpleNamespace(RequestException=RuntimeError)
+        with (
+            patch("webui_next.socket.getaddrinfo", return_value=[addr]),
+            patch.dict(
+                sys.modules,
+                {
+                    "curl_cffi": fake_curl_cffi,
+                    "curl_cffi.requests": fake_cffi_req,
+                    "curl_cffi.requests.exceptions": fake_cffi_exc,
+                },
+            ),
+        ):
+            redir_res = webui_next._scrape_url_direct(partial_webapp, "https://example.com/start", timeout=5.0)
+        # 4 httpx hops + 1 curl_cffi hop = 5 total; 2nd curl_cffi redirect must fail with fetch_error (not 9 hops).
+        self.assertEqual(redir_res.get("error_code"), "fetch_error")
+        self.assertEqual(cffi_headers_seen, ["identity", "identity"])
+
+        # Quoted charset="shift_jis" must decode correctly and max_length <= 0 clamps to default 12000.
+        sjis_body = "<html><body><p>日本語テキスト</p></body></html>".encode("shift_jis")
+        fake_client2 = MagicMock()
+        fake_client2.stream.return_value.__enter__.return_value = MagicMock(status_code=403, headers={})
+        partial_webapp._scrape_clients = {True: fake_client2}
+        ok_sjis = types.SimpleNamespace(
+            status_code=200,
+            headers={"content-type": 'text/html; charset="shift_jis"'},
+            iter_content=lambda chunk_size=16384: iter([sjis_body]),
+            close=lambda: None,
+        )
+
+        class _FakeCffiSjSession:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            def get(self, _url: str, **_kw: Any) -> Any:
+                return ok_sjis
+
+            def close(self) -> None:
+                pass
+
+        fake_cffi_req.Session = _FakeCffiSjSession
+        with (
+            patch("webui_next.socket.getaddrinfo", return_value=[addr]),
+            patch.dict(
+                sys.modules,
+                {
+                    "curl_cffi": fake_curl_cffi,
+                    "curl_cffi.requests": fake_cffi_req,
+                    "curl_cffi.requests.exceptions": fake_cffi_exc,
+                },
+            ),
+        ):
+            sjis_res = webui_next._scrape_url_direct(
+                partial_webapp, "https://example.com/sjis", max_length=0, timeout=5.0
+            )
+        self.assertIn("日本語テキスト", sjis_res.get("content", ""))
+
+        # max_length <= 0 must still truncate content larger than 12000 chars.
+        long_text = "A" * 15000
+        partial_webapp.trafilatura = types.SimpleNamespace(extract=lambda _h, **_kw: long_text)
+        fake_client2.stream.return_value.__enter__.return_value = MagicMock(status_code=200, headers={})
+        partial_webapp._read_scrape_response = lambda _r, max_duration=15.0: f"<html><body>{long_text}</body></html>"
+        with patch("webui_next.socket.getaddrinfo", return_value=[addr]):
+            trunc_res = webui_next._scrape_url_direct(
+                partial_webapp, "https://example.com/long", max_length=-5, timeout=5.0
+            )
+        self.assertTrue(trunc_res["is_truncated"])
+        self.assertEqual(len(trunc_res["content"]), 12000)
+
+    def test_f6_08_sync_engines_bare_name_flow_item_and_no_module_guess(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orig_cwd = os.getcwd()
+            os.chdir(td)
+            try:
+                Path("settings.yml").write_text("engines:\n  - name: google\n    disabled: false\n", encoding="utf-8")
+                res = webui_next.sync_engines_to_settings_file_result(
+                    disabled_engines=["google"], settings_path="settings.yml"
+                )
+                self.assertTrue(res.persisted)
+                self.assertTrue(res.changed)
+
+                flow_item = Path("flow_item.yml")
+                flow_item.write_text("engines:\n  - {name: google, disabled: false}\n", encoding="utf-8")
+                res_flow = webui_next.sync_engines_to_settings_file_result(
+                    disabled_engines=["google"], settings_path=str(flow_item)
+                )
+                self.assertFalse(res_flow.persisted)
+
+                fake_engines = FakeSearxEnginesModule("searx.engines")
+                fake_engines.engines = {"customengine": types.SimpleNamespace()}
+                no_guess = Path("noguess.yml")
+                no_guess.write_text("engines:\n  - name: google\n    disabled: false\n", encoding="utf-8")
+                with patch.dict(sys.modules, {"searx.engines": fake_engines}):
+                    res_ng = webui_next.sync_engines_to_settings_file_result(
+                        enabled_engines=["customengine"], settings_path=str(no_guess)
+                    )
+                self.assertTrue(res_ng.persisted)
+                self.assertNotIn("engine: customengine", no_guess.read_text(encoding="utf-8"))
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_f6_09_strict_validation_cookies_and_cache_action(self) -> None:
+        ac_setting = MagicMock()
+        ss_setting = MagicMock()
+        fake_prefs = types.SimpleNamespace(key_value_settings={"safesearch": ss_setting, "autocomplete": ac_setting})
+        fake_webapp = types.SimpleNamespace(
+            app=Flask(__name__),
+            sxng_request=types.SimpleNamespace(preferences=fake_prefs),
+        )
+        webui_next.register_next_webui(fake_webapp.app, fake_webapp)
+        client = fake_webapp.app.test_client()
+
+        for bad_payload in (
+            {"safesearch": "9"},
+            {"safesearch": True},
+            {"autocomplete": "bad;value!"},
+            {"default_mode": "unknown_mode"},
+            {"reset_preferences": "yes"},
+        ):
+            with self.subTest(bad_payload=bad_payload):
+                r = client.post("/api/settings/engines", json=bad_payload)
+                self.assertEqual(r.status_code, 400)
+        ac_setting.parse.assert_not_called()
+
+        # POST /api/cache with bogus action must return 400.
+        r_cache = client.post("/api/cache", json={"action": "bogus"})
+        self.assertEqual(r_cache.status_code, 400)
+
+        # Reset + safesearch in same payload must NOT emit duplicate delete+set Set-Cookie for safesearch.
+        resp = Response("ok")
+        webui_next.apply_settings_cookies(resp, {"reset_preferences": True, "safesearch": "2"})
+        ss_cookies = [c for c in resp.headers.getlist("Set-Cookie") if c.startswith("safesearch=")]
+        self.assertEqual(len(ss_cookies), 1)
+        self.assertTrue(ss_cookies[0].startswith("safesearch=2;"))
+
+        # Oversized cookie (>3500B) must be skipped instead of overflowing browser 4KB limit.
+        huge_engines = [f"eng_{i:04d}" for i in range(600)]
+        resp2 = Response("ok")
+        with self.assertLogs("webui_next", level="WARNING"):
+            webui_next.apply_settings_cookies(resp2, {"disabled_engines": huge_engines})
+        self.assertFalse(any(c.startswith("disabled_engines=") for c in resp2.headers.getlist("Set-Cookie")))
+
+    def test_f6_10_autocompleter_respects_disabled_and_no_backend_leak(self) -> None:
+        called: list[str] = []
+        fake_ac = types.SimpleNamespace(
+            backends={"wikipedia": object(), "duckduckgo": object(), "brave": object()},
+            search_autocomplete=lambda backend, _q, _loc: called.append(backend) or [],
+        )
+        # 1. Explicit search.autocomplete: "" returns [] with zero upstream calls.
+        app_off = Flask(__name__)
+        fake_webapp_off = types.SimpleNamespace(
+            app=app_off,
+            searx=types.SimpleNamespace(settings={"search": {"autocomplete": ""}}),
+        )
+        webui_next.register_next_webui(app_off, fake_webapp_off)
+        with patch.dict(sys.modules, {"searx.autocomplete": fake_ac}):
+            r_off = app_off.test_client().get("/autocompleter?q=secret", headers={"X-Requested-With": "XMLHttpRequest"})
+        self.assertEqual(r_off.status_code, 200)
+        self.assertEqual(r_off.get_json(), [])
+        self.assertEqual(called, [])
+
+        # 2. Explicit ?autocomplete=wikipedia returning [] must NOT leak to duckduckgo/brave.
+        app_exp = Flask(__name__)
+        webui_next.register_next_webui(app_exp, None)
+        with patch.dict(sys.modules, {"searx.autocomplete": fake_ac}):
+            r_exp = app_exp.test_client().get(
+                "/autocompleter?q=private&autocomplete=wikipedia", headers={"X-Requested-With": "XMLHttpRequest"}
+            )
+        self.assertEqual(r_exp.status_code, 200)
+        self.assertEqual(called, ["wikipedia"])
+
+    def test_f6_11_multi_value_params_xml_format_conflicts_and_sentinels(self) -> None:
+        app = Flask(__name__)
+
+        @app.route("/search")
+        def orig_search() -> Any:
+            return Response("<xml/>", mimetype="application/xml")
+
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        # /search?format=xml must NOT redirect to HTML.
+        r_xml = client.get("/search?q=py&format=xml", follow_redirects=False)
+        self.assertEqual(r_xml.status_code, 200)
+        self.assertEqual(r_xml.mimetype, "application/xml")
+
+        # Repeated categories/engines must be merged via getlist.
+        with patch.object(webui_next, "execute_server_deep_search", return_value={"results": []}) as m_deep:
+            r_deep = client.get("/deep_search?q=py&categories=it&categories=science&engines=google&engines=bing")
+        self.assertEqual(r_deep.status_code, 200)
+        self.assertEqual(m_deep.call_args.kwargs["categories"], "it,science")
+        self.assertEqual(m_deep.call_args.kwargs["engines"], "google,bing")
+
+        with patch.object(webui_next, "execute_server_retrieval_search", return_value={"results": []}) as m_ret:
+            r_ret = client.get(
+                "/api/retrieval?q=py&categories=it&categories=news&engines=brave&engines=bing&max_tokens=abc&chunks_per_source=xyz"
+            )
+        self.assertEqual(r_ret.status_code, 200)
+        self.assertEqual(m_ret.call_args.kwargs["categories"], "it,news")
+        self.assertEqual(m_ret.call_args.kwargs["engines"], "brave,bing")
+        self.assertNotIn("max_tokens", m_ret.call_args.kwargs)
+        self.assertNotIn("chunks_per_source", m_ret.call_args.kwargs)
+
+        # Conflicting mode/depth/format return 400.
+        self.assertEqual(client.get("/deep_search?q=py&mode=fast&depth=balanced").status_code, 400)
+        self.assertEqual(client.get("/deep_search?q=py&mode=classic&format=json_ai").status_code, 400)
+
+        # Non-string query in /api/scrape_analyze returns 400.
+        r_bad_q = client.post("/api/scrape_analyze", json={"url": "https://example.com", "query": ["a", "b"]})
+        self.assertEqual(r_bad_q.status_code, 400)
+
+    def test_f6_12_13_14_15_snapshot_rate_overflow_scheme_html5_and_favicon(self) -> None:
+        # F6-12: _capture_request_snapshot sets REQUEST_METHOD=GET and deep-copies choices/default_choices.
+        app = Flask(__name__)
+        orig_choices = {"google": ["general"]}
+        orig_defaults = ["google"]
+        fake_setting = types.SimpleNamespace(value="1", choices=["0", "1", "2"])
+        fake_prefs = types.SimpleNamespace(
+            engines=types.SimpleNamespace(choices=orig_choices, default_choices=orig_defaults),
+            key_value_settings={"safesearch": fake_setting},
+        )
+        fake_webapp = types.SimpleNamespace(
+            app=app,
+            sxng_request=types.SimpleNamespace(preferences=fake_prefs, user_plugins=[]),
+        )
+        with app.test_request_context("/deep_search", method="POST"):
+            snap = webui_next._capture_request_snapshot(fake_webapp)
+        assert snap is not None
+        self.assertEqual(snap["environ"]["REQUEST_METHOD"], "GET")
+        self.assertEqual(snap["errors"], [])
+        self.assertIn("start_time", snap)
+        snap["preferences"].engines.choices["google"].append("news")
+        snap["preferences"].engines.default_choices.append("bing")
+        snap["preferences"].key_value_settings["safesearch"].choices.append("9")
+        self.assertEqual(orig_choices["google"], ["general"])
+        self.assertEqual(orig_defaults, ["google"])
+        self.assertEqual(fake_setting.choices, ["0", "1", "2"])
+
+        # F6-13: ultra-tiny SEARXNG_RATE_REFILL must never raise OverflowError and must clamp retry_after.
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+        with patch.dict(os.environ, {"SEARXNG_RATE_CAPACITY": "1", "SEARXNG_RATE_REFILL": "1e-320"}):
+            self.assertEqual(client.get("/deep_search?q=one").status_code, 200)
+            r_lim = client.get("/deep_search?q=two")
+            self.assertEqual(r_lim.status_code, 429)
+            self.assertEqual(r_lim.get_json()["retry_after"], 3600)
+
+        # F6-14: Origin scheme downgrade rejected while TLS-terminating proxy stays allowed.
+        _reset_rate_buckets()
+        with patch.dict(os.environ, {"SEARXNG_BASE_URL": "https://search.example.com"}):
+            r_downgrade = client.post(
+                "/api/settings/engines",
+                json={"safesearch": "1"},
+                headers={"Host": "search.example.com", "Origin": "http://search.example.com"},
+            )
+            self.assertEqual(r_downgrade.status_code, 403)
+            with patch(
+                "webui_next.save_engines_settings_data", return_value={"success": True, "synced_settings_yml": True}
+            ):
+                r_tls_proxy = client.post(
+                    "/api/settings/engines",
+                    json={"safesearch": "1"},
+                    headers={"Host": "search.example.com", "Origin": "https://search.example.com"},
+                )
+            self.assertEqual(r_tls_proxy.status_code, 200)
+
+        # F6-14: _HTMLTextExtractor recovers on omitted </body> tag.
+        ext = webui_next._HTMLTextExtractor()
+        ext.feed("<html><head><title>Ignored</title><main><p>Recovered Body</p></main></html>")
+        ext.close()
+        self.assertIn("Recovered Body", ext.get_text())
+        self.assertNotIn("Ignored", ext.get_text())
+
+        # F6-15: /favicon.ico returns 204 cleanly.
+        self.assertEqual(client.get("/favicon.ico").status_code, 204)
+
+    # --- Layer 7: Contrast, Media Order, CSP Nonce, Async Guards, Bundler, Markdown ---
+
+    def test_f7_01_02_07_wcag_contrast_media_order_and_color_scheme(self) -> None:
+        css = Path(os.path.join(SCRIPT_DIR, "webui", "styles.css")).read_text(encoding="utf-8")
+
+        def _vars(sel: str) -> dict[str, str]:
+            m = re.search(re.escape(sel) + r"\s*\{([^}]*)\}", css, re.DOTALL)
+            self.assertIsNotNone(m, sel)
+            assert m is not None
+            return {
+                k: v.strip().lower() for k, v in re.findall(r"(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})\s*;", m.group(1))
+            }
+
+        for sel in (':root, [data-theme="dark"]', '[data-theme="light"]'):
+            tok = _vars(sel)
+            for fg_key in ("--accent-text", "--danger-text", "--text-muted", "--amber", "--emerald"):
+                for bg_key in ("--bg-base", "--bg-surface", "--bg-elevated"):
+                    ratio = TestWebUIColorContrast._contrast_ratio(tok[fg_key], tok[bg_key])
+                    self.assertGreaterEqual(ratio, 4.5, f"{sel} {fg_key} on {bg_key} = {ratio:.2f}:1")
+
+        self.assertIn("color-scheme: dark;", css)
+        self.assertIn("color-scheme: light;", css)
+        self.assertIn('[data-theme="light"] .switch-slider', css)
+
+        # @media (max-width: 1024px) must come AFTER base .context-panel definition.
+        base_idx = css.find(".context-panel {")
+        mq_idx = css.find("@media (max-width: 1024px)")
+        self.assertNotEqual(base_idx, -1)
+        self.assertNotEqual(mq_idx, -1)
+        self.assertGreater(mq_idx, base_idx)
+        self.assertIn("max-height: none;", css[mq_idx : mq_idx + 220])
+        self.assertIn("overflow-y: visible;", css[mq_idx : mq_idx + 220])
+        self.assertEqual(css.count("@media (max-width: 640px)"), 1)
+
+    def test_f7_03_no_inline_styles_and_per_request_csp_nonce(self) -> None:
+        body_html = Path(os.path.join(SCRIPT_DIR, "webui", "body.html")).read_text(encoding="utf-8")
+        app_js = Path(os.path.join(SCRIPT_DIR, "webui", "app.js")).read_text(encoding="utf-8")
+        self.assertNotIn('style="', body_html)
+        self.assertNotIn('style="', app_js)
+
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+
+        nonces: list[str] = []
+        for route in ("/", "/ai", "/next"):
+            resp = client.get(route)
+            self.assertEqual(resp.status_code, 200)
+            csp = resp.headers.get("Content-Security-Policy", "")
+            self.assertNotIn("unsafe-inline", csp)
+            m = re.search(r"script-src 'self' 'nonce-([^']+)'", csp)
+            self.assertIsNotNone(m, csp)
+            assert m is not None
+            nonce = m.group(1)
+            nonces.append(nonce)
+            self.assertIn(f"style-src 'self' 'nonce-{nonce}'", csp)
+            body = resp.get_data(as_text=True)
+            self.assertIn(f'<style nonce="{nonce}">', body)
+            self.assertIn(f'<script nonce="{nonce}">', body)
+        self.assertEqual(len(set(nonces)), 3)
+
+    def test_f7_04_05_06_08_09_10_13_frontend_and_bundle_invariants(self) -> None:
+        import subprocess
+
+        body_html = Path(os.path.join(SCRIPT_DIR, "webui", "body.html")).read_text(encoding="utf-8")
+        app_js = Path(os.path.join(SCRIPT_DIR, "webui", "app.js")).read_text(encoding="utf-8")
+        self.assertIn('id="studio-page-heading"', body_html)
+        self.assertEqual(len(re.findall(r"<h1[\s>]", body_html)), 1)
+        self.assertNotIn("<h4>", body_html)
+        self.assertIn('role="group" aria-label="カテゴリー"', body_html)
+        self.assertIn('aria-labelledby="ctx-tab-markdown"', body_html)
+        self.assertIn('id="shortcuts-toggle-btn"', body_html)
+
+        for marker in (
+            "var engineMutationInFlight = false;",
+            "loadSettingsDashboard(true, capturedGen)",
+            "res.synced_settings_yml === false",
+            "var generalPrefsGen = 0;",
+            "if (signal.aborted || reqId !== activeRequestId) return;",
+            "preSuggestQuery",
+            "e.button !== 0",
+            "compositionend",
+            "cancelInlineRequests();",
+            "_origStatus",
+            "syncEngineDirtyState()",
+            "safeRemoveStorage('sxng_pref_mode')",
+        ):
+            self.assertIn(marker, app_js)
+
+        # bundle.py --check and validation guards.
+        bundle_path = os.path.join(SCRIPT_DIR, "webui", "bundle.py")
+        check_proc = subprocess.run(
+            [sys.executable, bundle_path, "--check"], capture_output=True, text=True, timeout=30, check=False
+        )
+        self.assertEqual(check_proc.returncode, 0, check_proc.stderr)
+
+        from webui import bundle as webui_bundle
+
+        with self.assertRaises(ValueError):
+            webui_bundle.validate_assets("", "", "var a = '<!--'; var b = '<script';")
+        with self.assertRaises(ValueError):
+            webui_bundle.validate_assets("", "", "", tmpl='<html>"""bad</html>')
+
+        # renderSimpleMarkdown handles lone \r, h4-h6, and unclosed fenced code blocks linearly via Node.
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin)
+        assert node_bin is not None
+        esc_m = re.search(r"(^      function escapeHtml\(str\) \{.*?^      \})", app_js, re.MULTILINE | re.DOTALL)
+        safe_m = re.search(r"(^      function safeHttpUrl\(url\) \{.*?^      \})", app_js, re.MULTILINE | re.DOTALL)
+        md_m = re.search(
+            r"(^      function renderSimpleMarkdown\(md\) \{.*?^      \})", app_js, re.MULTILINE | re.DOTALL
+        )
+        self.assertTrue(esc_m and safe_m and md_m)
+        assert esc_m and safe_m and md_m
+        script = (
+            esc_m.group(1)
+            + "\n"
+            + safe_m.group(1)
+            + "\n"
+            + md_m.group(1)
+            + "\nconsole.log(renderSimpleMarkdown('#### H4\\r##### H5\\r###### H6\\r```py\\nprint(1)'));"
+        )
+        proc = subprocess.run(
+            [node_bin, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30, check=True
+        )
+        self.assertIn("<h4>H4</h4>", proc.stdout)
+        self.assertIn("<h5>H5</h5>", proc.stdout)
+        self.assertIn("<h6>H6</h6>", proc.stdout)
+        self.assertIn('<pre><code class="lang-py">print(1)</code></pre>', proc.stdout)
+
+        # SIMPLE_EMBED_JS passes node --check and uses AbortController + escapeInlineCode + formatBlockquote.
+        embed_js = webui_next.SIMPLE_EMBED_JS
+        with tempfile.TemporaryDirectory() as td:
+            ep = os.path.join(td, "embed.js")
+            Path(ep).write_text(embed_js, encoding="utf-8")
+            p2 = subprocess.run([node_bin, "--check", ep], capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn("function escapeInlineCode(", embed_js)
+        self.assertIn("function formatBlockquote(", embed_js)
+        self.assertIn("function fetchWithTimeout(", embed_js)
+
+    def test_scrape_url_direct_leading_empty_chunk_raw_deflate(self) -> None:
+        """Audit polish: leading empty chunk must not disable raw-deflate fallback."""
+        import contextlib
+        import types
+        import zlib
+        from typing import Self
+        from unittest import mock
+
+        comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw_deflate = comp.compress(b"<html><body><p>Hello deflate body content.</p></body></html>") + comp.flush()
+
+        class _FakeResp:
+            status_code = 200
+
+            def __init__(self) -> None:
+                self.headers = {"content-encoding": "deflate", "content-type": "text/html; charset=utf-8"}
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_raw(self):
+                yield b""
+                yield raw_deflate
+
+        class _FakeClient:
+            def __init__(self, **_kwargs: Any) -> None:
+                pass
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            @contextlib.contextmanager
+            def stream(self, _method: str, _url: str, **_kwargs: Any):
+                yield _FakeResp()
+
+        fake_httpx = types.SimpleNamespace(
+            Client=_FakeClient,
+            Limits=lambda **_kwargs: None,
+            Timeout=lambda *_args, **_kwargs: None,
+        )
+        fake_webapp = types.SimpleNamespace(
+            _is_blocked_scrape_host=lambda _h: False,
+            _is_reserved_scrape_host=lambda _h: False,
+            _is_ip_blocked=lambda _ip: False,
+            _scrape_client_lock=contextlib.nullcontext(),
+            pinned_dns=lambda *_args, **_kwargs: contextlib.nullcontext(),
+            httpx=fake_httpx,
+            trafilatura=types.SimpleNamespace(extract=lambda *_args, **_kwargs: "Hello deflate body content."),
+        )
+        with (
+            mock.patch.dict(sys.modules, {"httpx": fake_httpx}),
+            mock.patch.object(
+                webui_next.socket,
+                "getaddrinfo",
+                return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+            ),
+        ):
+            res = webui_next._scrape_url_direct(fake_webapp, "https://example.com/", max_length=2000)
+        self.assertIsNone(res.get("error"), res)
+        self.assertIn("Hello deflate body content.", res.get("content", ""))
 
 
 if __name__ == "__main__":

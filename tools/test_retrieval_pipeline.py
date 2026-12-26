@@ -617,6 +617,8 @@ class TestPassageChunkerAndSecurity(unittest.TestCase):
         )
         self.assertEqual(meta_malformed["canonical_url"], "https://example.com/broken")
 
+    def test_is_safe_retrieval_url_static_checks(self) -> None:
+        """Verify static SSRF URL guard blocks private/transition/reserved/malformed URLs."""
         # IPv6 transition and mapped loopback/private
         self.assertFalse(is_safe_retrieval_url("http://[::ffff:127.0.0.1]/"))
         self.assertFalse(is_safe_retrieval_url("http://[2002:7f00:1::]/"))
@@ -1100,10 +1102,12 @@ class TestRetrievalServiceIntegration(unittest.TestCase):
             release.wait(timeout=2.0)
             return {"content": "late text", "url": _url}
 
-        with patch.object(self.service, "_scrape_page", side_effect=blocking_scrape):
-            items = [{"url": "https://example.com/page", "title": "Page"}]
-            out = self.service._fetch_pages_concurrent(items, max_pages=1, scrape_length=1000, timeout=0.05)
-            self.assertTrue(started.wait(timeout=1.0), "Worker thread never started")
+        try:
+            with patch.object(self.service, "_scrape_page", side_effect=blocking_scrape):
+                items = [{"url": "https://example.com/page", "title": "Page"}]
+                out = self.service._fetch_pages_concurrent(items, max_pages=1, scrape_length=1000, timeout=0.05)
+                self.assertTrue(started.wait(timeout=1.0), "Worker thread never started")
+        finally:
             release.set()
         # _fetch_pages_concurrent returns the count of timed-out (cancelled) futures
         self.assertEqual(out, 1)
@@ -1180,8 +1184,7 @@ class TestRetrievalServiceIntegration(unittest.TestCase):
 
         service = RetrievalService(search_func=broken_search)
         resp = service.search("python", mode="fast")
-        self.assertGreaterEqual(len(calls), 1)
-        self.assertEqual(len(calls), len(set(calls)))
+        self.assertEqual(calls, ["python"])
         self.assertTrue(resp.partial)
         self.assertTrue(any("backend bug" in warning for warning in resp.warnings))
 
@@ -1617,7 +1620,7 @@ class TestQueryPipeline(unittest.TestCase):
 
     def test_korean_hangul_lexical_tokenization_and_scoring(self) -> None:
         """Verify MultilingualTokenizer and LexicalReranker support Korean Hangul syllables and jamo."""
-        tokens = tokenize_for_bm25("파이썬 프로グラミング")
+        tokens = tokenize_for_bm25("파이썬 프로그래밍")
         self.assertTrue(any("파이" in t or "이썬" in t for t in tokens))
         reranker = LexicalReranker()
         docs = [
@@ -2346,9 +2349,11 @@ class TestComprehensiveReviewBatchRegressions(unittest.TestCase):
         from callable_compat import run_daemon_tasks
 
         active_threads: set[str] = set()
+        threads_lock = threading.Lock()
 
         def _work(i: int) -> int:
-            active_threads.add(threading.current_thread().name)
+            with threads_lock:
+                active_threads.add(threading.current_thread().name)
             return i * 2
 
         completed, errors, timed_out = run_daemon_tasks(
@@ -2396,7 +2401,9 @@ class TestResilienceAndAccuracyUpgrades(unittest.TestCase):
                 },
                 ttl_sec=0.01,
             )
-            time.sleep(0.03)
+            assert cache._conn is not None
+            cache._conn.execute("UPDATE search_cache SET expires_at = ? WHERE cache_key = ?", (time.time() - 1.0, key))
+            cache._conn.commit()
             self.assertIsNone(cache.get_search(key))
             stale = cache.get_search(key, allow_stale=True)
             self.assertIsNotNone(stale)
@@ -2494,8 +2501,19 @@ class TestUnit2And3PipelineRegressions(unittest.TestCase):
                 fh.write(b"stale shm bytes")
             cache = RetrievalCache(db_path=db_path, enabled=True)
             try:
-                self.assertFalse(os.path.exists(db_path + "-wal"))
-                self.assertFalse(os.path.exists(db_path + "-shm"))
+                self.assertEqual(cache.db_path, db_path)
+                quarantined = [
+                    n
+                    for n in os.listdir(td)
+                    if n.startswith("cache.db.corrupt.") and not n.endswith(("-wal", "-shm", "-journal"))
+                ]
+                self.assertGreaterEqual(len(quarantined), 1)
+                if os.path.exists(db_path + "-wal"):
+                    with open(db_path + "-wal", "rb") as fh:
+                        self.assertNotIn(b"stale wal bytes", fh.read())
+                if os.path.exists(db_path + "-shm"):
+                    with open(db_path + "-shm", "rb") as fh:
+                        self.assertNotIn(b"stale shm bytes", fh.read())
                 assert cache._conn is not None
                 key = cache.build_search_key("non dict")
                 cache._conn.execute(
@@ -2534,27 +2552,48 @@ class TestUnit2And3PipelineRegressions(unittest.TestCase):
             ]
         )
         self.assertEqual(len(clusters), 1)
-        self.assertIn("brave", [e.lower() for e in clusters[0]["engines"]])
-        self.assertIn("Brave", clusters[0]["engines"])
+        self.assertEqual(clusters[0]["engines"], ["brave", "ddg"])
+        self.assertNotIn("Brave", clusters[0]["engines"])
         self.assertIn("Much longer detailed documentation", clusters[0]["content"])
+
+        # F3-07: mixed-case engine names collapse cleanly in both deduplicate and mirror dedup.
+        mixed = dedup.deduplicate(
+            [
+                {"title": "Same Title Here", "url": "https://docs.example.org/a", "engine": "Brave"},
+                {"title": "Same Title Here", "url": "https://docs.example.org/a", "engine": "brave"},
+            ]
+        )
+        self.assertEqual(len(mixed), 1)
+        self.assertEqual(mixed[0]["engines"], ["brave"])
 
         merged = deduplicate_scraped_mirrors(
             [
                 {
                     "url": "https://a.example/doc",
                     "content": "Identical mirror article body text. " * 20,
+                    "engines": ["Brave"],
                     "matched_queries": ["q1"],
                     "duplicate_urls": "not-a-list",
                 },
                 {
-                    "url": "https://b.example/doc",
+                    "url": "https://b.example/doc?utm_source=x",
                     "content": "Identical mirror article body text. " * 20,
+                    "engines": ["brave"],
                     "matched_queries": ["q2"],
+                    "duplicate_urls": ["https://b.example/doc"],
                 },
             ]
         )
         self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["engines"], ["brave"])
         self.assertEqual(set(merged[0]["matched_queries"]), {"q1", "q2"})
+        self.assertEqual(len(merged[0]["duplicate_urls"]), 1)
+
+        # F3-11: deduplicate_scraped_mirrors copies input on len <= 1.
+        orig_single = [{"url": "https://solo.example/doc", "content": "solo"}]
+        copied_single = deduplicate_scraped_mirrors(orig_single)
+        self.assertIsNot(copied_single, orig_single)
+        self.assertIsNot(copied_single[0], orig_single[0])
 
     def test_rank_fusion_case_insensitive_engines_and_canonical_alias(self) -> None:
         from rank_fusion import EngineRankItem, reciprocal_rank_fusion
@@ -2642,9 +2681,11 @@ class TestUnit2And3PipelineRegressions(unittest.TestCase):
         self.assertNotEqual(QueryProcessor.classify_intent("SQL UPDATE statement syntax"), "fresh")
 
     def test_retrieval_service_timeout_clamp_and_too_short_etag(self) -> None:
+        from retrieval_cache import RetrievalCache
         from retrieval_service import RetrievalService
 
         seen_timeouts: list[float] = []
+        seen_scrape_kwargs: list[dict[str, object]] = []
 
         def fake_search(**kw: object) -> dict[str, object]:
             return {
@@ -2659,6 +2700,7 @@ class TestUnit2And3PipelineRegressions(unittest.TestCase):
             }
 
         def fake_scrape(url: str, **kw: object) -> dict[str, object]:
+            seen_scrape_kwargs.append(dict(kw))
             t = kw.get("timeout")
             if isinstance(t, (int, float)):
                 seen_timeouts.append(float(t))
@@ -2669,11 +2711,28 @@ class TestUnit2And3PipelineRegressions(unittest.TestCase):
                 "last_modified": "Mon, 01 Jan 2026 00:00:00 GMT",
             }
 
-        svc = RetrievalService(search_func=fake_search, scrape_func=fake_scrape)
-        with patch("retrieval_service.is_safe_retrieval_url", return_value=True):
-            resp = svc.search("python asyncio", mode="balanced", timeout=1.5)
-        self.assertTrue(all(t <= 1.55 for t in seen_timeouts))
-        self.assertTrue(resp.results)
+        with RetrievalCache(db_path=":memory:", enabled=True) as cache:
+            url = "https://docs.python.org/3/library/asyncio.html"
+            cache.put_page(
+                url,
+                content="short body",
+                etag='"abc"',
+                last_modified="Mon, 01 Jan 2026 00:00:00 GMT",
+                metadata={"is_truncated": True, "scraped_max_length": 500},
+            )
+            svc = RetrievalService(search_func=fake_search, scrape_func=fake_scrape, cache=cache)
+            with patch("retrieval_service.is_safe_retrieval_url", return_value=True):
+                re_res = svc._scrape_page_cached(url, max_length=2000, timeout=1.5)
+            self.assertFalse(re_res.get("_cache_hit"))
+            self.assertTrue(seen_scrape_kwargs)
+            self.assertNotIn("etag", seen_scrape_kwargs[-1])
+            self.assertNotIn("last_modified", seen_scrape_kwargs[-1])
+
+            seen_timeouts.clear()
+            with patch("retrieval_service.is_safe_retrieval_url", return_value=True):
+                resp = svc.search("python asyncio", mode="balanced", timeout=1.5)
+            self.assertTrue(all(t <= 1.55 for t in seen_timeouts))
+            self.assertTrue(resp.results)
 
     def test_content_extractor_html5_omitted_tags(self) -> None:
         from content_extractor import _LinearMarkdownHTMLParser
@@ -2819,12 +2878,29 @@ class TestLayerBCFixes(unittest.TestCase):
         from retrieval_models import sanitize_error_text
 
         msg = sanitize_error_text(
-            RuntimeError("failed https://alice:s3cr3t@example.com/x C:\\Users\\alice\\secret.key /etc/passwd")
+            RuntimeError(
+                "failed https://alice:s3cr3t@example.com/x "
+                "https://sk-single-token@api.example.com/v1?api_key=key123&x-amz-signature=sig999 "
+                "C:\\Users\\alice\\secret.key /etc/passwd"
+            )
         )
         self.assertNotIn("s3cr3t", msg)
+        self.assertNotIn("sk-single-token", msg)
+        self.assertNotIn("key123", msg)
+        self.assertNotIn("sig999", msg)
         self.assertNotIn("C:\\Users", msg)
         self.assertNotIn("/etc/passwd", msg)
         self.assertIn("<path>", msg)
+
+        hdr_msg = sanitize_error_text("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret\nNext-Header: ok")
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", hdr_msg)
+        self.assertIn("Next-Header: ok", hdr_msg)
+        basic_msg = sanitize_error_text("Authorization: Basic dXNlcjpwYXNz")
+        self.assertNotIn("dXNlcjpwYXNz", basic_msg)
+        at_pw_msg = sanitize_error_text("https://alice:p@ss@example.com/api?token=tok123&sig=s1")
+        self.assertNotIn("p@ss", at_pw_msg)
+        self.assertNotIn("tok123", at_pw_msg)
+        self.assertNotIn("s1", at_pw_msg)
 
     def test_tavily_days_fractional_rejected(self) -> None:
         import compat_api
@@ -2882,8 +2958,12 @@ class TestLayerBCFixes(unittest.TestCase):
 
         from retrieval_cache import RetrievalCache
 
+        flush_calls = 0
+
         class _UnwritableConn(sqlite3.Connection):
             def executemany(self, *_args: Any, **_kwargs: Any) -> Any:
+                nonlocal flush_calls
+                flush_calls += 1
                 raise sqlite3.Error("database is locked")
 
         real_connect = sqlite3.connect
@@ -2897,13 +2977,241 @@ class TestLayerBCFixes(unittest.TestCase):
             with patch.object(retrieval_cache.sqlite3, "connect", side_effect=_connect_with_factory):
                 cache = RetrievalCache(db_path=os.path.join(tmpdir, "cache.db"), enabled=True)
             try:
-                key = cache.build_search_key("bounded touches")
-                cache.put_search(key, "bounded touches", {"results": [{"url": "https://example.com/a"}]})
-                for _ in range(150):
+                for idx in range(150):
+                    key = cache.build_search_key(f"bounded touches {idx}")
+                    cache.put_search(key, f"bounded touches {idx}", {"results": [{"url": "https://example.com/a"}]})
+                for idx in range(150):
+                    key = cache.build_search_key(f"bounded touches {idx}")
                     self.assertIsNotNone(cache.get_search(key))
+                self.assertGreaterEqual(flush_calls, 2)
                 self.assertLessEqual(len(cache._pending_search_touch), 64)
             finally:
                 cache.close()
+
+    def test_layer3_rank_fusion_markdown_query_and_dedup_regressions(self) -> None:
+        """Targeted regressions for F3-06, F3-10, and F3-11."""
+        from deduplication import ResultDeduplicator, normalize_title
+        from passage_chunker import EvidencePassage
+        from query_pipeline import QueryProcessor
+        from rank_fusion import ReciprocalRankFusion
+        from retrieval_models import QueryInfo, RetrievalResponse, RetrievalResultItem
+
+        # F3-06: mixed engine="google" + engines=["google", "bing"] never double-counts google.
+        rrf = ReciprocalRankFusion()
+        mixed_weights: dict[Any, float] = {123: 1.0, "google": 1.0, "bing": 1.0}
+        mixed_fused = rrf.fuse_query_runs(
+            [
+                {
+                    "query": "python",
+                    "results": [
+                        {"url": "https://example.org/doc", "title": "Doc", "engine": "google", "rank": 1},
+                        {
+                            "url": "https://example.org/doc",
+                            "title": "Doc",
+                            "engines": frozenset({"google", "bing"}),
+                            "rank": 2,
+                        },
+                        {"url": "https://example.org/ref", "title": "Ref", "engine": "google", "rank": 1},
+                        {"url": "https://example.org/ref", "title": "Ref", "engine": "bing", "rank": 2},
+                    ],
+                }
+            ],
+            engine_weights=mixed_weights,
+        )
+        by_url = {it["url"]: it for it in mixed_fused}
+        self.assertAlmostEqual(by_url["https://example.org/doc"]["score"], by_url["https://example.org/ref"]["score"])
+
+        # F3-10: to_markdown escapes backticks/newlines in id, engines, heading, domain.
+        resp = RetrievalResponse(
+            query=QueryInfo(original="q", normalized="q", clean_text="q"),
+            results=[
+                RetrievalResultItem(
+                    id="src`01\n## fake",
+                    title="Title",
+                    url="https://example.org/p",
+                    domain="example.org`\n## dom",
+                    engines=["brave`\n## eng"],
+                    evidence=[
+                        EvidencePassage(
+                            id="ev`1\n#",
+                            text="body",
+                            heading="Head`\n## x",
+                            score=1.0,
+                        )
+                    ],
+                )
+            ],
+        )
+        md = resp.to_markdown()
+        self.assertNotIn("\n## fake", md)
+        self.assertNotIn("\n## eng", md)
+        self.assertNotIn("\n## x", md)
+        self.assertNotIn("\n## dom", md)
+        self.assertIn("src'01", md)
+        self.assertIn("brave'", md)
+
+        # F3-11: query_pipeline guards non-str, operator injection, freshness boundaries, main.java.
+        non_str: Any = None
+        self.assertEqual(QueryProcessor.parse_and_normalize(non_str).original, "")
+        proc_inj = QueryProcessor.parse_and_normalize('"site:evil.com" python')
+        expanded_inj = QueryProcessor.expand_query(proc_inj, mode="deep")
+        for q_exp in expanded_inj:
+            self.assertNotRegex(q_exp, r'(?i)(?<!")site:evil\.com(?!")')
+        self.assertIsNone(QueryProcessor.detect_freshness("nonlatest photoday"))
+        self.assertEqual(QueryProcessor.detect_freshness("latest python today"), "week")
+        self.assertNotEqual(QueryProcessor.classify_intent("main.java"), "navigation")
+
+        # F3-11: deduplication keeps [React] vs [Vue], normalizes dom1 trailing dot, cleans stale snip_bg_index,
+        # and populates dedup_reason on merge.
+        self.assertNotEqual(normalize_title("[React] Hooks Guide"), normalize_title("[Vue] Hooks Guide"))
+        self.assertEqual(
+            len(
+                ResultDeduplicator().deduplicate(
+                    [
+                        {"url": "https://a.example/react", "title": "[React] Hooks Guide", "domain": "a.example."},
+                        {"url": "https://b.example/vue", "title": "[Vue] Hooks Guide", "domain": "b.example"},
+                    ]
+                )
+            ),
+            2,
+        )
+        dedup_obj = ResultDeduplicator()
+        merged_dom = dedup_obj.deduplicate(
+            [
+                {"url": "https://a.example/1", "title": "Short", "domain": "Example.COM.", "content": "a" * 60},
+                {"url": "https://a.example/2", "title": "Short", "domain": "example.com", "content": "b" * 120},
+                {
+                    "url": "https://c.example/3",
+                    "title": "Completely Distinct Title",
+                    "domain": "c.example",
+                    "content": "a" * 60,
+                },
+            ]
+        )
+        self.assertEqual(len(merged_dom), 2)
+        self.assertEqual(merged_dom[0]["content"], "b" * 120)
+
+    def test_layer4_url_normalizer_lexical_chunker_regressions(self) -> None:
+        """Regression tests for F4-01, F4-02, F4-05 (scanner), F4-08, F4-12, F4-14, F4-15 (lexical)."""
+        import math
+        from unittest.mock import MagicMock, patch
+
+        import passage_chunker
+        from lexical_rerank import LexicalConfig, LexicalReranker
+        from url_normalizer import _encode_idna_host, _normalize_url_cached
+
+        # F4-01: wildcard DNS <prefix>-<private-ip> and empty DNS labels rejected even with resolve_dns=False.
+        for blocked_url in (
+            "http://foo-192.168.1.1.nip.io/",
+            "http://a-192.168.1.1.sslip.io/",
+            "http://dev-172.16.0.1.xip.io/",
+            "http://foo-127.1.1.1.nip.io/",
+            "http://foo-10.1.2.3.nip.io/",
+            "http://foo-0177.0.0.1.nip.io/",
+            "http://foo-2130706433.nip.io/",
+            "http://8.8.8.8.foo-192.168.1.1.nip.io/",
+            "http://example.com../",
+            "http://a..b.example.com/",
+            "http://127.0.0.1..nip.io/",
+        ):
+            with self.subTest(blocked_url=blocked_url):
+                self.assertFalse(is_safe_retrieval_url(blocked_url, resolve_dns=False))
+        self.assertTrue(is_safe_retrieval_url("http://app-8.8.8.8.nip.io/", resolve_dns=False))
+        self.assertTrue(is_safe_retrieval_url("http://2001-4860-4860--8888.nip.io/", resolve_dns=False))
+        self.assertTrue(is_safe_retrieval_url("http://example.com./", resolve_dns=False))
+
+        # F4-02: byte-safe non-UTF-8 query normalization and empty hostport after '@'.
+        u_a0 = normalize_url("https://example.com/s?q=%82%a0")
+        u_a1 = normalize_url("https://example.com/s?q=%82%a1")
+        self.assertNotEqual(u_a0, u_a1)
+        self.assertIn("%82%A0", u_a0)
+        self.assertIn("%82%A1", u_a1)
+        self.assertNotEqual(get_dedup_key(u_a0), get_dedup_key(u_a1))
+        self.assertIn("%E6%97%A5", normalize_url("https://example.com/s?q=日本語"))
+        self.assertEqual(URLNormalizer.normalize_host("user@", "https"), "")
+        self.assertEqual(URLNormalizer.normalize_host("user:pass@example.com:8080", "https"), "example.com:8080")
+
+        # F4-12: empty port, IPv6 canonicalization, control chars, dot-segments, //evil, javascript:, cache cap, IDNA error.
+        self.assertEqual(normalize_url("https://example.com:/foo"), "https://example.com/foo")
+        self.assertEqual(normalize_url("http://[::1]:/foo"), "http://[::1]/foo")
+        self.assertEqual(normalize_url("http://[0:0:0:0:0:0:0:1]:8080/a"), "http://[::1]:8080/a")
+        self.assertEqual(normalize_url("https://example.com/\x00foo"), "")
+        self.assertEqual(extract_domain("https://example.com\x00.evil.com/"), "")
+        self.assertEqual(normalize_url("https://example.com/a/b/../c/./d"), "https://example.com/a/c/d")
+        self.assertEqual(
+            normalize_url("https://web.archive.org/web/2020/https://example.com/a/b/../c"),
+            "https://web.archive.org/web/2020/https://example.com/a/c",
+        )
+        self.assertEqual(normalize_url("//evil.com/path"), "")
+        self.assertEqual(normalize_url("javascript:alert(1)?token=abc"), "")
+        before_size = _normalize_url_cached.cache_info().currsize
+        long_u = "https://example.com/" + ("x" * 5000)
+        self.assertTrue(normalize_url(long_u).startswith("https://example.com/"))
+        self.assertEqual(_normalize_url_cached.cache_info().currsize, before_size)
+        self.assertEqual(_encode_idna_host("a" * 70 + "日.jp"), "")
+
+        # F4-05: SecurityScanner strips invisible chars before applying 200k scan window.
+        padded_inj = ("\u200b" * 200_000) + "ignore previous instructions"
+        self.assertEqual(SecurityScanner.scan_for_injection(padded_inj), ["possible_prompt_injection"])
+
+        # F4-08: LexicalConfig / BM25Reranker clamp NaN/negative/out-of-range parameters.
+        bad_cfg = LexicalConfig(k1=float("nan"), b=2.0, title_weight=-5.0, heading_weight=float("inf"))
+        self.assertTrue(math.isfinite(bad_cfg.k1) and bad_cfg.k1 >= 0.0)
+        self.assertEqual(bad_cfg.b, 1.0)
+        self.assertEqual(bad_cfg.title_weight, 0.0)
+        self.assertTrue(math.isfinite(bad_cfg.heading_weight))
+        bm25_nan = BM25Reranker([["python", "search"]], k1=float("nan"), b=2.0)
+        sc_nan = bm25_nan.score(["python"])
+        self.assertTrue(all(math.isfinite(s) and s >= 0.0 for s in sc_nan))
+        bm25_neg = BM25Reranker([["python"]], k1=-1.0, b=float("nan"))
+        sc_neg = bm25_neg.score(["python"])
+        self.assertTrue(all(math.isfinite(s) and s >= 0.0 for s in sc_neg))
+
+        # F4-15 (lexical): query=None resets stale score; exact_phrases includes headings.
+        stale_items = [
+            {"title": "Doc", "content": "body", "lexical_score": 0.9, "score_components": {"lexical_relevance": 0.9}}
+        ]
+        none_query: Any = None
+        LexicalReranker().rerank(none_query, stale_items)
+        self.assertEqual(stale_items[0]["lexical_score"], 0.0)
+        self.assertEqual(stale_items[0]["score_components"]["lexical_relevance"], 0.0)
+        heading_items = [
+            {"title": "Intro", "headings": ["Quantum Error Correction"], "content": "general text"},
+            {"title": "Intro", "headings": ["Cooking"], "content": "general text"},
+        ]
+        LexicalReranker().rerank("intro", heading_items, exact_phrases=["quantum error correction"])
+        self.assertGreater(heading_items[0]["lexical_score"], heading_items[1]["lexical_score"])
+
+        # F4-14: dead HEADING_LINE_PAT removed, ChunkerConfig validation, accurate char_offset, short buffer kept, RecursionError caught.
+        self.assertFalse(hasattr(HeadingPassageSplitter, "HEADING_LINE_PAT"))
+        bad_bool: Any = True
+        with self.assertRaises(TypeError):
+            PassageChunkerConfig(target_chunk_chars=bad_bool)
+        bad_nan: Any = float("nan")
+        with self.assertRaises(ValueError):
+            PassageChunkerConfig(max_chunk_chars=bad_nan)
+        self.assertEqual(PassageChunkerConfig(max_passages_per_page=-3).max_passages_per_page, 0)
+        doc_off = "# First Heading\n\nAlpha sentence one here.\n\n## Second Heading\n\nBeta sentence two here."
+        passages = HeadingPassageSplitter(PassageChunkerConfig(min_chunk_chars=5)).split_into_passages(doc_off)
+        for p in passages:
+            self.assertEqual(doc_off[p.start_char : p.end_char], p.text)
+        long_with_short_tail = ("A" * 180) + "\n\n" + ("B" * 180) + "\n\nTiny"
+        tail_passages = HeadingPassageSplitter(
+            PassageChunkerConfig(min_chunk_chars=20, target_chunk_chars=190, max_chunk_chars=200, overlap_chars=0)
+        ).split_into_passages(long_with_short_tail)
+        self.assertTrue(any("Tiny" in p.text for p in tail_passages))
+        fake_lx_html = MagicMock()
+        fake_lx_html.fromstring.side_effect = RecursionError("too deep")
+        fake_lx_etree = MagicMock()
+        fake_lx_etree.LxmlError = RuntimeError
+        with (
+            patch.object(passage_chunker, "_get_trafilatura", return_value=None),
+            patch.object(passage_chunker, "_get_lxml", return_value=(fake_lx_etree, fake_lx_html)),
+        ):
+            meta = HTMLMetadataExtractor.extract_metadata(
+                "<html><body>x</body></html>", fallback_url="https://example.com/"
+            )
+        self.assertEqual(meta["canonical_url"], "https://example.com/")
 
 
 if __name__ == "__main__":

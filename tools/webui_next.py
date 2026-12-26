@@ -20,6 +20,7 @@ Provides:
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import importlib
 import io
@@ -29,6 +30,8 @@ import logging
 import math
 import os
 import re
+import secrets
+import shlex
 import shutil
 import socket
 import sys
@@ -38,9 +41,15 @@ import time
 import urllib.parse
 import zlib
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from html.parser import HTMLParser
+from timeit import default_timer as _monotonic_timer
 from typing import Any
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(TOOLS_DIR, ".."))
@@ -83,6 +92,36 @@ class _HTMLTextExtractor(HTMLParser):
     """
 
     _IGNORE_DEPTH_TAGS = frozenset({"script", "style", "noscript", "iframe", "template", "svg", "head"})
+    _BODY_IMPLIED_TAGS = frozenset(
+        {
+            "body",
+            "p",
+            "div",
+            "article",
+            "main",
+            "section",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "ul",
+            "ol",
+            "table",
+            "header",
+            "footer",
+            "nav",
+            "aside",
+            "form",
+            "pre",
+            "blockquote",
+            "figure",
+            "dl",
+            "address",
+            "hr",
+        }
+    )
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -93,7 +132,7 @@ class _HTMLTextExtractor(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         if self._ignore_depth:
-            if self._ignore_tag == "head" and tag_l == "body":
+            if self._ignore_tag == "head" and tag_l in self._BODY_IMPLIED_TAGS:
                 self._ignore_depth = 0
                 self._ignore_tag = ""
             else:
@@ -227,6 +266,45 @@ def build_rag_prompt(query: str, markdown_context: str) -> str:
     return agentic_search.build_rag_prompt(query, markdown_context)
 
 
+def _parse_optional_int(val: Any, minimum: int, maximum: int) -> int | None:
+    """Parse optional integer within [minimum, maximum], returning None on invalid/missing input."""
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    try:
+        n = int(val)
+    except ValueError, TypeError, OverflowError:
+        return None
+    return max(minimum, min(n, maximum))
+
+
+def _parse_csv_param_list(values: list[str]) -> str:
+    """Combine repeated query/form values into a normalized comma-separated parameter string."""
+    parts: list[str] = []
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        for item in raw.split(","):
+            clean = item.strip()
+            if clean:
+                parts.append(clean)
+    return ",".join(parts)
+
+
+class _DefaultScrapeBlockedError(Exception):
+    """Private fallback exception when webapp_mod omits _ScrapeBlockedError."""
+
+
+class _DefaultScrapeResponseTooLargeError(Exception):
+    """Private fallback exception when webapp_mod omits _ScrapeResponseTooLargeError."""
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    """Return True only when both URLs resolve to valid, identical non-None origins."""
+    orig_a = searxng_client._origin_tuple(url_a)
+    orig_b = searxng_client._origin_tuple(url_b)
+    return orig_a is not None and orig_b is not None and orig_a == orig_b
+
+
 def _scrape_url_direct(
     webapp_mod: Any,
     url: str,
@@ -236,11 +314,24 @@ def _scrape_url_direct(
     last_modified: str = "",
     output_format: str = "markdown",
     include_images: bool = False,
+    include_raw_html: bool = True,
+    include_assets: bool = True,
 ) -> dict[str, Any]:
     """Thread-safe in-process URL scraper reusing webapp.py's SSRF-hardened DNS pinning.
 
     Falls back to searxng_client.scrape when webapp_mod is unavailable.
     """
+    # Clamp max_length so 0 or negative values never disable truncation.
+    if (
+        isinstance(max_length, bool)
+        or not isinstance(max_length, (int, float))
+        or (isinstance(max_length, float) and not math.isfinite(max_length))
+        or max_length <= 0
+    ):
+        eff_max_length = 12000
+    else:
+        eff_max_length = min(max_length if isinstance(max_length, int) else int(max_length), 500000)
+
     # Reject control/whitespace chars BEFORE stripping so trailing \x1f etc. cannot slip through.
     if not isinstance(url, str) or not url.strip():
         return {"url": "", "content": "", "error": "URL が指定されていません。"}
@@ -258,10 +349,19 @@ def _scrape_url_direct(
         or not hasattr(webapp_mod, "_is_blocked_scrape_host")
         or not hasattr(webapp_mod, "pinned_dns")
     ):
-        return searxng_client.scrape(clean_url, max_length=max_length, timeout=timeout)
+        return callable_compat.call_with_supported_kwargs(
+            searxng_client.scrape,
+            clean_url,
+            max_length=eff_max_length,
+            timeout=timeout,
+            etag=etag,
+            last_modified=last_modified,
+            output_format=output_format,
+            include_images=include_images,
+        )
 
-    blocked_exc_cls = getattr(webapp_mod, "_ScrapeBlockedError", ValueError)
-    too_large_exc_cls = getattr(webapp_mod, "_ScrapeResponseTooLargeError", RuntimeError)
+    blocked_exc_cls = getattr(webapp_mod, "_ScrapeBlockedError", _DefaultScrapeBlockedError)
+    too_large_exc_cls = getattr(webapp_mod, "_ScrapeResponseTooLargeError", _DefaultScrapeResponseTooLargeError)
 
     def _normalize_scrape_host(host_raw: str | None) -> str:
         """Normalize a host the same way httpx does before transport.
@@ -301,10 +401,16 @@ def _scrape_url_direct(
             parsed_u = urllib.parse.urlparse(clean_value)
             p = parsed_u.port
             if p is not None and (p == 0 or p > 65535):
-                raise blocked_exc_cls("Invalid port: 0")
+                raise blocked_exc_cls(f"Invalid port: {p}")
         except blocked_exc_cls:
             raise
         except ValueError as exc:
+            msg = str(exc)
+            if "port" in msg.lower():
+                raw_netloc = urllib.parse.urlsplit(clean_value).netloc
+                m_port = re.search(r":(\d+)$", raw_netloc)
+                if m_port:
+                    raise blocked_exc_cls(f"Invalid port: {m_port.group(1)}") from exc
             raise blocked_exc_cls("Invalid URL") from exc
         if parsed_u.username or parsed_u.password or "@" in (parsed_u.netloc or "") or "\\" in clean_value:
             raise blocked_exc_cls("URLs with embedded credentials or backslashes are not allowed")
@@ -402,7 +508,7 @@ def _scrape_url_direct(
         hostport = f"{host_out}:{port}" if p_url.port else host_out
         safe_url = p_url._replace(netloc=hostport).geturl()
         try:
-            addr_info = socket.getaddrinfo(host_clean, port)
+            addr_info = socket.getaddrinfo(host_clean, port, type=socket.SOCK_STREAM)
         except (socket.gaierror, OSError) as exc:
             raise blocked_exc_cls(f"DNS resolution failed for {host}: {exc}") from exc
         if not addr_info:
@@ -513,9 +619,12 @@ def _scrape_url_direct(
             elif content_enc == "deflate":
                 decomp = zlib.decompressobj(zlib.MAX_WBITS)
             if decomp is not None and hasattr(resp_obj, "iter_raw"):
+                chunk_idx = 0
                 for raw_ch in resp_obj.iter_raw():
                     if time.monotonic() - st > read_dur:
                         raise TimeoutError("Response read timed out")
+                    if not raw_ch:
+                        continue
                     raw_tot_b += len(raw_ch)
                     if raw_tot_b > max_bytes:
                         raise too_large_exc_cls()
@@ -523,11 +632,12 @@ def _scrape_url_direct(
                     try:
                         out_ch = decomp.decompress(raw_ch, rem_b)
                     except zlib.error:
-                        if content_enc == "deflate" and tot_b == 0:
+                        if content_enc == "deflate" and chunk_idx == 0:
                             decomp = zlib.decompressobj(-zlib.MAX_WBITS)
                             out_ch = decomp.decompress(raw_ch, rem_b)
                         else:
                             raise
+                    chunk_idx += 1
                     tot_b += len(out_ch)
                     if tot_b > max_bytes or decomp.unconsumed_tail:
                         raise too_large_exc_cls()
@@ -575,7 +685,7 @@ def _scrape_url_direct(
                 pass
             return None
 
-        def _fetch_via_curl_cffi(start_url: str, start_headers: dict[str, str]):
+        def _fetch_via_curl_cffi(start_url: str, start_headers: dict[str, str], remaining_redirects: int):
             """Browser-TLS fallback pinned to validated IPs via CURLOPT_RESOLVE.
 
             HTTP/1.1 clients with a non-browser TLS fingerprint are blocked by
@@ -592,8 +702,11 @@ def _scrape_url_direct(
             max_bytes = 5 * 1024 * 1024
             cur_url = start_url
             cur_headers = dict(start_headers)
-            cur_headers["Accept-Encoding"] = "gzip, deflate, identity"
-            for _ in range(5):
+            # Request identity encoding so wire bytes stay directly bounded by max_bytes
+            # without risking unbounded auto-decompression inside libcurl.
+            cur_headers["Accept-Encoding"] = "identity"
+            hops_left = max(0, remaining_redirects)
+            while True:
                 remaining_s = redirect_deadline - time.monotonic()
                 if remaining_s <= 0:
                     raise TimeoutError("Scrape redirect deadline exceeded")
@@ -628,6 +741,9 @@ def _scrape_url_direct(
                         stream=True,
                     )
                     if fb_resp.status_code in (301, 302, 303, 307, 308):
+                        if hops_left <= 0:
+                            raise RuntimeError("Too many redirects")
+                        hops_left -= 1
                         location = fb_resp.headers.get("location")
                         if not location or not location.strip():
                             return fb_resp.status_code, fb_resp.headers, b"", fb_safe_url
@@ -635,7 +751,7 @@ def _scrape_url_direct(
                             next_url = urllib.parse.urljoin(fb_safe_url, location.strip())
                         except ValueError as exc:
                             raise blocked_exc_cls(f"Invalid redirect URL: {exc}") from exc
-                        if searxng_client._origin_tuple(next_url) != searxng_client._origin_tuple(cur_url):
+                        if not _same_origin(next_url, cur_url):
                             cur_headers.pop("If-None-Match", None)
                             cur_headers.pop("If-Modified-Since", None)
                         cur_url = next_url
@@ -665,13 +781,14 @@ def _scrape_url_direct(
                     if fb_sess is not None:
                         with contextlib.suppress(Exception):
                             fb_sess.close()
-            raise RuntimeError("Too many redirects")
 
         cur_etag = etag
         cur_last_modified = last_modified
         _retried_429 = False
+        redirects_used = 0
+        max_redirects = 5
         final_url = clean_url
-        for _ in range(5):
+        while True:
             remaining_s = redirect_deadline - time.monotonic()
             if remaining_s <= 0:
                 raise TimeoutError("Scrape redirect deadline exceeded")
@@ -701,6 +818,9 @@ def _scrape_url_direct(
                 if response.status_code == 304:
                     return {"url": clean_url, "content": "", "not_modified": True}
                 if response.status_code in (301, 302, 303, 307, 308):
+                    if redirects_used >= max_redirects:
+                        raise RuntimeError("Too many redirects")
+                    redirects_used += 1
                     location = response.headers.get("location")
                     if not location or not location.strip():
                         raise RuntimeError(f"Redirect without Location header (status {response.status_code})")
@@ -713,8 +833,8 @@ def _scrape_url_direct(
                             "error": f"リダイレクト先URLが不正です: {exc}",
                             "error_code": "blocked",
                         }
-                    # Strip conditional cache headers on cross-origin redirects.
-                    if searxng_client._origin_tuple(next_url) != searxng_client._origin_tuple(current_url):
+                    # Strip conditional cache headers on cross-origin or unparseable-origin redirects.
+                    if not _same_origin(next_url, current_url):
                         cur_etag = ""
                         cur_last_modified = ""
                     current_url = next_url
@@ -757,7 +877,7 @@ def _scrape_url_direct(
                     break
             if need_cffi_fb:
                 if fb_retry_wait is None:
-                    fb = _fetch_via_curl_cffi(current_url, headers)
+                    fb = _fetch_via_curl_cffi(current_url, headers, max_redirects - redirects_used)
                     if fb is not None:
                         fb_status, fb_headers, fb_body, fb_url = fb
                         if fb_status == 304:
@@ -772,7 +892,7 @@ def _scrape_url_direct(
                             if content_extractor.is_pdf_payload(fb_body, resp_content_type, fb_url):
                                 raw_bytes_payload = fb_body
                             else:
-                                m_charset = re.search(r"charset=([A-Za-z0-9_.-]+)", resp_content_type)
+                                m_charset = re.search(r"""charset=["']?([A-Za-z0-9_.-]+)""", resp_content_type)
                                 fb_charset = m_charset.group(1) if m_charset else "utf-8"
                                 try:
                                     downloaded = fb_body.decode(fb_charset, errors="replace")
@@ -799,11 +919,9 @@ def _scrape_url_direct(
                     "status_code": fb_orig_status,
                     "error": f"取得失敗: HTTP {fb_orig_status} (サイト側のアクセス制限または一時エラー)。",
                 }
-        else:
-            raise RuntimeError("Too many redirects")
 
         if raw_bytes_payload is not None:
-            pdf_text = content_extractor.extract_pdf_text(raw_bytes_payload, max_chars=max(50000, max_length or 50000))
+            pdf_text = content_extractor.extract_pdf_text(raw_bytes_payload, max_chars=max(50000, eff_max_length))
             if not pdf_text:
                 return {
                     "url": clean_url,
@@ -812,8 +930,8 @@ def _scrape_url_direct(
                     "error": "PDFからテキストを抽出できませんでした。",
                 }
             orig_len = len(pdf_text)
-            is_truncated = bool(max_length and max_length > 0 and orig_len > max_length)
-            final_pdf = pdf_text[:max_length] if is_truncated else pdf_text
+            is_truncated = orig_len > eff_max_length
+            final_pdf = pdf_text[:eff_max_length] if is_truncated else pdf_text
             return {
                 "url": clean_url,
                 "final_url": final_url,
@@ -873,7 +991,7 @@ def _scrape_url_direct(
 
         assets = (
             content_extractor.extract_links_and_assets(downloaded, base_url=final_url)
-            if downloaded
+            if downloaded and (include_assets or include_images)
             else {"links": [], "images": [], "favicon": ""}
         )
 
@@ -891,7 +1009,7 @@ def _scrape_url_direct(
             sample_html = downloaded[:1_000_000]
             raw_text = _strip_html_to_text(sample_html)
             if raw_text:
-                content_text = raw_text[: max(5000, max_length or 0)]
+                content_text = raw_text[: max(5000, eff_max_length)]
 
         if not content_text:
             return {
@@ -903,23 +1021,23 @@ def _scrape_url_direct(
             }
 
         orig_len = len(content_text)
-        is_truncated = False
-        if max_length and max_length > 0 and orig_len > max_length:
-            content_text = content_text[:max_length]
-            is_truncated = True
+        is_truncated = orig_len > eff_max_length
+        if is_truncated:
+            content_text = content_text[:eff_max_length]
         final_md = md_text or content_text
-        if max_length and max_length > 0 and len(final_md) > max_length:
-            final_md = final_md[:max_length]
+        if len(final_md) > eff_max_length:
+            final_md = final_md[:eff_max_length]
 
+        retained_html = downloaded[:1_500_000] if include_raw_html else ""
         return {
             "url": clean_url,
             "final_url": final_url,
             "content": content_text,
             "markdown": final_md,
-            "raw_html": downloaded,
+            "raw_html": retained_html,
             "images": assets.get("images", []) if include_images else [],
             "favicon": assets.get("favicon", ""),
-            "links": assets.get("links", []),
+            "links": assets.get("links", []) if include_assets else [],
             "etag": resp_etag,
             "last_modified": resp_last_modified,
             "content_type": "html",
@@ -1021,6 +1139,7 @@ def _capture_request_snapshot(webapp_mod: Any) -> dict[str, Any] | None:
                 "SCRIPT_NAME",
             ):
                 safe_env[k] = v
+        safe_env["REQUEST_METHOD"] = "GET"
         safe_env["wsgi.version"] = (1, 0)
         safe_env["wsgi.url_scheme"] = request.environ.get("wsgi.url_scheme", "http")
         safe_env["wsgi.errors"] = sys.stderr
@@ -1029,18 +1148,36 @@ def _capture_request_snapshot(webapp_mod: Any) -> dict[str, Any] | None:
         safe_env["wsgi.run_once"] = False
         prefs_copy = prefs
         with contextlib.suppress(Exception):
-            import copy
-
             prefs_copy = copy.copy(prefs)
             if hasattr(prefs, "engines"):
-                prefs_copy.engines = copy.copy(prefs.engines)
+                eng_copy = copy.copy(prefs.engines)
+                for attr in ("choices", "default_choices", "enabled_list", "disabled_list"):
+                    if hasattr(prefs.engines, attr):
+                        val = getattr(prefs.engines, attr)
+                        with contextlib.suppress(Exception):
+                            setattr(eng_copy, attr, copy.deepcopy(val))
+                prefs_copy.engines = eng_copy
             if hasattr(prefs, "key_value_settings") and isinstance(prefs.key_value_settings, dict):
-                prefs_copy.key_value_settings = dict(prefs.key_value_settings)
+                kv_copy: dict[Any, Any] = {}
+                for k_set, v_set in prefs.key_value_settings.items():
+                    try:
+                        kv_copy[k_set] = copy.deepcopy(v_set)
+                    except Exception:  # noqa: BLE001
+                        with contextlib.suppress(Exception):
+                            s_copy = copy.copy(v_set)
+                            for s_attr in ("value", "choices", "default_choices"):
+                                if hasattr(v_set, s_attr):
+                                    with contextlib.suppress(Exception):
+                                        setattr(s_copy, s_attr, copy.deepcopy(getattr(v_set, s_attr)))
+                            kv_copy[k_set] = s_copy
+                prefs_copy.key_value_settings = kv_copy
         return {
             "app": app_obj,
             "environ": safe_env,
             "preferences": prefs_copy,
             "user_plugins": list(getattr(sxng_req, "user_plugins", []) or []),
+            "errors": [],
+            "start_time": _monotonic_timer(),
         }
     except RuntimeError, ImportError, AttributeError:
         return None
@@ -1151,6 +1288,8 @@ def _search_in_process(
                             with contextlib.suppress(AttributeError, RuntimeError):
                                 sxng_req.preferences = snap_prefs
                                 sxng_req.user_plugins = snap_plugins
+                                sxng_req.errors = list(request_snapshot.get("errors") or [])
+                                sxng_req.start_time = request_snapshot.get("start_time", _monotonic_timer())
                             return _run_with_resolved_req(sxng_req, snap_prefs, snap_plugins)
 
             sxng_req = getattr(webapp_mod, "sxng_request", None)
@@ -1262,6 +1401,8 @@ def execute_server_deep_search(
             url=url,
             max_length=max_length,
             timeout=timeout,
+            include_raw_html=False,
+            include_assets=False,
         )
 
     res = agentic_search.execute_unified_search(
@@ -1406,11 +1547,29 @@ def execute_server_retrieval_search(
     data["page"] = page_num
     data["cache_hit"] = resp.cache_hit
     if include_answer and resp.results:
-        synth = llm_layer.OptionalLLMLayer().synthesize_answer(query, resp.results, depth="basic")
-        if synth.get("answer"):
-            data["answer"] = synth["answer"]
-            data["answer_mode"] = synth.get("answer_mode", "extractive")
-            data["citations"] = synth.get("citations", [])
+        ans_timeout = min(10.0, float(timeout)) if timeout is not None and math.isfinite(float(timeout)) else 10.0
+        try:
+            completed, ans_errors, ans_timed_out = callable_compat.run_daemon_tasks(
+                [
+                    (
+                        "answer",
+                        lambda: llm_layer.OptionalLLMLayer().synthesize_answer(query, resp.results, depth="basic"),
+                    )
+                ],
+                timeout=ans_timeout,
+                max_workers=1,
+            )
+            if ans_errors:
+                logger.debug("include_answer synthesis failed: %s", ans_errors[0][1])
+            elif ans_timed_out:
+                logger.debug("include_answer synthesis timed out after %.1fs", ans_timeout)
+            synth = completed[0][1] if completed else None
+            if isinstance(synth, dict) and synth.get("answer"):
+                data["answer"] = synth["answer"]
+                data["answer_mode"] = synth.get("answer_mode", "extractive")
+                data["citations"] = synth.get("citations", [])
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("include_answer synthesis skipped due to error: %s", exc)
     return data
 
 
@@ -1429,7 +1588,14 @@ def execute_scrape_analyze(
         max_length: int = 8000,
         timeout: float = 10.0,
     ) -> dict[str, Any]:
-        return _scrape_url_direct(webapp_mod, target_url, max_length=max_length, timeout=timeout)
+        return _scrape_url_direct(
+            webapp_mod,
+            target_url,
+            max_length=max_length,
+            timeout=timeout,
+            include_raw_html=False,
+            include_assets=False,
+        )
 
     return agentic_search.execute_scrape_pipeline(
         url=url,
@@ -1440,9 +1606,45 @@ def execute_scrape_analyze(
     )
 
 
+def _validate_ai_info_host_url(raw_host_url: Any) -> str:
+    """Strictly validate host_url before embedding into JSON configs or shell snippets."""
+    default_url = "http://127.0.0.1:8888"
+    if not isinstance(raw_host_url, str):
+        return default_url
+    cand = raw_host_url.strip().rstrip("/")
+    if not cand or any(ch in cand for ch in ("\r", "\n", "\t", " ", "'", '"', "`", "$", ";", "&", "|", "<", ">", "\\")):
+        return default_url
+    if url_normalizer.contains_forbidden_url_chars(cand):
+        return default_url
+    try:
+        parsed = urllib.parse.urlsplit(cand)
+        if (parsed.scheme or "").lower() not in ("http", "https"):
+            return default_url
+        if not parsed.hostname or parsed.username or parsed.password or "@" in (parsed.netloc or ""):
+            return default_url
+        if parsed.query or parsed.fragment:
+            return default_url
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return default_url
+        host_fmt = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        hostport = f"{host_fmt}:{port}" if port is not None else host_fmt
+        path = parsed.path.rstrip("/")
+        if path and not re.fullmatch(r"/[A-Za-z0-9._~:/@-]*", path):
+            return default_url
+        return f"{parsed.scheme.lower()}://{hostport}{path}"
+    except ValueError:
+        return default_url
+
+
+def _ps_single_quote(val: str) -> str:
+    """Single-quote a literal string for PowerShell."""
+    return "'" + val.replace("'", "''") + "'"
+
+
 def get_ai_info(webapp_mod: Any = None, host_url: str = "http://127.0.0.1:8888") -> dict[str, Any]:
     """Return instance AI capabilities, engine statistics, and MCP/CLI configuration snippets."""
-    base = (host_url or "http://127.0.0.1:8888").rstrip("/")
+    base = _validate_ai_info_host_url(host_url)
     instance_name = "SearXNG for Windows Next"
     version_str = "Next"
     enabled_engines_count = 0
@@ -1490,6 +1692,16 @@ def get_ai_info(webapp_mod: Any = None, host_url: str = "http://127.0.0.1:8888")
         ensure_ascii=False,
     )
 
+    sh_python = shlex.quote(python_exe)
+    sh_mcp = shlex.quote(mcp_py)
+    sh_cli = shlex.quote(cli_py)
+    sh_deep_url = shlex.quote(f"{base}/deep_search")
+    sh_ret_url = shlex.quote(f"{base}/api/retrieval")
+    sh_tavily_url = shlex.quote(f"{base}/tavily/search")
+    sh_exa_url = shlex.quote(f"{base}/exa/search")
+    pw_deep_url = _ps_single_quote(f"{base}/deep_search?q=FastAPI+lifespan&depth=advanced&max_results=5")
+    pw_ret_url = _ps_single_quote(f"{base}/api/retrieval?q=FastAPI+lifespan&mode=balanced&count=5")
+
     return {
         "healthy": True,
         "instance_name": instance_name,
@@ -1522,17 +1734,17 @@ def get_ai_info(webapp_mod: Any = None, host_url: str = "http://127.0.0.1:8888")
             "health": "/healthz",
         },
         "snippets": {
-            "claude_code": f'claude mcp add searxng -- "{python_exe}" "{mcp_py}" --consolidated',
+            "claude_code": f"claude mcp add searxng -- {sh_python} {sh_mcp} --consolidated",
             "cursor_mcp": cursor_mcp,
             "opencode_json": opencode_mcp,
             "mcp_http": f"{base}/mcp",
-            "cli_deep": f'"{python_exe}" "{cli_py}" deep "FastAPI lifespan context manager" -n 5',
-            "curl_deep_md": f'curl -sG "{base}/deep_search" --data-urlencode "q=FastAPI lifespan" --data-urlencode "format=markdown"',
-            "curl_retrieval": f'curl -sG "{base}/api/retrieval" --data-urlencode "q=FastAPI lifespan" --data-urlencode "mode=balanced"',
-            "pwsh_deep": f'Invoke-RestMethod "{base}/deep_search?q=FastAPI+lifespan&depth=advanced&max_results=5"',
-            "pwsh_retrieval": f'Invoke-RestMethod "{base}/api/retrieval?q=FastAPI+lifespan&mode=balanced&count=5"',
-            "tavily_curl": f'curl -sX POST "{base}/tavily/search" -H "Content-Type: application/json" -d \'{{"query":"FastAPI lifespan","search_depth":"advanced","include_answer":true}}\'',
-            "exa_curl": f'curl -sX POST "{base}/exa/search" -H "Content-Type: application/json" -d \'{{"query":"FastAPI lifespan","type":"auto","contents":{{"highlights":true}}}}\'',
+            "cli_deep": f"{sh_python} {sh_cli} deep 'FastAPI lifespan context manager' -n 5",
+            "curl_deep_md": f'curl -sG {sh_deep_url} --data-urlencode "q=FastAPI lifespan" --data-urlencode "format=markdown"',
+            "curl_retrieval": f'curl -sG {sh_ret_url} --data-urlencode "q=FastAPI lifespan" --data-urlencode "mode=balanced"',
+            "pwsh_deep": f"Invoke-RestMethod {pw_deep_url}",
+            "pwsh_retrieval": f"Invoke-RestMethod {pw_ret_url}",
+            "tavily_curl": f'curl -sX POST {sh_tavily_url} -H "Content-Type: application/json" -d \'{{"query":"FastAPI lifespan","search_depth":"advanced","include_answer":true}}\'',
+            "exa_curl": f'curl -sX POST {sh_exa_url} -H "Content-Type: application/json" -d \'{{"query":"FastAPI lifespan","type":"auto","contents":{{"highlights":true}}}}\'',
         },
     }
 
@@ -1603,13 +1815,34 @@ def _resolve_active_general_defaults(webapp_mod: Any = None, cookies: dict[str, 
     return eff_ac, eff_ss
 
 
+def _project_sanitized_engine_errors(raw_errors: Any) -> list[dict[str, Any]]:
+    """Return minimal error metadata without leaking internal file paths, source lines, or log args."""
+    if not isinstance(raw_errors, list):
+        return []
+    projected: list[dict[str, Any]] = []
+    for entry in raw_errors:
+        if not isinstance(entry, dict):
+            continue
+        item: dict[str, Any] = {}
+        pct = entry.get("percentage")
+        if pct is not None:
+            with contextlib.suppress(ValueError, TypeError, OverflowError):
+                pct_val = float(str(pct))
+                if math.isfinite(pct_val):
+                    item["percentage"] = round(pct_val, 1)
+        exc_name = entry.get("exception_name")
+        if isinstance(exc_name, str) and exc_name.strip():
+            item["exception_name"] = exc_name.strip()[:80]
+        if item:
+            projected.append(item)
+    return projected
+
+
 def get_engines_settings_data(
     webapp_mod: Any = None,
     request_cookies: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Extract full engines health, latency, reliability, and enablement settings."""
-    import time
-
     disabled_set: set[str] = set()
     enabled_set: set[str] = set()
 
@@ -1634,7 +1867,8 @@ def get_engines_settings_data(
 
     disabled_set -= enabled_set
 
-    now = time.time()
+    # searx.search.processors.abstract stores suspend_end_time using timeit.default_timer().
+    now = _monotonic_timer()
     se = None
     sp = None
     reliabilities: dict[str, Any] = {}
@@ -1678,12 +1912,18 @@ def get_engines_settings_data(
     rel_count = 0
     suspended_count = 0
 
-    for name, e in sorted(all_engines.items(), key=lambda kv: kv[0]):
+    with _SETTINGS_YML_LOCK:
+        engine_snapshots: list[tuple[str, Any, bool, bool]] = []
+        for name, e in sorted(all_engines.items(), key=lambda kv: kv[0]):
+            cur_disabled = bool(getattr(e, "disabled", False))
+            if not hasattr(e, "_sxng_default_disabled"):
+                with contextlib.suppress(AttributeError, TypeError):
+                    e._sxng_default_disabled = cur_disabled
+            def_disabled = bool(getattr(e, "_sxng_default_disabled", cur_disabled))
+            engine_snapshots.append((name, e, cur_disabled, def_disabled))
+
+    for name, e, cur_disabled, def_disabled in engine_snapshots:
         cats = list(getattr(e, "categories", None) or [])
-        if not hasattr(e, "_sxng_default_disabled"):
-            with contextlib.suppress(AttributeError, TypeError):
-                e._sxng_default_disabled = bool(getattr(e, "disabled", False))
-        def_disabled = bool(getattr(e, "_sxng_default_disabled", getattr(e, "disabled", False)))
 
         # Determine enabled state
         if name in enabled_set:
@@ -1691,24 +1931,32 @@ def get_engines_settings_data(
         elif name in disabled_set:
             is_enabled = False
         else:
-            is_enabled = not bool(getattr(e, "disabled", False))
+            is_enabled = not cur_disabled
 
         p = processors.get(name) if processors else None
         suspend_sec = 0
-        if p and getattr(p, "suspend_end_time", None) and p.suspend_end_time > now:
-            suspend_sec = int(p.suspend_end_time - now)
-            suspended_count += 1
+        raw_suspend_end = getattr(p, "suspend_end_time", None) if p is not None else None
+        if raw_suspend_end is not None:
+            with contextlib.suppress(ValueError, TypeError, OverflowError):
+                suspend_end = float(raw_suspend_end)
+                if math.isfinite(suspend_end) and suspend_end > now:
+                    suspend_sec = max(1, math.ceil(suspend_end - now))
+                    suspended_count += 1
 
         status = "suspended" if suspend_sec > 0 else ("online" if is_enabled else "disabled")
 
-        med_ms = None
+        med_ms: float | None = None
         if histogram_func is not None:
             with contextlib.suppress(Exception):
                 h = histogram_func("engine", name, "time", "total")
                 if h is not None and getattr(h, "count", 0) > 0 and hasattr(h, "percentage"):
-                    med_ms = round(h.percentage(50), 1)
-                    total_latency += med_ms
-                    latency_count += 1
+                    raw_p50 = h.percentage(50)
+                    # SearXNG Histogram.percentage returns Decimal seconds; convert explicitly to float ms.
+                    val_ms = float(raw_p50) * 1000.0
+                    if math.isfinite(val_ms) and val_ms >= 0.0:
+                        med_ms = round(val_ms, 1)
+                        total_latency += val_ms
+                        latency_count += 1
 
         rel_data = reliabilities.get(name, {}) if reliabilities else {}
         rel_pct = rel_data.get("reliability")
@@ -1719,8 +1967,10 @@ def get_engines_settings_data(
                     rel_pct = round(rel_val, 1)
                     total_reliability += rel_val
                     rel_count += 1
+                else:
+                    rel_pct = None
 
-        errors = rel_data.get("errors", [])
+        errors = _project_sanitized_engine_errors(rel_data.get("errors", []))
 
         about_val = getattr(e, "about", "")
         about_url = ""
@@ -1745,13 +1995,13 @@ def get_engines_settings_data(
                     "safesearch": bool(getattr(e, "safesearch", False)),
                     "time_range": bool(getattr(e, "time_range_support", False)),
                 },
-                "errors": errors if isinstance(errors, list) else [],
+                "errors": errors,
             }
         )
 
     active_count = sum(1 for item in engine_items if item["enabled"])
-    avg_latency = round(total_latency / latency_count, 1) if latency_count > 0 else 0
-    avg_rel = round(total_reliability / rel_count, 1) if rel_count > 0 else 100.0
+    avg_latency = round(total_latency / latency_count, 1) if latency_count > 0 else 0.0
+    avg_rel: float | None = round(total_reliability / rel_count, 1) if rel_count > 0 else None
     eff_ac, eff_ss = _resolve_active_general_defaults(webapp_mod, cookies)
 
     return {
@@ -1871,6 +2121,48 @@ class EngineSyncResult:
         return self.error is None and self.settings_path is not None
 
 
+@contextlib.contextmanager
+def _cross_process_settings_lock(target_path: str) -> Generator[None]:
+    """Serialize settings.yml read-modify-write across processes via a sibling lockfile."""
+    lock_dir = os.path.dirname(os.path.abspath(target_path))
+    lock_path = os.path.join(lock_dir, f".{os.path.basename(target_path)}.lock")
+    locked = False
+    fcntl_mod = None if os.name == "nt" else importlib.import_module("fcntl")
+    flock_fn = getattr(fcntl_mod, "flock", None) if fcntl_mod is not None else None
+    lock_ex = getattr(fcntl_mod, "LOCK_EX", None) if fcntl_mod is not None else None
+    lock_un = getattr(fcntl_mod, "LOCK_UN", None) if fcntl_mod is not None else None
+    with open(lock_path, "a+b") as fh:
+        try:
+            if os.name == "nt" and _msvcrt is not None:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                fh.seek(0)
+                deadline = time.monotonic() + 10.0
+                while True:
+                    try:
+                        _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Timed out acquiring settings.yml lock") from None
+                        time.sleep(0.02)
+            elif callable(flock_fn) and lock_ex is not None:
+                flock_fn(fh.fileno(), lock_ex)
+                locked = True
+            yield
+        finally:
+            if locked:
+                with contextlib.suppress(OSError):
+                    if os.name == "nt" and _msvcrt is not None:
+                        fh.seek(0)
+                        _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+                    elif callable(flock_fn) and lock_un is not None:
+                        flock_fn(fh.fileno(), lock_un)
+
+
 def sync_engines_to_settings_file_result(
     enabled_engines: list[str] | None = None,
     disabled_engines: list[str] | None = None,
@@ -1921,12 +2213,12 @@ def sync_engines_to_settings_file_result(
     if not settings_path or not os.path.isfile(settings_path):
         return EngineSyncResult(changed=False, settings_path=settings_path, error="settings.yml not found")
 
-    # Serialize read-modify-write cycles: os.replace is atomic but the
-    # read-check-write sequence is not, so two concurrent POSTs could lose
-    # each other's updates.
-    with _SETTINGS_YML_LOCK:
+    real_settings_path = os.path.realpath(os.path.abspath(settings_path))
+
+    # Serialize read-modify-write cycles both in-process and across processes.
+    with _SETTINGS_YML_LOCK, _cross_process_settings_lock(real_settings_path):
         try:
-            with open(settings_path, "r", encoding="utf-8", newline="") as f:
+            with open(real_settings_path, "r", encoding="utf-8", newline="") as f:
                 content = f.read()
 
             lines = content.splitlines(keepends=True)
@@ -1999,6 +2291,12 @@ def sync_engines_to_settings_file_result(
                         child_indent = item_indent + "  "
 
                     header_rest = item_m.group("rest") or ""
+                    if header_rest.lstrip().startswith("{"):
+                        return EngineSyncResult(
+                            changed=False,
+                            settings_path=settings_path,
+                            error="Unsupported inline flow mapping in engines list",
+                        )
                     header_name_m = re.match(r"^name[ \t]*:[ \t]*([^\r\n]*)", header_rest)
                     raw_name: str | None = header_name_m.group(1) if header_name_m else None
                     if raw_name is None:
@@ -2059,11 +2357,8 @@ def sync_engines_to_settings_file_result(
                 new_content = content
 
             # Engines absent from the user config are supplied by SearXNG's default
-            # settings and merged by name. Appending them with a guessed
-            # `engine: <name>` was wrong: engine names are display labels
-            # (e.g. "arch linux wiki"), not module paths. A name-only entry is
-            # merged into the default definition by the settings loader, so it
-            # persists the choice without duplicating or corrupting the module.
+            # settings and merged by name. Never guess `engine: <name>` when the
+            # registry entry does not specify an explicit module path.
             missing_overrides: dict[str, bool] = {}
             for e in enabled_engines:
                 missing_overrides.setdefault(e, False)
@@ -2078,9 +2373,9 @@ def sync_engines_to_settings_file_result(
                 to_insert = ""
                 for e, is_disabled in missing_overrides.items():
                     flag = "true" if is_disabled else "false"
-                    module = str(getattr(registry_map.get(e), "engine", "") or "").strip()
-                    if not module and re.fullmatch(r"[a-z0-9_.]+", e):
-                        module = e
+                    reg_entry = registry_map.get(e)
+                    raw_mod = getattr(reg_entry, "engine", "") if reg_entry is not None else ""
+                    module = raw_mod.strip() if isinstance(raw_mod, str) else ""
                     yaml_name = _format_yaml_engine_name(e)
                     if module and re.fullmatch(r"[a-z0-9_.]+", module):
                         to_insert += (
@@ -2124,7 +2419,7 @@ def sync_engines_to_settings_file_result(
                         )
 
             if new_content != content:
-                dir_name = os.path.dirname(settings_path)
+                dir_name = os.path.dirname(os.path.abspath(real_settings_path))
                 temp_path = None
                 try:
                     with tempfile.NamedTemporaryFile(
@@ -2143,16 +2438,18 @@ def sync_engines_to_settings_file_result(
                             os.fsync(temp_file.fileno())
                         except AttributeError, OSError:
                             pass
+                    with contextlib.suppress(OSError):
+                        shutil.copymode(real_settings_path, temp_path)
 
                     last_err: OSError | None = None
                     for attempt in range(5):
                         try:
-                            os.replace(temp_path, settings_path)
+                            os.replace(temp_path, real_settings_path)
                             last_err = None
                             break
                         except OSError as exc:
                             if getattr(exc, "winerror", None) == 17 or getattr(exc, "errno", None) == errno.EXDEV:
-                                shutil.move(temp_path, settings_path)
+                                shutil.move(temp_path, real_settings_path)
                                 last_err = None
                                 break
                             if isinstance(exc, PermissionError):
@@ -2171,7 +2468,9 @@ def sync_engines_to_settings_file_result(
             return EngineSyncResult(changed=False, settings_path=settings_path)
         except Exception as exc:  # noqa: BLE001 - safely handle file I/O or parsing failures without crashing
             logger.warning("Failed to sync engines to settings.yml: %s", exc)
-            if isinstance(exc, PermissionError):
+            if isinstance(exc, TimeoutError):
+                public_error = "settings.yml lock timed out"
+            elif isinstance(exc, PermissionError):
                 public_error = "settings.yml is not writable"
             elif isinstance(exc, OSError):
                 public_error = "settings.yml could not be read or written"
@@ -2197,8 +2496,62 @@ def sync_engines_to_settings_file(
     ).changed
 
 
+_AUTOCOMPLETE_BACKEND_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_VALID_SAFESEARCH_VALUES = frozenset({"0", "1", "2"})
+_VALID_DEFAULT_MODES = frozenset({"deep", "balanced", "classic", "scrape"})
+_OFF_AUTOCOMPLETE_VALUES = frozenset({"off", "none", "0", "false", ""})
+_MAX_COOKIE_VALUE_BYTES = 3500
+
+
+def _validate_general_preferences_payload(payload: dict[str, Any]) -> tuple[dict[str, str], bool, str | None]:
+    """Validate general preference fields strictly before mutating state or emitting cookies."""
+    validated: dict[str, str] = {}
+    reset_prefs = False
+    if "reset_preferences" in payload:
+        raw_reset = payload["reset_preferences"]
+        if not isinstance(raw_reset, bool):
+            return {}, False, "reset_preferences must be a boolean"
+        reset_prefs = raw_reset
+    if "safesearch" in payload:
+        raw_ss = payload["safesearch"]
+        if isinstance(raw_ss, bool) or not isinstance(raw_ss, (str, int)):
+            return {}, False, "Invalid safesearch value (expected '0', '1', or '2')"
+        ss_val = str(raw_ss).strip()
+        if ss_val not in _VALID_SAFESEARCH_VALUES:
+            return {}, False, "Invalid safesearch value (expected '0', '1', or '2')"
+        validated["safesearch"] = ss_val
+    if "autocomplete" in payload:
+        raw_ac = payload["autocomplete"]
+        if not isinstance(raw_ac, str):
+            return {}, False, "Invalid autocomplete value"
+        ac_val = raw_ac.strip().lower()
+        if ac_val in _OFF_AUTOCOMPLETE_VALUES:
+            validated["autocomplete"] = "off"
+        elif _AUTOCOMPLETE_BACKEND_RE.fullmatch(ac_val):
+            validated["autocomplete"] = ac_val
+        else:
+            return {}, False, "Invalid autocomplete backend name"
+    if "default_mode" in payload:
+        raw_dm = payload["default_mode"]
+        if not isinstance(raw_dm, str):
+            return {}, False, "Invalid default_mode value"
+        dm_val = raw_dm.strip().lower()
+        if dm_val not in _VALID_DEFAULT_MODES:
+            return {}, False, "Invalid default_mode value"
+        validated["default_mode"] = dm_val
+    return validated, reset_prefs, None
+
+
+def _set_cookie_bounded(response: Any, name: str, value: str, cookie_kwargs: dict[str, Any]) -> None:
+    """Emit a cookie unless its encoded payload would risk overflowing the 4KB browser limit."""
+    if len(value.encode("utf-8")) > _MAX_COOKIE_VALUE_BYTES:
+        logger.warning("Skipping oversized %s cookie (%d bytes); settings.yml remains authoritative", name, len(value))
+        return
+    response.set_cookie(name, value, **cookie_kwargs)
+
+
 def apply_settings_cookies(response: Any, payload: dict[str, Any]) -> None:
-    """Set persistent session cookies on response from settings payload."""
+    """Set persistent session cookies on response from validated settings payload."""
     if response is None or not hasattr(response, "set_cookie"):
         return
     cookie_max_age = 60 * 60 * 24 * 365 * 5  # 5 years
@@ -2207,8 +2560,20 @@ def apply_settings_cookies(response: Any, payload: dict[str, Any]) -> None:
     # cross-site requests (CSRF via cookie-based state) nor be readable
     # from injected script.
     cookie_kwargs = {"max_age": cookie_max_age, "path": "/", "samesite": "Lax", "httponly": True}
-    if payload.get("reset_preferences") is True:
+    validated_prefs, reset_prefs, val_err = _validate_general_preferences_payload(payload)
+    if val_err is not None:
+        return
+    set_keys: set[str] = set()
+    if "safesearch" in validated_prefs:
+        set_keys.add("safesearch")
+    if "autocomplete" in validated_prefs:
+        set_keys.add("autocomplete")
+    if "default_mode" in validated_prefs:
+        set_keys.add("sxng_pref_mode")
+    if reset_prefs:
         for pref_cookie in ("safesearch", "autocomplete", "sxng_pref_mode"):
+            if pref_cookie in set_keys:
+                continue
             if hasattr(response, "delete_cookie"):
                 response.delete_cookie(pref_cookie, path="/", samesite="Lax", httponly=True)
             else:
@@ -2227,24 +2592,15 @@ def apply_settings_cookies(response: Any, payload: dict[str, Any]) -> None:
         if clean_en_ck:
             en_ck_set = set(clean_en_ck)
             clean_dis_ck = [n for n in clean_dis_ck if n not in en_ck_set]
-        response.set_cookie("disabled_engines", ",".join(clean_dis_ck), **cookie_kwargs)
+        _set_cookie_bounded(response, "disabled_engines", ",".join(clean_dis_ck), cookie_kwargs)
     if clean_en_ck is not None:
-        response.set_cookie("enabled_engines", ",".join(clean_en_ck), **cookie_kwargs)
-    if "safesearch" in payload:
-        ss_val = str(payload["safesearch"]).strip()
-        if ss_val in ("0", "1", "2"):
-            response.set_cookie("safesearch", ss_val, **cookie_kwargs)
-    if "autocomplete" in payload:
-        ac_val = str(payload["autocomplete"]).strip().lower()
-        if ac_val in ("off", "none", "0", "false", ""):
-            ac_val = "off"
-        if re.fullmatch(r"[a-z0-9_-]{1,32}", ac_val):
-            response.set_cookie("autocomplete", ac_val, **cookie_kwargs)
-
-    if "default_mode" in payload:
-        dm_val = str(payload["default_mode"]).strip().lower()
-        if dm_val in ("deep", "balanced", "classic", "scrape"):
-            response.set_cookie("sxng_pref_mode", dm_val, **cookie_kwargs)
+        _set_cookie_bounded(response, "enabled_engines", ",".join(clean_en_ck), cookie_kwargs)
+    if "safesearch" in validated_prefs:
+        _set_cookie_bounded(response, "safesearch", validated_prefs["safesearch"], cookie_kwargs)
+    if "autocomplete" in validated_prefs:
+        _set_cookie_bounded(response, "autocomplete", validated_prefs["autocomplete"], cookie_kwargs)
+    if "default_mode" in validated_prefs:
+        _set_cookie_bounded(response, "sxng_pref_mode", validated_prefs["default_mode"], cookie_kwargs)
 
 
 def save_engines_settings_data(
@@ -2253,11 +2609,20 @@ def save_engines_settings_data(
     response: Any = None,
 ) -> dict[str, Any]:
     """Persist user engine toggles and general preferences to settings.yml and session cookies."""
+    validated_prefs, reset_prefs, val_err = _validate_general_preferences_payload(payload)
+    if val_err is not None:
+        return {
+            "success": False,
+            "disabled_engines_count": 0,
+            "enabled_engines_count": 0,
+            "synced_settings_yml": False,
+            "error": val_err,
+            "error_code": "invalid_request",
+        }
+
     disabled_engines = payload.get("disabled_engines")
     enabled_engines = payload.get("enabled_engines")
 
-    dis_str = ""
-    en_str = ""
     # Validate names against the engine-name charset (blocks YAML/cookie
     # injection via crafted JSON bodies) before any persistence or mutation.
     clean_dis = _clean_engine_names(disabled_engines)
@@ -2268,7 +2633,7 @@ def save_engines_settings_data(
     en_str = ",".join(clean_en)
 
     has_engine_changes = bool(clean_en or clean_dis)
-    has_general_prefs = any(k in payload for k in ("safesearch", "autocomplete", "default_mode", "reset_preferences"))
+    has_general_prefs = bool(validated_prefs) or reset_prefs
     default_ac, default_ss = _resolve_general_defaults(webapp_mod)
     if not has_engine_changes and not has_general_prefs:
         return {
@@ -2349,22 +2714,19 @@ def save_engines_settings_data(
             ):
                 prefs.engines.parse_cookie(dis_str, en_str)
             if prefs and hasattr(prefs, "key_value_settings"):
-                if payload.get("reset_preferences") is True:
+                if reset_prefs:
                     ss_setting = prefs.key_value_settings.get("safesearch")
                     if ss_setting and hasattr(ss_setting, "parse"):
                         ss_setting.parse(default_ss)
                     ac_setting = prefs.key_value_settings.get("autocomplete")
                     if ac_setting and hasattr(ac_setting, "parse"):
-                        ac_setting.parse("" if default_ac in ("off", "none", "0", "false", "") else default_ac)
-                if "safesearch" in payload:
-                    ss_val = str(payload["safesearch"]).strip()
+                        ac_setting.parse("" if default_ac in _OFF_AUTOCOMPLETE_VALUES else default_ac)
+                if "safesearch" in validated_prefs:
                     ss_setting = prefs.key_value_settings.get("safesearch")
-                    if ss_val in ("0", "1", "2") and ss_setting and hasattr(ss_setting, "parse"):
-                        ss_setting.parse(ss_val)
-                if "autocomplete" in payload:
-                    ac_val = str(payload["autocomplete"]).strip().lower()
-                    if ac_val in ("off", "none", "0", "false", ""):
-                        ac_val = ""
+                    if ss_setting and hasattr(ss_setting, "parse"):
+                        ss_setting.parse(validated_prefs["safesearch"])
+                if "autocomplete" in validated_prefs:
+                    ac_val = "" if validated_prefs["autocomplete"] == "off" else validated_prefs["autocomplete"]
                     ac_setting = prefs.key_value_settings.get("autocomplete")
                     if ac_setting and hasattr(ac_setting, "parse"):
                         ac_setting.parse(ac_val)
@@ -2381,7 +2743,7 @@ def save_engines_settings_data(
     }
     if sync_error:
         out["sync_error"] = sync_error
-    if payload.get("reset_preferences") is True:
+    if reset_prefs:
         out["safesearch"] = default_ss
         out["autocomplete"] = default_ac
     return out
@@ -2708,21 +3070,41 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
     return { title: safeTitle, url: safeUrl };
   }
 
+  function escapeInlineCode(text) {
+    var clean = String(text == null ? '' : text).replace(/[\\r\\n]+/g, ' ').replace(/`/g, '\\\\`');
+    return '`' + clean + '`';
+  }
+
+  function formatBlockquote(text) {
+    var lines = String(text == null ? '' : text).replace(/\\r\\n?/g, '\\n').split('\\n');
+    return lines.map(function (ln) { return '> ' + ln; }).join('\\n');
+  }
+
+  function fetchWithTimeout(url, timeoutMs) {
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () {
+      try { ctrl.abort(); } catch (e) {}
+    }, timeoutMs || 25000);
+    return fetch(url, { signal: ctrl.signal }).finally(function () {
+      clearTimeout(timer);
+    });
+  }
+
   function buildPageMarkdown(asPrompt) {
     var data = collectPageResults();
-    var lines = ['## Web Search Results: `' + data.query + '`\\n'];
+    var lines = ['## Web Search Results: ' + escapeInlineCode(data.query) + '\\n'];
     var ansEls = document.querySelectorAll('#answers .answer');
     ansEls.forEach(function (a) {
-      lines.push('> 💡 **Direct Answer**: ' + a.textContent.trim() + '\\n');
+      lines.push(formatBlockquote('💡 **Direct Answer**: ' + a.textContent.trim()) + '\\n');
     });
     data.items.forEach(function (it) {
-      var src = it.source ? ' `[' + it.source + ']`' : '';
+      var src = it.source ? ' ' + escapeInlineCode('[' + it.source + ']') : '';
       var safe = escapeMdLink(it.title, it.url);
       lines.push('### [' + it.rank + '] [' + safe.title + '](' + safe.url + ')' + src);
       if (it.scraped) {
-        lines.push('> **抽出本文**:\\n> ' + it.scraped.replace(/\\n/g, '\\n> ') + '\\n');
+        lines.push('> **抽出本文**:\\n' + formatBlockquote(it.scraped) + '\\n');
       } else if (it.content) {
-        lines.push('> ' + it.content + '\\n');
+        lines.push(formatBlockquote(it.content) + '\\n');
       }
     });
     var md = lines.join('\\n').trim();
@@ -2770,21 +3152,32 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
 
       citeBtn.addEventListener('click', function () {
         var safe = escapeMdLink(titleText, targetUrl);
-        var md = '### [' + safe.title + '](' + safe.url + ')\\n' + (snippetText ? '> ' + snippetText : '');
+        var md = '### [' + safe.title + '](' + safe.url + ')\\n' + (snippetText ? formatBlockquote(snippetText) : '');
         copyText(md, citeBtn, '✅ 引用コピー済');
       });
 
       scrapeBtn.addEventListener('click', function () {
         var existingBox = art.querySelector('.sxng-ai-scrape-box');
+        if (existingBox && existingBox.dataset.loading === '1') {
+          return;
+        }
         if (existingBox && existingBox.dataset.failed !== '1') {
           var isHidden = existingBox.style.display === 'none';
           existingBox.style.display = isHidden ? 'block' : 'none';
           scrapeBtn.setAttribute('aria-expanded', isHidden ? 'true' : 'false');
           return;
         }
+        if (existingBox && existingBox.dataset.failed === '1' && existingBox.style.display !== 'none' && existingBox.dataset.closedByUser !== '1') {
+          existingBox.style.display = 'none';
+          existingBox.dataset.closedByUser = '1';
+          scrapeBtn.setAttribute('aria-expanded', 'false');
+          return;
+        }
         var box = existingBox || document.createElement('div');
         box.className = 'sxng-ai-scrape-box';
         box.dataset.failed = '0';
+        box.dataset.loading = '1';
+        delete box.dataset.closedByUser;
         box.style.display = 'block';
         box.innerHTML = '<span>⏳ 本文を抽出中 (trafilatura)...</span>';
         if (!existingBox) {
@@ -2796,7 +3189,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
         var qInput = document.getElementById('q');
         var qVal = qInput ? qInput.value.trim() : '';
         var apiUrl = _basePrefix + '/api/scrape_analyze?url=' + encodeURIComponent(targetUrl) + '&q=' + encodeURIComponent(qVal) + '&max_length=6000';
-        fetch(apiUrl)
+        fetchWithTimeout(apiUrl, 25000)
           .then(function (r) {
             if (!r.ok) {
               return r.text().then(function (txt) {
@@ -2810,10 +3203,30 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
             return r.json();
           })
           .then(function (res) {
+            box.dataset.loading = '0';
             scrapeBtn.disabled = false;
             if (res.error) {
               box.dataset.failed = '1';
-              box.innerHTML = '<div style="color:#ef4444;">⚠️ ' + escapeHtml(res.error) + '</div>';
+              box.innerHTML = '';
+              var errRow = document.createElement('div');
+              errRow.style.display = 'flex';
+              errRow.style.justifyContent = 'space-between';
+              errRow.style.alignItems = 'center';
+              var errSpan = document.createElement('span');
+              errSpan.style.color = '#ef4444';
+              errSpan.textContent = '⚠️ ' + String(res.error);
+              var closeErrBtn = document.createElement('button');
+              closeErrBtn.type = 'button';
+              closeErrBtn.className = 'sxng-ai-inline-action';
+              closeErrBtn.textContent = '閉じる';
+              closeErrBtn.addEventListener('click', function () {
+                box.style.display = 'none';
+                box.dataset.closedByUser = '1';
+                scrapeBtn.setAttribute('aria-expanded', 'false');
+              });
+              errRow.appendChild(errSpan);
+              errRow.appendChild(closeErrBtn);
+              box.appendChild(errRow);
               return;
             }
             box.dataset.failed = '0';
@@ -2848,11 +3261,31 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
             updateTokenCounter();
           })
           .catch(function (err) {
+            box.dataset.loading = '0';
             scrapeBtn.disabled = false;
             box.dataset.failed = '1';
-            var label = (err && typeof err.status === 'number') ? '抽出エラー: ' : '通信エラー: ';
+            var label = (err && typeof err.status === 'number') ? '抽出エラー: ' : (err && err.name === 'AbortError' ? 'タイムアウト: ' : '通信エラー: ');
             var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
-            box.innerHTML = '<div style="color:#ef4444;">⚠️ ' + label + escapeHtml(msg) + '</div>';
+            box.innerHTML = '';
+            var errRow = document.createElement('div');
+            errRow.style.display = 'flex';
+            errRow.style.justifyContent = 'space-between';
+            errRow.style.alignItems = 'center';
+            var errSpan = document.createElement('span');
+            errSpan.style.color = '#ef4444';
+            errSpan.textContent = '⚠️ ' + label + msg;
+            var closeErrBtn = document.createElement('button');
+            closeErrBtn.type = 'button';
+            closeErrBtn.className = 'sxng-ai-inline-action';
+            closeErrBtn.textContent = '閉じる';
+            closeErrBtn.addEventListener('click', function () {
+              box.style.display = 'none';
+              box.dataset.closedByUser = '1';
+              scrapeBtn.setAttribute('aria-expanded', 'false');
+            });
+            errRow.appendChild(errSpan);
+            errRow.appendChild(closeErrBtn);
+            box.appendChild(errRow);
           });
       });
 
@@ -2908,7 +3341,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
         deepDrawer.dataset.loading = '1';
         inlineDeepBtn.disabled = true;
         deepDrawer.innerHTML = '<div>⚡ <strong>Agentic Deep Search 実行中...</strong> (並列本文抽出 + BM25 ハイライト + ドメイン評価)</div>';
-        fetch(_basePrefix + '/deep_search?q=' + encodeURIComponent(q) + '&depth=advanced&max_results=5&max_tokens=3000')
+        fetchWithTimeout(_basePrefix + '/deep_search?q=' + encodeURIComponent(q) + '&depth=advanced&max_results=5&max_tokens=3000', 25000)
           .then(function (r) {
             if (!r.ok) {
               return r.text().then(function (txt) {
@@ -3043,6 +3476,7 @@ _EMBEDDED_AI_WORKSPACE_HTML = r"""<!DOCTYPE html>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27%234f46e5%27 stroke-width=%272.2%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27%3E%3Cpath d=%27m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z%27/%3E%3C/svg%3E">
   <title>SearXNG Next — AI Search &amp; Context Studio</title>
   <style>
 /* ==========================================================================
@@ -3050,6 +3484,7 @@ _EMBEDDED_AI_WORKSPACE_HTML = r"""<!DOCTYPE html>
    ========================================================================== */
 
 :root, [data-theme="dark"] {
+  color-scheme: dark;
   --bg-base: #0b0f19;
   --bg-surface: #111827;
   --bg-elevated: #1e293b;
@@ -3061,16 +3496,19 @@ _EMBEDDED_AI_WORKSPACE_HTML = r"""<!DOCTYPE html>
   --text-muted: #8494ac;
   --accent: #4f46e5;
   --accent-hover: #4338ca;
+  --accent-text: #a5b4fc;
   --accent-soft: rgba(99, 102, 241, 0.14);
   --emerald: #10b981;
   --emerald-soft: rgba(16, 185, 129, 0.14);
   --amber: #f59e0b;
   --amber-soft: rgba(245, 158, 11, 0.14);
   --danger: #dc2626;
+  --danger-text: #f87171;
   --danger-soft: rgba(239, 68, 68, 0.14);
   --shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
 }
 [data-theme="light"] {
+  color-scheme: light;
   --bg-base: #f8fafc;
   --bg-surface: #ffffff;
   --bg-elevated: #f1f5f9;
@@ -3082,14 +3520,28 @@ _EMBEDDED_AI_WORKSPACE_HTML = r"""<!DOCTYPE html>
   --text-muted: #475569;
   --accent: #4f46e5;
   --accent-hover: #4338ca;
+  --accent-text: #4338ca;
   --accent-soft: rgba(79, 70, 229, 0.09);
   --emerald: #047857;
   --emerald-soft: rgba(5, 150, 105, 0.10);
   --amber: #92400e;
   --amber-soft: rgba(180, 83, 9, 0.10);
   --danger: #dc2626;
+  --danger-text: #b91c1c;
   --danger-soft: rgba(220, 38, 38, 0.10);
   --shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+}
+[hidden] { display: none !important; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
@@ -3101,7 +3553,7 @@ body {
   display: flex;
   flex-direction: column;
 }
-a { color: var(--accent-hover); text-decoration: none; }
+a { color: var(--accent-text); text-decoration: none; }
 a:hover { text-decoration: underline; }
 
 /* Skip Link */
@@ -3135,11 +3587,9 @@ a:hover { text-decoration: underline; }
   flex-shrink: 0;
 }
 .ui-icon-sm { width: 0.82rem; height: 0.82rem; }
-.ui-icon-lg { width: 1.25rem; height: 1.25rem; }
-.btn .ui-icon { margin-right: 0.35rem; }
 .icon-emerald { color: var(--emerald); }
 .icon-amber { color: var(--amber); }
-.icon-danger { color: var(--danger); }
+.icon-danger { color: var(--danger-text); }
 
 /* Top Header */
 header.topbar {
@@ -3171,7 +3621,7 @@ header.topbar {
   text-decoration: none !important;
 }
 .brand-logo .ui-icon {
-  color: var(--accent);
+  color: var(--accent-text);
   width: 1.15rem;
   height: 1.15rem;
 }
@@ -3181,7 +3631,7 @@ header.topbar {
   padding: 0.16rem 0.55rem;
   border-radius: 999px;
   background: var(--accent-soft);
-  color: var(--accent-hover);
+  color: var(--accent-text);
   border: 1px solid var(--border-color);
 }
 .status-dot {
@@ -3191,6 +3641,10 @@ header.topbar {
   background: var(--emerald);
   display: inline-block;
   box-shadow: 0 0 8px var(--emerald);
+}
+.status-dot.is-error {
+  background: var(--danger);
+  box-shadow: 0 0 8px var(--danger);
 }
 .nav-tabs {
   display: flex;
@@ -3271,6 +3725,94 @@ header.topbar {
 .btn-sm {
   padding: 0.32rem 0.65rem;
   font-size: 0.76rem;
+}
+.run-btn {
+  padding: 0.72rem 1.25rem;
+  font-size: 0.9rem;
+}
+.btn-push-end { margin-left: auto; }
+.copy-offscreen {
+  position: fixed;
+  top: 0;
+  left: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.text-muted { color: var(--text-muted); }
+.text-danger { color: var(--danger-text); }
+.text-amber { color: var(--amber); }
+.grid-msg {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 2rem;
+}
+.hl-section-title {
+  font-weight: 700;
+  font-size: 0.84rem;
+  margin: 0.5rem 0 0.3rem;
+}
+.card-left-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.card-badge-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.classic-telemetry-pill {
+  margin-bottom: 0.75rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+.stat-value-amber { color: var(--amber); }
+.stat-value-emerald { color: var(--emerald); }
+.context-title { font-size: 0.88rem; }
+.context-header-actions { display: flex; gap: 0.35rem; }
+.pref-select { min-width: 14rem; }
+.settings-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.6rem;
+  margin-top: 0.5rem;
+}
+.opt-group-grow { flex: 1; flex-wrap: wrap; }
+.opt-group-end { margin-left: auto; }
+.opt-cat-label {
+  font-weight: 600;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-right: 0.2rem;
+}
+.preset-chips-flush { margin-left: 0; }
+.opt-scrape-input { width: 100%; max-width: 24rem; }
+.engine-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+.engine-status-dot.dot-online { background: var(--emerald); }
+.engine-status-dot.dot-suspended { background: var(--amber); }
+.engine-status-dot.dot-disabled { background: var(--text-muted); }
+.pill-bang { font-size: 0.7rem; }
+.footer-link-btn {
+  background: transparent;
+  border: none;
+  color: var(--accent-text);
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+  text-decoration: underline;
+}
+.footer-link-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* Main Container */
@@ -3381,10 +3923,10 @@ main.workspace {
 }
 .suggest-item:hover, .suggest-item.active {
   background: var(--accent-soft);
-  color: var(--accent-hover);
+  color: var(--accent-text);
 }
 .suggest-item:hover .ui-icon, .suggest-item.active .ui-icon {
-  color: var(--accent-hover);
+  color: var(--accent-text);
 }
 
 /* Recent Searches */
@@ -3431,7 +3973,7 @@ main.workspace {
   margin-left: 0.2rem;
   text-decoration: underline;
 }
-.recent-clear-btn:hover { color: var(--danger); }
+.recent-clear-btn:hover { color: var(--danger-text); }
 
 /* Options Row */
 .options-row {
@@ -3507,7 +4049,7 @@ main.workspace {
 }
 .cat-btn.active {
   background: var(--accent-soft);
-  color: var(--accent-hover);
+  color: var(--accent-text);
   border-color: var(--accent);
   font-weight: 700;
 }
@@ -3530,7 +4072,7 @@ main.workspace {
 }
 .pill-accent {
   background: var(--accent-soft);
-  color: var(--accent-hover);
+  color: var(--accent-text);
   border-color: rgba(99, 102, 241, 0.3);
 }
 .pill-emerald {
@@ -3542,11 +4084,6 @@ main.workspace {
   background: var(--amber-soft);
   color: var(--amber);
   border-color: rgba(245, 158, 11, 0.3);
-}
-.pill-danger {
-  background: var(--danger-soft);
-  color: var(--danger);
-  border-color: rgba(239, 68, 68, 0.3);
 }
 
 /* Telemetry Ribbon */
@@ -3585,51 +4122,13 @@ main.workspace {
   gap: 1.25rem;
   align-items: start;
 }
-@media (max-width: 1024px) {
-  .split-grid {
-    grid-template-columns: 1fr;
-  }
-  .context-panel {
-    position: static;
-  }
-}
-@media (max-width: 640px) {
-  header.topbar { padding: 0.65rem 0.9rem; }
-  main.workspace { padding: 0.9rem 0.9rem 2rem; }
-  .search-bar-row { flex-wrap: wrap; }
-  .search-bar-row #run-btn { width: 100%; justify-content: center; }
-  #classic-deep-btn { width: 100%; justify-content: center; }
-  .options-row .opt-group { width: 100%; margin-left: 0 !important; }
-  .options-row .opt-input { min-width: 0; width: 100%; }
-  .kbd-hint { display: none; }
-  .search-input { padding-right: 0.95rem; }
-  .preset-chips { margin-left: 0; width: 100%; }
-  .nav-tabs {
-    width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-  }
-  .nav-tab {
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-  .context-tabs {
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-  }
-  .ctx-tab {
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-}
 
 /* Result Cards */
 .results-list {
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
+  min-width: 0;
 }
 .result-card {
   background: var(--bg-surface);
@@ -3652,6 +4151,7 @@ main.workspace {
 }
 .card-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
@@ -3659,7 +4159,7 @@ main.workspace {
 }
 .card-rank {
   font-weight: 700;
-  color: var(--accent-hover);
+  color: var(--accent-text);
 }
 .card-domain-wrap {
   display: inline-flex;
@@ -3689,7 +4189,7 @@ main.workspace {
   word-break: break-word;
 }
 .card-title a { color: var(--text-main); }
-.card-title a:hover { color: var(--accent-hover); }
+.card-title a:hover { color: var(--accent-text); }
 
 /* Highlights & Snippets */
 .highlight-block {
@@ -3737,7 +4237,7 @@ main.workspace {
   margin-top: 0.4rem;
 }
 .scrape-result-content {
-  max-height: none;
+  max-height: 34rem;
 }
 
 /* Skeleton Loading Cards */
@@ -3765,7 +4265,6 @@ main.workspace {
 .skeleton-line.meta { height: 0.75rem; width: 32%; }
 .skeleton-line.body1 { width: 95%; }
 .skeleton-line.body2 { width: 85%; }
-.skeleton-line.body3 { width: 55%; }
 
 /* Spinner */
 @keyframes spin {
@@ -3794,6 +4293,7 @@ main.workspace {
   position: sticky;
   top: 4.5rem;
   max-height: calc(100vh - 5.5rem);
+  min-width: 0;
   min-height: 0;
   overflow-y: auto;
 }
@@ -3865,16 +4365,24 @@ main.workspace {
   line-height: 1.6;
   padding: 0.85rem 1rem;
   overflow-y: auto;
-  display: none;
+  overflow-wrap: anywhere;
 }
-.ctx-preview-container h1, .ctx-preview-container h2, .ctx-preview-container h3 {
+.ctx-preview-container h1,
+.ctx-preview-container h2,
+.ctx-preview-container h3,
+.ctx-preview-container h4,
+.ctx-preview-container h5,
+.ctx-preview-container h6 {
   margin: 0.75rem 0 0.35rem;
-  color: var(--accent-hover);
+  color: var(--accent-text);
   font-weight: 700;
 }
 .ctx-preview-container h1 { font-size: 1.15rem; }
 .ctx-preview-container h2 { font-size: 1.02rem; }
 .ctx-preview-container h3 { font-size: 0.92rem; }
+.ctx-preview-container h4 { font-size: 0.86rem; }
+.ctx-preview-container h5 { font-size: 0.82rem; }
+.ctx-preview-container h6 { font-size: 0.78rem; }
 .ctx-preview-container p { margin: 0.4rem 0; }
 .ctx-preview-container blockquote {
   border-left: 3px solid var(--accent);
@@ -3893,17 +4401,6 @@ main.workspace {
   font-size: 0.78rem;
   margin: 0.5rem 0;
 }
-.ctx-preview-container table {
-  width: 100%;
-  border-collapse: collapse;
-  margin: 0.6rem 0;
-  font-size: 0.78rem;
-}
-.ctx-preview-container th, .ctx-preview-container td {
-  border: 1px solid var(--border-color);
-  padding: 0.35rem 0.55rem;
-}
-.ctx-preview-container th { background: var(--bg-elevated); font-weight: 700; }
 .ctx-preview-container ul {
   margin: 0.4rem 0;
   padding-left: 1.25rem;
@@ -3959,6 +4456,7 @@ main.workspace {
 }
 .classic-meta-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
@@ -3975,7 +4473,7 @@ main.workspace {
 .classic-title-link {
   font-size: 1.08rem;
   font-weight: 700;
-  color: var(--accent-hover);
+  color: var(--accent-text);
   text-decoration: none;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -4010,6 +4508,7 @@ main.workspace {
   line-height: 1.55;
   color: var(--text-main);
   margin-bottom: 0.85rem;
+  overflow-wrap: anywhere;
 }
 
 /* Image Grid Gallery */
@@ -4119,7 +4618,7 @@ main.workspace {
   transition: color 0.15s ease;
 }
 .image-full-link:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* Video Results List & Cards */
@@ -4231,7 +4730,7 @@ main.workspace {
   font-size: 1.05rem;
   font-weight: 700;
   line-height: 1.35;
-  color: var(--accent-hover);
+  color: var(--accent-text);
   text-decoration: none;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4311,7 +4810,7 @@ main.workspace {
 .settings-subtab:hover { color: var(--text-main); }
 .settings-subtab.active {
   background: var(--accent-soft);
-  color: var(--accent-hover);
+  color: var(--accent-text);
 }
 .settings-subtab:focus-visible { outline: 2px solid var(--accent); }
 .engine-toolbar {
@@ -4362,15 +4861,20 @@ main.workspace {
 .engine-item-card:hover { border-color: var(--border-hover); }
 .engine-item-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 0.45rem;
 }
 .engine-item-title {
   font-size: 0.88rem;
   font-weight: 700;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .engine-item-meta {
   display: flex;
@@ -4396,6 +4900,10 @@ main.workspace {
   border: 1px solid var(--border-color);
   border-radius: 999px;
   transition: all 0.2s ease;
+}
+[data-theme="light"] .switch-slider {
+  background: #cbd5e1;
+  border-color: #64748b;
 }
 .switch-slider:before {
   position: absolute;
@@ -4443,13 +4951,20 @@ main.workspace {
   border-bottom: none;
   padding-bottom: 0;
 }
-.settings-label-wrap h4 {
+.settings-label-wrap {
+  min-width: 0;
+  flex: 1 1 16rem;
+}
+.settings-label-wrap h3 {
   font-size: 0.92rem;
   margin-bottom: 0.2rem;
 }
 .settings-label-wrap p {
   font-size: 0.78rem;
   color: var(--text-secondary);
+}
+.settings-control-wrap {
+  max-width: 100%;
 }
 
 /* Unsaved Changes Banner */
@@ -4498,18 +5013,23 @@ main.workspace {
   border: 1px solid var(--border-color);
   border-radius: 0.75rem;
   padding: 1rem 1.1rem;
+  min-width: 0;
 }
 .hub-card h3 {
   font-size: 0.95rem;
   margin-bottom: 0.4rem;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 0.4rem;
+  min-width: 0;
 }
 .hub-card p {
   font-size: 0.8rem;
   color: var(--text-secondary);
   margin-bottom: 0.6rem;
+  overflow-wrap: anywhere;
 }
 .hub-pre {
   padding: 0.65rem;
@@ -4568,6 +5088,9 @@ main.workspace {
   align-items: center;
   gap: 0.5rem;
 }
+.toast-notice.is-error {
+  background: var(--danger);
+}
 .toast-notice .ui-icon {
   color: #ffffff;
 }
@@ -4577,8 +5100,53 @@ main.workspace {
   pointer-events: auto;
   transform: translateY(0);
 }
+body.has-unsaved .toast-notice {
+  bottom: 5.5rem;
+}
+
+@media (max-width: 1024px) {
+  .split-grid {
+    grid-template-columns: 1fr;
+  }
+  .context-panel {
+    position: static;
+    max-height: none;
+    overflow-y: visible;
+  }
+}
 
 @media (max-width: 640px) {
+  header.topbar { padding: 0.65rem 0.9rem; }
+  main.workspace { padding: 0.9rem 0.9rem 2rem; }
+  .search-bar-row { flex-wrap: wrap; }
+  .search-bar-row #run-btn { width: 100%; justify-content: center; }
+  #classic-deep-btn { width: 100%; justify-content: center; }
+  .options-row .opt-group { width: 100%; margin-left: 0; }
+  .options-row .opt-input { min-width: 0; width: 100%; }
+  .pref-select { min-width: 0; width: 100%; max-width: 100%; }
+  .settings-control-wrap { width: 100%; }
+  .kbd-hint { display: none; }
+  .search-input { padding-right: 0.95rem; }
+  .preset-chips { margin-left: 0; width: 100%; }
+  .nav-tabs {
+    width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .nav-tab {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .context-tabs {
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .ctx-tab {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
   .video-card {
     flex-direction: column;
     gap: 0.75rem;
@@ -4610,6 +5178,9 @@ main.workspace {
     max-width: calc(100vw - 2rem);
     justify-content: center;
     text-align: center;
+  }
+  body.has-unsaved .toast-notice {
+    bottom: 6.5rem;
   }
   .unsaved-bar {
     max-width: calc(100vw - 1.5rem);
@@ -4671,6 +5242,9 @@ footer.ws-footer {
   </header>
 
   <main class="workspace">
+    <h1 class="sr-only" id="studio-page-heading">SearXNG Next — AI Search &amp; Context Studio</h1>
+    <div id="search-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
     <!-- Common Search & Scrape Input Panel -->
     <section class="search-panel" id="input-panel">
       <form id="ws-form" role="search" autocomplete="off">
@@ -4694,13 +5268,13 @@ footer.ws-footer {
             <span class="kbd-hint">/ or Ctrl+K</span>
             <div id="suggest-box" class="suggest-box" role="listbox" aria-label="検索候補"></div>
           </div>
-          <button type="submit" class="btn btn-primary" id="run-btn" style="padding:0.72rem 1.25rem;font-size:0.9rem;">
+          <button type="submit" class="btn btn-primary run-btn" id="run-btn">
             検索実行
           </button>
         </div>
 
         <!-- Recent Searches List -->
-        <div id="recent-searches-wrap" class="recent-searches-wrap" style="display:none;"></div>
+        <div id="recent-searches-wrap" class="recent-searches-wrap" hidden></div>
 
         <!-- AI Deep Search Options -->
         <div class="options-row" id="search-options-row">
@@ -4719,9 +5293,9 @@ footer.ws-footer {
             <label for="opt-count">件数:</label>
             <select id="opt-count" class="opt-select">
               <option value="3">3件</option>
-              <option value="5" selected>5件</option>
+              <option value="5">5件</option>
               <option value="8">8件</option>
-              <option value="10">10件</option>
+              <option value="10" selected>10件</option>
               <option value="15">15件</option>
               <option value="20">20件</option>
             </select>
@@ -4751,10 +5325,10 @@ footer.ws-footer {
         </div>
 
         <!-- Classic Search Options (Category pills & Time range) -->
-        <div class="options-row" id="classic-options-row" style="display:none;">
-          <div class="opt-group" style="flex: 1; flex-wrap: wrap;">
-            <span style="font-weight:600;font-size:0.78rem;color:var(--text-muted);margin-right:0.2rem;">カテゴリー:</span>
-            <div class="preset-chips" id="classic-cat-chips" style="margin-left:0;">
+        <div class="options-row" id="classic-options-row" hidden>
+          <div class="opt-group opt-group-grow">
+            <span class="opt-cat-label">カテゴリー:</span>
+            <div class="preset-chips preset-chips-flush" id="classic-cat-chips" role="group" aria-label="カテゴリー">
               <button type="button" class="cat-btn active" data-cat="" aria-pressed="true">全般</button>
               <button type="button" class="cat-btn" data-cat="it" aria-pressed="false">IT・技術</button>
               <button type="button" class="cat-btn" data-cat="news" aria-pressed="false">ニュース</button>
@@ -4788,7 +5362,7 @@ footer.ws-footer {
             </select>
           </div>
 
-          <div class="opt-group" style="margin-left: auto;">
+          <div class="opt-group opt-group-end">
             <button type="button" class="btn btn-primary btn-sm" id="classic-deep-btn" title="Deep Searchモードに切り替えて、本文抽出とBM25スコアリングで深掘り検索を実行します">
               <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
               <span>Deep Searchで深掘り</span>
@@ -4797,7 +5371,7 @@ footer.ws-footer {
         </div>
 
         <!-- Scrape Mode Options (Auto-shown when URL is entered) -->
-        <div class="options-row" id="scrape-options-row" style="display:none;">
+        <div class="options-row" id="scrape-options-row" hidden>
           <div class="opt-group">
             <label for="opt-scrape-len">最大文字数:</label>
             <select id="opt-scrape-len" class="opt-select">
@@ -4807,9 +5381,9 @@ footer.ws-footer {
               <option value="30000">30,000 文字</option>
             </select>
           </div>
-          <div class="opt-group" style="flex:1;">
+          <div class="opt-group opt-group-grow">
             <label for="opt-scrape-query">BM25 抽出キーワード (任意):</label>
-            <input id="opt-scrape-query" type="text" class="opt-input" style="width:100%;max-width:24rem;" placeholder="ページ内からピンポイント抽出したい語句 (空欄なら全文のみ)">
+            <input id="opt-scrape-query" type="text" class="opt-input opt-scrape-input" placeholder="ページ内からピンポイント抽出したい語句 (空欄なら全文のみ)">
           </div>
           <span class="pill pill-emerald">URL自動検知 · DNS-Pinned &amp; SSRF Protected</span>
         </div>
@@ -4839,9 +5413,9 @@ footer.ws-footer {
 
     <!-- View 1: AI Deep Search (Split Grid View) -->
     <section class="split-grid" id="main-split-view" role="tabpanel" aria-labelledby="tab-deep">
-      <div class="results-list" id="results-container" aria-live="polite" aria-busy="false">
+      <div class="results-list" id="results-container" aria-busy="false">
         <div class="empty-state" id="initial-empty-state">
-          <h1>AI-First Unified Search &amp; Context Studio</h1>
+          <h2>AI-First Unified Search &amp; Context Studio</h2>
           <p>検索キーワードを入力すると Deep Search (並列本文抽出 + BM25パッセージ抽出) を実行し、URL を貼り付けると自動で単一ページ本文抽出に切り替わります。</p>
           <div class="sample-queries">
             <button type="button" class="chip sample-q" data-q="FastAPI lifespan context manager syntax">FastAPI lifespan context manager</button>
@@ -4854,8 +5428,8 @@ footer.ws-footer {
       <!-- Sticky Right Panel: AI Context Inspector -->
       <aside class="context-panel" id="context-panel">
         <div class="context-header">
-          <strong style="font-size:0.88rem;">LLM Context Inspector</strong>
-          <div style="display:flex;gap:0.35rem;">
+          <strong class="context-title">LLM Context Inspector</strong>
+          <div class="context-header-actions">
             <button type="button" class="btn btn-primary btn-sm" id="ctx-copy-btn">
               <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></svg>
               <span>コピー</span>
@@ -4863,16 +5437,16 @@ footer.ws-footer {
           </div>
         </div>
         <div class="context-tabs" role="tablist" aria-label="Context Output Format">
-          <button type="button" class="ctx-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="ctx-output-panel" data-ctx="markdown">Markdown</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="prompt">RAG Prompt</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-preview" data-ctx="preview">Preview</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="json">JSON</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="curl">API / CLI</button>
+          <button type="button" class="ctx-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="ctx-output-panel" data-ctx="markdown" id="ctx-tab-markdown">Markdown</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="prompt" id="ctx-tab-prompt">RAG Prompt</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-preview" data-ctx="preview" id="ctx-tab-preview">Preview</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="json" id="ctx-tab-json">JSON</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="curl" id="ctx-tab-curl">API / CLI</button>
         </div>
-        <div id="ctx-output-panel" role="tabpanel" class="ctx-output-panel">
+        <div id="ctx-output-panel" role="tabpanel" aria-labelledby="ctx-tab-markdown" class="ctx-output-panel">
           <textarea id="ctx-output" class="context-textarea" readonly aria-label="Generated AI Context" placeholder="検索またはURL本文抽出を実行すると、ここにLLM貼り付け用の構造化Markdown・プロンプト・JSONが生成されます。"></textarea>
         </div>
-        <div id="ctx-preview" role="tabpanel" class="ctx-preview-container" aria-label="Markdown Preview"></div>
+        <div id="ctx-preview" role="tabpanel" aria-labelledby="ctx-tab-preview" class="ctx-preview-container" aria-label="Markdown Preview" hidden></div>
         <div class="token-progress-wrap">
           <span id="token-usage-label">0 / 3,000 tokens</span>
           <div class="token-bar-bg"><div class="token-bar-fill" id="token-bar-fill"></div></div>
@@ -4881,10 +5455,10 @@ footer.ws-footer {
     </section>
 
     <!-- View 2: Classic Lightweight Search View (Single Column) -->
-    <section id="classic-search-view" class="classic-view-wrap" role="tabpanel" aria-labelledby="tab-classic" style="display:none;">
-      <div id="classic-telemetry-pill" style="margin-bottom:0.75rem;font-size:0.8rem;color:var(--text-muted);display:none;"></div>
+    <section id="classic-search-view" class="classic-view-wrap" role="tabpanel" aria-labelledby="tab-classic" hidden>
+      <div id="classic-telemetry-pill" class="classic-telemetry-pill" hidden></div>
       <div id="classic-answers-container"></div>
-      <div id="classic-results-container" class="results-list" aria-live="polite" aria-busy="false">
+      <div id="classic-results-container" class="results-list" aria-busy="false">
         <div class="empty-state">
           <h2>Classic 軽量メタ検索モード</h2>
           <p>余分なAIパッキングを省き、複数の検索エンジンからスニペットを高速取得して一覧表示します。上部のカテゴリータブで絞り込みも可能です。</p>
@@ -4894,20 +5468,22 @@ footer.ws-footer {
           </div>
         </div>
       </div>
-      <div id="classic-pagination-bar" class="classic-pagination-row" style="display:none;">
+      <div id="classic-pagination-bar" class="classic-pagination-row" hidden>
         <button type="button" class="btn btn-sm" id="classic-prev-btn" aria-label="前のページ">&larr; 前のページ</button>
-        <span id="classic-page-indicator" class="pill">ページ 1 / 10</span>
+        <span id="classic-page-indicator" class="pill">ページ 1</span>
         <button type="button" class="btn btn-sm" id="classic-next-btn" aria-label="次のページ">次のページ &rarr;</button>
       </div>
     </section>
 
     <!-- View 3: Agent & MCP Hub View -->
-    <section id="agent-hub-view" role="tabpanel" aria-labelledby="tab-agent" style="display:none;">
-      <div class="hub-grid" id="hub-cards-container" aria-live="polite"></div>
+    <section id="agent-hub-view" role="tabpanel" aria-labelledby="tab-agent" hidden>
+      <h2 class="sr-only">Agent Hub</h2>
+      <div class="hub-grid" id="hub-cards-container"></div>
     </section>
 
     <!-- View 4: Settings Dashboard View -->
-    <section id="settings-view" class="settings-view-wrap" role="tabpanel" aria-labelledby="tab-settings" style="display:none;">
+    <section id="settings-view" class="settings-view-wrap" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <h2 class="sr-only">設定</h2>
       <!-- Stats Overview Cards -->
       <div class="stats-overview-grid" id="settings-stats-grid">
         <div class="stat-card">
@@ -4916,7 +5492,7 @@ footer.ws-footer {
         </div>
         <div class="stat-card">
           <span class="stat-card-label">一時停止 / レート制限中</span>
-          <span class="stat-card-value" id="stat-suspended-engines" style="color:var(--amber);">0</span>
+          <span class="stat-card-value stat-value-amber" id="stat-suspended-engines">0</span>
         </div>
         <div class="stat-card">
           <span class="stat-card-label">平均応答時間</span>
@@ -4924,7 +5500,7 @@ footer.ws-footer {
         </div>
         <div class="stat-card">
           <span class="stat-card-label">全体信頼性スコア</span>
-          <span class="stat-card-value" id="stat-avg-reliability" style="color:var(--emerald);">--%</span>
+          <span class="stat-card-value stat-value-emerald" id="stat-avg-reliability">--%</span>
         </div>
       </div>
 
@@ -4948,20 +5524,20 @@ footer.ws-footer {
           </div>
         </div>
 
-        <div class="engines-category-chips" id="settings-engine-cat-chips"></div>
+        <div class="engines-category-chips" id="settings-engine-cat-chips" role="group" aria-label="エンジンカテゴリー"></div>
         <div class="engines-grid" id="settings-engines-grid"></div>
       </div>
 
       <!-- Section: General Preferences -->
-      <div id="section-settings-general" role="tabpanel" aria-labelledby="subtab-general-btn" style="display:none;">
+      <div id="section-settings-general" role="tabpanel" aria-labelledby="subtab-general-btn" hidden>
         <div class="general-settings-card">
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-default-mode">デフォルト検索モード</label></h4>
+              <h3><label for="pref-default-mode">デフォルト検索モード</label></h3>
               <p>検索トップ画面にアクセスした際、または外部から検索時の初期モード</p>
             </div>
-            <div>
-              <select id="pref-default-mode" class="opt-select" style="min-width:14rem;" aria-label="デフォルト検索モード">
+            <div class="settings-control-wrap">
+              <select id="pref-default-mode" class="opt-select pref-select" aria-label="デフォルト検索モード">
                 <option value="deep" selected>AI Deep Search (並列抽出 + BM25)</option>
                 <option value="classic">Classic 検索 (軽量メタ検索)</option>
                 <option value="balanced">Retrieval (Balanced グラウンディング)</option>
@@ -4971,11 +5547,11 @@ footer.ws-footer {
 
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-safesearch">セーフサーチ (SafeSearch)</label></h4>
+              <h3><label for="pref-safesearch">セーフサーチ (SafeSearch)</label></h3>
               <p>成人向けコンテンツのフィルタリング設定</p>
             </div>
-            <div>
-              <select id="pref-safesearch" class="opt-select" style="min-width:14rem;" aria-label="セーフサーチ (SafeSearch)">
+            <div class="settings-control-wrap">
+              <select id="pref-safesearch" class="opt-select pref-select" aria-label="セーフサーチ (SafeSearch)">
                 <option value="0">無効 (Off)</option>
                 <option value="1" selected>標準 (Moderate)</option>
                 <option value="2">厳格 (Strict)</option>
@@ -4985,11 +5561,11 @@ footer.ws-footer {
 
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-autocomplete">サジェスト候補検索 (Autocomplete)</label></h4>
+              <h3><label for="pref-autocomplete">サジェスト候補検索 (Autocomplete)</label></h3>
               <p>検索窓入力時にリアルタイムで検索キーワード候補を取得するエンジン</p>
             </div>
-            <div>
-              <select id="pref-autocomplete" class="opt-select" style="min-width:14rem;" aria-label="サジェスト候補検索 (Autocomplete)">
+            <div class="settings-control-wrap">
+              <select id="pref-autocomplete" class="opt-select pref-select" aria-label="サジェスト候補検索 (Autocomplete)">
                 <option value="duckduckgo" selected>DuckDuckGo (推奨・プライバシー保護)</option>
                 <option value="google">Google (高精度・多言語)</option>
                 <option value="brave">Brave Search</option>
@@ -5001,11 +5577,11 @@ footer.ws-footer {
 
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-default-count">デフォルト取得件数</label></h4>
+              <h3><label for="pref-default-count">デフォルト取得件数</label></h3>
               <p>検索時に各エンジンから集約・選抜する結果件数の標準値</p>
             </div>
-            <div>
-              <select id="pref-default-count" class="opt-select" style="min-width:14rem;" aria-label="デフォルト取得件数">
+            <div class="settings-control-wrap">
+              <select id="pref-default-count" class="opt-select pref-select" aria-label="デフォルト取得件数">
                 <option value="5">5件</option>
                 <option value="10" selected>10件</option>
                 <option value="15">15件</option>
@@ -5016,11 +5592,11 @@ footer.ws-footer {
 
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-default-tokens">トークン予算上限</label></h4>
+              <h3><label for="pref-default-tokens">トークン予算上限</label></h3>
               <p>AI Deep Search時にLLMへ渡すMarkdownコンテキストの上限</p>
             </div>
-            <div>
-              <select id="pref-default-tokens" class="opt-select" style="min-width:14rem;" aria-label="トークン予算上限">
+            <div class="settings-control-wrap">
+              <select id="pref-default-tokens" class="opt-select pref-select" aria-label="トークン予算上限">
                 <option value="1500">1,500 tok</option>
                 <option value="3000" selected>3,000 tok</option>
                 <option value="6000">6,000 tok</option>
@@ -5029,7 +5605,7 @@ footer.ws-footer {
             </div>
           </div>
 
-          <div style="display:flex;justify-content:flex-end;gap:0.6rem;margin-top:0.5rem;">
+          <div class="settings-actions-row">
             <button type="button" class="btn" id="btn-reset-general-prefs">初期値に戻す</button>
             <button type="button" class="btn btn-primary" id="btn-save-general-prefs">一般設定を保存</button>
           </div>
@@ -5039,8 +5615,8 @@ footer.ws-footer {
   </main>
 
   <!-- Unsaved Changes Floating Bar -->
-  <div id="unsaved-bar" class="unsaved-bar" role="status" aria-live="polite">
-    <span class="unsaved-text">
+  <div id="unsaved-bar" class="unsaved-bar">
+    <span class="unsaved-text" role="status" aria-live="polite">
       <svg class="ui-icon icon-amber" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
       未保存の設定変更があります
     </span>
@@ -5054,7 +5630,8 @@ footer.ws-footer {
     SearXNG for Windows Next — AI-First Dedicated Studio &middot;
     <a href="/healthz">Health (/healthz)</a> &middot;
     <a href="/api/ai_info">AI Info (/api/ai_info)</a> &middot;
-    <a href="/api/settings/engines">Engines API</a>
+    <a href="/api/settings/engines">Engines API</a> &middot;
+    <button type="button" class="footer-link-btn" id="shortcuts-toggle-btn" aria-pressed="true" title="1文字ショートカット (j/k/c/s) の有効/無効">ショートカット: ON</button>
   </footer>
 
   <script>
@@ -5091,23 +5668,28 @@ footer.ws-footer {
       var state = {
         mode: 'deep',
         ctxTab: 'markdown',
-        lastData: null,
         markdown: '',
         prompt: '',
         jsonStr: '',
         curlStr: '',
         maxTokens: 3000,
         classicCategory: '',
-        classicTimeRange: '',
         classicPage: 1,
         classicCount: 10,
         settingsEngines: [],
-        settingsCategories: [],
         settingsCurrentCat: '',
         settingsSearch: '',
         togglesModified: false,
         selectedCardIndex: -1
       };
+      var shortcutsEnabled = true;
+
+      function announceStatus(msg) {
+        var el = document.getElementById('search-status-announcer');
+        if (!el) return;
+        el.textContent = '';
+        if (msg) el.textContent = String(msg);
+      }
 
       // AbortController for cancelable requests
       var currentAbortController = null;
@@ -5148,7 +5730,6 @@ footer.ws-footer {
       }
 
       function clearContextState() {
-        state.lastData = null;
         state.markdown = '';
         state.prompt = '';
         state.jsonStr = '';
@@ -5213,7 +5794,7 @@ footer.ws-footer {
             escapeHtml(ch) + '</text></svg>';
           fav.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
         }
-        fav.onerror = function () { this.style.display = 'none'; };
+        fav.onerror = function () { this.hidden = true; };
         return fav;
       }
 
@@ -5242,7 +5823,16 @@ footer.ws-footer {
             }
           }
           if (!r.ok) {
-            var msg = (parsed && parsed.error) ? parsed.error : ('HTTP ' + r.status);
+            var rawErr = (parsed && parsed.error !== undefined && parsed.error !== null) ? parsed.error : null;
+            var msg = '';
+            if (typeof rawErr === 'string') {
+              msg = rawErr;
+            } else if (rawErr && typeof rawErr === 'object') {
+              msg = (typeof rawErr.message === 'string' && rawErr.message) ? rawErr.message : JSON.stringify(rawErr);
+            } else if (rawErr !== null) {
+              msg = String(rawErr);
+            }
+            if (!msg) msg = 'HTTP ' + r.status;
             var err = new Error(msg);
             err.status = r.status;
             err.payload = parsed;
@@ -5296,7 +5886,7 @@ footer.ws-footer {
         if (!toast) return;
         if (toastTimer) clearTimeout(toastTimer);
         toast.innerHTML = (isError ? icon('alert') : icon('check')) + '<span>' + escapeHtml(msg) + '</span>';
-        toast.style.background = isError ? 'var(--danger)' : 'var(--accent)';
+        toast.classList.toggle('is-error', Boolean(isError));
         toast.classList.add('show');
         toastTimer = setTimeout(function () {
           toast.classList.remove('show');
@@ -5336,12 +5926,12 @@ footer.ws-footer {
             var online = r.ok;
             dot.setAttribute('aria-label', online ? 'Server Online' : 'Server Error');
             dot.setAttribute('title', online ? 'Server Online' : 'Server Error');
-            if (!online) dot.style.background = 'var(--danger)';
+            dot.classList.toggle('is-error', !online);
           })
           .catch(function () {
             dot.setAttribute('aria-label', 'Server Offline');
             dot.setAttribute('title', 'Server Offline');
-            dot.style.background = 'var(--danger)';
+            dot.classList.add('is-error');
           });
       })();
 
@@ -5365,7 +5955,7 @@ footer.ws-footer {
         var orig = btn.dataset.origHtml;
         var done = function () {
           if (btn._copyTimer) clearTimeout(btn._copyTimer);
-          btn.innerHTML = icon('check') + '<span>' + (label || 'コピー完了') + '</span>';
+          btn.innerHTML = icon('check') + '<span>' + escapeHtml(label || 'コピー完了') + '</span>';
           btn._copyTimer = setTimeout(function () {
             btn.innerHTML = orig;
             btn._copyTimer = null;
@@ -5380,24 +5970,25 @@ footer.ws-footer {
           }, 2000);
         };
         var fallbackCopy = function () {
+          var prevFocus = document.activeElement;
           var ta = document.createElement('textarea');
           ta.value = text;
           ta.setAttribute('readonly', '');
-          ta.style.position = 'fixed';
-          ta.style.top = '0';
-          ta.style.left = '0';
-          ta.style.opacity = '0';
-          ta.style.pointerEvents = 'none';
+          ta.className = 'copy-offscreen';
           document.body.appendChild(ta);
-          ta.focus();
-          ta.select();
           var ok = false;
           try {
+            ta.focus();
+            ta.select();
             ok = document.execCommand('copy');
           } catch (e) {
             ok = false;
+          } finally {
+            document.body.removeChild(ta);
+            if (prevFocus && typeof prevFocus.focus === 'function') {
+              try { prevFocus.focus({ preventScroll: true }); } catch (e) {}
+            }
           }
-          document.body.removeChild(ta);
           if (ok) {
             done();
           } else {
@@ -5466,9 +6057,9 @@ footer.ws-footer {
         var prefMode = safeGetStorage('sxng_pref_mode', 'deep') || 'deep';
         var defaultTabMode = (prefMode === 'classic') ? 'classic' : 'deep';
         var defaultDepth = (prefMode === 'balanced') ? 'balanced' : 'advanced';
-        var defaultCount = safeGetStorage('sxng_pref_count', '5') || '5';
+        var defaultCount = safeGetStorage('sxng_pref_count', '10') || '10';
         var defaultTok = safeGetStorage('sxng_pref_tokens', '3000') || '3000';
-        var defaultClassicCount = safeGetStorage('sxng_pref_count', '10') || '10';
+        var defaultClassicCount = defaultCount;
         if (state.mode && state.mode !== defaultTabMode) params.set('mode', state.mode);
         if (state.mode === 'deep') {
           var depth = document.getElementById('opt-depth').value;
@@ -5508,6 +6099,7 @@ footer.ws-footer {
       window.addEventListener('popstate', function () {
         var p = new URLSearchParams(window.location.search);
         var q = p.get('q') || p.get('url') || '';
+        var qTrim = q.trim();
         var rawMode = (p.get('mode') || '').trim().toLowerCase();
         var savedPrefMode = safeGetStorage('sxng_pref_mode', null);
         var m = rawMode || (savedPrefMode && ['deep', 'classic', 'balanced'].indexOf(savedPrefMode) !== -1 ? savedPrefMode : 'deep');
@@ -5524,15 +6116,16 @@ footer.ws-footer {
 
         document.getElementById('q').value = q;
         setSelectValue('opt-depth', depth, 'advanced');
-        setSelectValue('opt-count', popCount, '5');
+        setSelectValue('opt-count', popCount, '10');
         setSelectValue('classic-count', popCount, '10');
         setSelectValue('opt-tokens', popTok, '3000');
+        var popTokEl = document.getElementById('opt-tokens');
+        state.maxTokens = popTokEl ? (parseInt(popTokEl.value, 10) || 3000) : 3000;
         if (document.getElementById('opt-site')) {
           document.getElementById('opt-site').value = site;
         }
         setSelectValue('classic-time-range', tr, '');
         state.classicCategory = cat;
-        state.classicTimeRange = tr;
         state.classicPage = pg;
 
         document.querySelectorAll('#classic-cat-chips .cat-btn').forEach(function (b) {
@@ -5543,16 +6136,15 @@ footer.ws-footer {
 
         suppressUrlSync = true;
         try {
-          if (q && isUrlText(q)) {
-            if (m !== 'deep') setMode('deep', true);
-            else setMode(m, true);
-            runScrapeMode(q);
-          } else {
-            setMode(m, true);
-            if (q && (m === 'classic' || m === 'deep')) {
-              if (m === 'classic') runClassicSearch(q, pg);
-              else runUnifiedSearch(q);
-            } else if (!q) {
+          setMode(m, true);
+          if (m === 'deep' || m === 'classic') {
+            if (qTrim && isUrlText(qTrim)) {
+              if (m !== 'deep') setMode('deep', true);
+              runScrapeMode(qTrim);
+            } else if (qTrim) {
+              if (m === 'classic') runClassicSearch(qTrim, pg);
+              else runUnifiedSearch(qTrim);
+            } else {
               cancelPendingRequest();
               activeRequestContainer = null;
               var rList = document.getElementById('results-container');
@@ -5566,17 +6158,12 @@ footer.ws-footer {
               var tBar = document.getElementById('telemetry-bar');
               if (tBar) tBar.classList.remove('visible');
               var cMeta = document.getElementById('classic-telemetry-pill');
-              if (cMeta) cMeta.style.display = 'none';
+              if (cMeta) cMeta.hidden = true;
               var cAns = document.getElementById('classic-answers-container');
               if (cAns) cAns.innerHTML = '';
               var cPag = document.getElementById('classic-pagination-bar');
-              if (cPag) cPag.style.display = 'none';
-              state.markdown = '';
-              state.prompt = '';
-              state.jsonStr = '';
-              state.curlStr = '';
-              state.lastData = null;
-              updateContextView();
+              if (cPag) cPag.hidden = true;
+              clearContextState();
               bindSampleQueryChips();
             }
           }
@@ -5612,11 +6199,11 @@ footer.ws-footer {
         if (!wrap) return;
         var hist = getQueryHistory();
         if (!hist.length) {
-          wrap.style.display = 'none';
+          wrap.hidden = true;
           wrap.innerHTML = '';
           return;
         }
-        wrap.style.display = 'flex';
+        wrap.hidden = false;
         wrap.innerHTML = '<span class="recent-label">' + icon('clock') + ' 最近の検索:</span>';
         hist.forEach(function (term) {
           var chip = document.createElement('button');
@@ -5648,6 +6235,8 @@ footer.ws-footer {
       var suggestDebounceTimer = null;
       var suggestAbortController = null;
       var activeSuggestIndex = -1;
+      var preSuggestQuery = '';
+      var isImeComposing = false;
 
       function closeSuggest() {
         if (suggestDebounceTimer) {
@@ -5661,6 +6250,7 @@ footer.ws-footer {
         suggestBox.classList.remove('show');
         suggestBox.innerHTML = '';
         activeSuggestIndex = -1;
+        preSuggestQuery = '';
         var qEl = document.getElementById('q');
         if (qEl) {
           qEl.setAttribute('aria-expanded', 'false');
@@ -5768,6 +6358,7 @@ footer.ws-footer {
               div.setAttribute('aria-selected', 'false');
               div.innerHTML = icon('search') + '<span>' + escapeHtml(item) + '</span>';
               div.addEventListener('mousedown', function (e) {
+                if (e.button !== 0) return;
                 e.preventDefault();
                 document.getElementById('q').value = item;
                 closeSuggest();
@@ -5784,13 +6375,33 @@ footer.ws-footer {
           });
       }
 
-      document.getElementById('q').addEventListener('input', function () {
+      function scheduleSuggestFetch(val) {
+        clearTimeout(suggestDebounceTimer);
+        if (isImeComposing) return;
+        suggestDebounceTimer = setTimeout(function () {
+          if (!isImeComposing) fetchSuggestions(val);
+        }, 180);
+      }
+
+      document.getElementById('q').addEventListener('compositionstart', function () {
+        isImeComposing = true;
+        clearTimeout(suggestDebounceTimer);
+      });
+      document.getElementById('q').addEventListener('compositionend', function () {
+        isImeComposing = false;
         var val = this.value.trim();
         syncInputOptionsVisibility();
-        clearTimeout(suggestDebounceTimer);
-        suggestDebounceTimer = setTimeout(function () {
-          fetchSuggestions(val);
-        }, 180);
+        scheduleSuggestFetch(val);
+      });
+      document.getElementById('q').addEventListener('input', function (e) {
+        preSuggestQuery = '';
+        var val = this.value.trim();
+        syncInputOptionsVisibility();
+        if (e && e.isComposing) return;
+        scheduleSuggestFetch(val);
+      });
+      document.getElementById('q').addEventListener('blur', function () {
+        closeSuggest();
       });
 
       document.getElementById('q').addEventListener('keydown', function (e) {
@@ -5798,32 +6409,35 @@ footer.ws-footer {
         var items = suggestBox.querySelectorAll('.suggest-item');
         if (!items.length || !suggestBox.classList.contains('show')) return;
 
+        function applySuggestIndex(nextIdx) {
+          if (activeSuggestIndex === -1) {
+            preSuggestQuery = document.getElementById('q').value;
+          }
+          activeSuggestIndex = nextIdx;
+          items.forEach(function (el, i) {
+            el.classList.toggle('active', i === activeSuggestIndex);
+            el.setAttribute('aria-selected', i === activeSuggestIndex ? 'true' : 'false');
+          });
+          if (items[activeSuggestIndex] && items[activeSuggestIndex].scrollIntoView) {
+            items[activeSuggestIndex].scrollIntoView({ block: 'nearest' });
+          }
+          var selSpan = items[activeSuggestIndex].querySelector('span');
+          if (selSpan) document.getElementById('q').value = selSpan.textContent;
+          setActiveSuggestAria();
+        }
+
         if (e.key === 'ArrowDown') {
           e.preventDefault();
-          activeSuggestIndex = (activeSuggestIndex + 1) % items.length;
-          items.forEach(function (el, i) {
-            el.classList.toggle('active', i === activeSuggestIndex);
-            el.setAttribute('aria-selected', i === activeSuggestIndex ? 'true' : 'false');
-          });
-          if (items[activeSuggestIndex] && items[activeSuggestIndex].scrollIntoView) {
-            items[activeSuggestIndex].scrollIntoView({ block: 'nearest' });
-          }
-          var selText = items[activeSuggestIndex].querySelector('span').textContent;
-          document.getElementById('q').value = selText;
-          setActiveSuggestAria();
+          applySuggestIndex((activeSuggestIndex + 1) % items.length);
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
-          activeSuggestIndex = activeSuggestIndex <= 0 ? (items.length - 1) : (activeSuggestIndex - 1);
-          items.forEach(function (el, i) {
-            el.classList.toggle('active', i === activeSuggestIndex);
-            el.setAttribute('aria-selected', i === activeSuggestIndex ? 'true' : 'false');
-          });
-          if (items[activeSuggestIndex] && items[activeSuggestIndex].scrollIntoView) {
-            items[activeSuggestIndex].scrollIntoView({ block: 'nearest' });
-          }
-          var selText2 = items[activeSuggestIndex].querySelector('span').textContent;
-          document.getElementById('q').value = selText2;
-          setActiveSuggestAria();
+          applySuggestIndex(activeSuggestIndex <= 0 ? (items.length - 1) : (activeSuggestIndex - 1));
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          applySuggestIndex(0);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          applySuggestIndex(items.length - 1);
         } else if (e.key === 'Enter') {
           if (activeSuggestIndex >= 0 && items[activeSuggestIndex]) {
             e.preventDefault();
@@ -5834,7 +6448,12 @@ footer.ws-footer {
           }
         } else if (e.key === 'Escape') {
           e.stopPropagation();
+          var restoreQ = (activeSuggestIndex >= 0) ? preSuggestQuery : null;
           closeSuggest();
+          if (restoreQ !== null) {
+            document.getElementById('q').value = restoreQ;
+            syncInputOptionsVisibility();
+          }
         }
       });
 
@@ -5857,19 +6476,19 @@ footer.ws-footer {
         var isUrl = isUrlText(qVal);
 
         if (isUrl) {
-          searchOpts.style.display = 'none';
-          classicOpts.style.display = 'none';
-          scrapeOpts.style.display = 'flex';
+          searchOpts.hidden = true;
+          classicOpts.hidden = true;
+          scrapeOpts.hidden = false;
           runBtn.innerHTML = icon('fileText') + '<span>URL 本文抽出</span>';
         } else if (state.mode === 'classic') {
-          searchOpts.style.display = 'none';
-          classicOpts.style.display = 'flex';
-          scrapeOpts.style.display = 'none';
+          searchOpts.hidden = true;
+          classicOpts.hidden = false;
+          scrapeOpts.hidden = true;
           runBtn.innerHTML = icon('search') + '<span>検索</span>';
         } else {
-          searchOpts.style.display = 'flex';
-          classicOpts.style.display = 'none';
-          scrapeOpts.style.display = 'none';
+          searchOpts.hidden = false;
+          classicOpts.hidden = true;
+          scrapeOpts.hidden = true;
           var depthVal = document.getElementById('opt-depth').value;
           runBtn.innerHTML = (depthVal === 'fast')
             ? (icon('zap') + '<span>Fast Search</span>')
@@ -5883,6 +6502,17 @@ footer.ws-footer {
         var skipHistory = arguments[1];
         var prevMode = state.mode;
         closeSuggest();
+        if (mode !== prevMode) {
+          cancelPingRequests();
+          if (settingsLoadController) {
+            try { settingsLoadController.abort(); } catch (e) {}
+            settingsLoadController = null;
+          }
+          if (agentHubLoadController) {
+            try { agentHubLoadController.abort(); } catch (e) {}
+            agentHubLoadController = null;
+          }
+        }
         if (mode !== prevMode && (!skipHistory || mode === 'agent' || mode === 'settings')) {
           activeRequestContainer = null;
           cancelPendingRequest();
@@ -5902,11 +6532,11 @@ footer.ws-footer {
         var agentHub = document.getElementById('agent-hub-view');
         var settingsView = document.getElementById('settings-view');
 
-        inputPanel.style.display = (mode === 'agent' || mode === 'settings') ? 'none' : 'block';
-        mainSplit.style.display = (mode === 'deep') ? 'grid' : 'none';
-        classicView.style.display = (mode === 'classic') ? 'block' : 'none';
-        agentHub.style.display = (mode === 'agent') ? 'block' : 'none';
-        settingsView.style.display = (mode === 'settings') ? 'block' : 'none';
+        inputPanel.hidden = (mode === 'agent' || mode === 'settings');
+        mainSplit.hidden = (mode !== 'deep');
+        classicView.hidden = (mode !== 'classic');
+        agentHub.hidden = (mode !== 'agent');
+        settingsView.hidden = (mode !== 'settings');
 
         if (mode === 'agent') {
           loadAgentHub();
@@ -5934,6 +6564,17 @@ footer.ws-footer {
         syncInputOptionsVisibility();
         updateUrlState(true);
       });
+      addListener('opt-count', 'change', function () {
+        updateUrlState(true);
+      });
+      addListener('opt-tokens', 'change', function () {
+        state.maxTokens = parseInt(this.value, 10) || 3000;
+        updateContextView();
+        updateUrlState(true);
+      });
+      addListener('opt-site', 'change', function () {
+        updateUrlState(true);
+      });
 
       var navTabs = Array.prototype.slice.call(document.querySelectorAll('.nav-tab'));
       navTabs.forEach(function (btn, idx) {
@@ -5941,9 +6582,13 @@ footer.ws-footer {
           setMode(btn.dataset.mode);
         });
         btn.addEventListener('keydown', function (e) {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          var nextIdx = -1;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % navTabs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx + navTabs.length - 1) % navTabs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = navTabs.length - 1;
+          if (nextIdx >= 0) {
             e.preventDefault();
-            var nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : navTabs.length - 1)) % navTabs.length;
             navTabs[nextIdx].focus();
             setMode(navTabs[nextIdx].dataset.mode);
           }
@@ -5985,16 +6630,46 @@ footer.ws-footer {
        * Lightweight Vanilla Markdown Preview Renderer
        * ------------------------------------------------------------- */
       function renderSimpleMarkdown(md) {
-        if (!md) return '<p style="color:var(--text-muted);">(コンテキストが空です)</p>';
-        var text = escapeHtml(String(md).replace(/[\u0001\u0002]/g, '')).replace(/\r\n/g, '\n');
+        if (!md) return '<p class="text-muted">(コンテキストが空です)</p>';
+        var text = escapeHtml(String(md).replace(/[\u0001\u0002]/g, '')).replace(/\r\n?/g, '\n');
 
-        // 1. Extract fenced code blocks with unique non-printable tokens
+        // 1. Extract fenced code blocks in a single linear pass (handles unclosed fences cleanly)
         var codeBlocks = [];
-        text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, function (_, lang, code) {
-          var token = '\u0001@@CODE_BLOCK_' + codeBlocks.length + '@@\u0001';
-          codeBlocks.push('<pre><code class="lang-' + lang + '">' + code + '</code></pre>');
-          return '\n\n' + token + '\n\n';
-        });
+        var srcLines = text.split('\n');
+        var outLines = [];
+        var inFence = false;
+        var fenceLang = '';
+        var fenceBuf = [];
+        for (var li = 0; li < srcLines.length; li++) {
+          var line = srcLines[li];
+          if (!inFence) {
+            var openMatch = /^```([a-zA-Z0-9_-]*)[ \t]*$/.exec(line);
+            if (openMatch) {
+              inFence = true;
+              fenceLang = openMatch[1] || '';
+              fenceBuf = [];
+              continue;
+            }
+            outLines.push(line);
+          } else {
+            if (/^```[ \t]*$/.test(line)) {
+              var token = '\u0001@@CODE_BLOCK_' + codeBlocks.length + '@@\u0001';
+              codeBlocks.push('<pre><code class="lang-' + fenceLang + '">' + fenceBuf.join('\n') + '</code></pre>');
+              outLines.push('', token, '');
+              inFence = false;
+              fenceLang = '';
+              fenceBuf = [];
+            } else {
+              fenceBuf.push(line);
+            }
+          }
+        }
+        if (inFence) {
+          var openToken = '\u0001@@CODE_BLOCK_' + codeBlocks.length + '@@\u0001';
+          codeBlocks.push('<pre><code class="lang-' + fenceLang + '">' + fenceBuf.join('\n') + '</code></pre>');
+          outLines.push('', openToken, '');
+        }
+        text = outLines.join('\n');
 
         // 2. Extract inline code with unique non-printable tokens
         var inlineCodes = [];
@@ -6031,17 +6706,11 @@ footer.ws-footer {
             continue;
           }
 
-          // Check if block is heading
-          if (/^### (.*$)/.test(block)) {
-            htmlBlocks.push(block.replace(/^### (.*$)/, '<h3>$1</h3>'));
-            continue;
-          }
-          if (/^## (.*$)/.test(block)) {
-            htmlBlocks.push(block.replace(/^## (.*$)/, '<h2>$1</h2>'));
-            continue;
-          }
-          if (/^# (.*$)/.test(block)) {
-            htmlBlocks.push(block.replace(/^# (.*$)/, '<h1>$1</h1>'));
+          // Check if block is heading (h1-h6)
+          var headingMatch = /^(#{1,6}) (.*)$/.exec(block);
+          if (headingMatch) {
+            var hLevel = headingMatch[1].length;
+            htmlBlocks.push('<h' + hLevel + '>' + headingMatch[2] + '</h' + hLevel + '>');
             continue;
           }
 
@@ -6114,20 +6783,14 @@ footer.ws-footer {
         var prev = document.getElementById('ctx-preview');
 
         if (state.ctxTab === 'preview') {
-          ta.style.display = 'none';
-          if (taPanel) {
-            taPanel.style.display = 'none';
-            taPanel.hidden = true;
-          }
-          prev.style.display = 'block';
+          ta.hidden = true;
+          if (taPanel) taPanel.hidden = true;
+          prev.hidden = false;
           prev.innerHTML = renderSimpleMarkdown(state.markdown || state.prompt || '');
         } else {
-          prev.style.display = 'none';
-          if (taPanel) {
-            taPanel.style.display = 'flex';
-            taPanel.hidden = false;
-          }
-          ta.style.display = 'block';
+          prev.hidden = true;
+          if (taPanel) taPanel.hidden = false;
+          ta.hidden = false;
           if (state.ctxTab === 'markdown') ta.value = state.markdown || '';
           else if (state.ctxTab === 'prompt') ta.value = state.prompt || '';
           else if (state.ctxTab === 'json') ta.value = state.jsonStr || '';
@@ -6144,11 +6807,15 @@ footer.ws-footer {
       var ctxTabs = Array.prototype.slice.call(document.querySelectorAll('.ctx-tab'));
       function selectCtxTab(ctxName) {
         state.ctxTab = ctxName;
+        var taPanel = document.getElementById('ctx-output-panel');
         ctxTabs.forEach(function (t) {
           var isSelected = (t.dataset.ctx === state.ctxTab);
           t.classList.toggle('active', isSelected);
           t.setAttribute('aria-selected', isSelected ? 'true' : 'false');
           t.setAttribute('tabindex', isSelected ? '0' : '-1');
+          if (isSelected && ctxName !== 'preview' && taPanel && t.id) {
+            taPanel.setAttribute('aria-labelledby', t.id);
+          }
         });
         updateContextView();
       }
@@ -6157,9 +6824,13 @@ footer.ws-footer {
           selectCtxTab(tab.dataset.ctx);
         });
         tab.addEventListener('keydown', function (e) {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          var nextIdx = -1;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % ctxTabs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx + ctxTabs.length - 1) % ctxTabs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = ctxTabs.length - 1;
+          if (nextIdx >= 0) {
             e.preventDefault();
-            var nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : ctxTabs.length - 1)) % ctxTabs.length;
             ctxTabs[nextIdx].focus();
             selectCtxTab(ctxTabs[nextIdx].dataset.ctx);
           }
@@ -6211,18 +6882,20 @@ footer.ws-footer {
       }
 
       function renderHighlights(container, highlights, fallbackContent) {
-        var list = (highlights && highlights.length) ? highlights : (fallbackContent ? [fallbackContent] : []);
+        var list = (Array.isArray(highlights) && highlights.length) ? highlights : (fallbackContent ? [fallbackContent] : []);
         list.forEach(function (h) {
-          if (!h) return;
-          if (h.indexOf('```') === 0) {
+          if (h == null) return;
+          var hStr = typeof h === 'string' ? h : (typeof h === 'object' ? (h.text || h.quote || '') : String(h));
+          if (!hStr) return;
+          if (hStr.indexOf('```') === 0) {
             var pre = document.createElement('pre');
             pre.className = 'highlight-code';
-            pre.textContent = h.replace(/^```[a-zA-Z0-9_-]*\n?/, '').replace(/```$/, '');
+            pre.textContent = hStr.replace(/^```[a-zA-Z0-9_-]*\n?/, '').replace(/```$/, '');
             container.appendChild(pre);
           } else {
             var div = document.createElement('div');
             div.className = 'highlight-block';
-            div.textContent = h;
+            div.textContent = hStr;
             container.appendChild(div);
           }
         });
@@ -6253,9 +6926,7 @@ footer.ws-footer {
           top.className = 'card-top';
 
           var leftMeta = document.createElement('div');
-          leftMeta.style.display = 'flex';
-          leftMeta.style.alignItems = 'center';
-          leftMeta.style.gap = '0.5rem';
+          leftMeta.className = 'card-left-meta';
 
           var rankSpan = document.createElement('span');
           rankSpan.className = 'card-rank';
@@ -6336,15 +7007,15 @@ footer.ws-footer {
               return;
             }
             if (existing && existing.dataset.failed !== '1') {
-              var isHidden = existing.style.display === 'none';
-              existing.style.display = isHidden ? 'block' : 'none';
+              var isHidden = existing.hidden;
+              existing.hidden = !isHidden;
               scrapeBtn.setAttribute('aria-expanded', isHidden ? 'true' : 'false');
               return;
             }
             var drawer = existing || document.createElement('div');
             drawer.className = 'inline-scrape-drawer';
             drawer.id = drawerId;
-            drawer.style.display = 'block';
+            drawer.hidden = false;
             drawer.dataset.loading = '1';
             delete drawer.dataset.failed;
             drawer.innerHTML = '<span class="ui-spinner"></span> URLから本文を抽出中...';
@@ -6412,7 +7083,9 @@ footer.ws-footer {
       }
 
       function normalizeSearchResponse(res, fallbackDepth, query) {
-        var rawItems = Array.isArray(res && res.results) ? res.results : [];
+        var rawItems = Array.isArray(res && res.results)
+          ? res.results.filter(function (it) { return it && typeof it === 'object'; })
+          : [];
         var normalizedItems = rawItems.map(function (it) {
           var copy = {};
           for (var k in it) {
@@ -6509,11 +7182,12 @@ footer.ws-footer {
             if (res.error && (!res.results || !res.results.length)) {
               clearContextState();
               if (telBar) telBar.classList.remove('visible');
-              container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              announceStatus('検索エラー: ' + String(res.error));
+              if (state.mode === 'deep') updateUrlState(urlSyncReplace);
               return;
             }
             var norm = normalizeSearchResponse(res, depth, query);
-            state.lastData = res;
             state.markdown = norm.markdown;
             state.prompt = norm.prompt;
             state.jsonStr = JSON.stringify(res, null, 2);
@@ -6522,7 +7196,7 @@ footer.ws-footer {
             var badges = document.getElementById('telemetry-badges');
             if (telBar && state.mode === 'deep') telBar.classList.add('visible');
             if (badges) {
-              var partialBadge = norm.partial ? '<span class="pill" style="color:var(--amber);">部分結果</span>' : '';
+              var partialBadge = norm.partial ? '<span class="pill pill-amber">部分結果</span>' : '';
               var warnBadge = (norm.warnings && norm.warnings.length)
                 ? '<span class="pill pill-amber" title="' + escapeHtml(norm.warnings.join(' / ')) + '">警告 ' + norm.warnings.length + '件</span>'
                 : '';
@@ -6539,6 +7213,7 @@ footer.ws-footer {
             if (!norm.items.length && norm.warnings && norm.warnings.length) {
               container.innerHTML = '<div class="empty-state"><h2>検索結果なし</h2><p>' + escapeHtml(norm.warnings.join(' / ')) + '</p></div>';
             }
+            announceStatus('検索完了: ' + norm.resultsCount + '件');
             updateContextView();
             if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           })
@@ -6561,7 +7236,9 @@ footer.ws-footer {
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
             var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            announceStatus(errInfo.heading + ': ' + errInfo.message);
+            if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           });
       }
 
@@ -6571,7 +7248,7 @@ footer.ws-footer {
       function updateClassicPagination(page, items) {
         var pagBar = document.getElementById('classic-pagination-bar');
         if (!pagBar) return;
-        pagBar.style.display = 'flex';
+        pagBar.hidden = false;
         var cCountEl = document.getElementById('classic-count');
         var pageSize = cCountEl ? (parseInt(cCountEl.value, 10) || 10) : 10;
         var hasItems = Boolean(items && items.length > 0);
@@ -6601,7 +7278,7 @@ footer.ws-footer {
           } else {
             container.innerHTML = '<div class="empty-state"><h2>検索結果が見つかりませんでした</h2><p>キーワードを変更するか、カテゴリーフィルターを切り替えてみてください。</p></div>';
             var pagBar = document.getElementById('classic-pagination-bar');
-            if (pagBar) pagBar.style.display = 'none';
+            if (pagBar) pagBar.hidden = true;
           }
           return;
         }
@@ -6639,7 +7316,7 @@ footer.ws-footer {
                   this.dataset.retried = '1';
                   this.src = safeFullSrc;
                 } else {
-                  this.style.display = 'none';
+                  this.hidden = true;
                   if (!thumbWrap.querySelector('.image-card-placeholder')) {
                     var ph = document.createElement('div');
                     ph.className = 'image-card-placeholder';
@@ -6752,7 +7429,7 @@ footer.ws-footer {
               img.loading = 'lazy';
               img.referrerPolicy = 'no-referrer';
               img.onerror = function () {
-                this.style.display = 'none';
+                this.hidden = true;
                 if (!thumbWrap.querySelector('.video-thumb-placeholder')) {
                   var ph = document.createElement('div');
                   ph.className = 'video-thumb-placeholder';
@@ -6799,8 +7476,7 @@ footer.ws-footer {
             urlSpan.appendChild(dName);
 
             var badgeGroup = document.createElement('div');
-            badgeGroup.style.display = 'flex';
-            badgeGroup.style.gap = '0.35rem';
+            badgeGroup.className = 'card-badge-group';
 
             var engName = item.engine || item.source;
             if (engName) {
@@ -6888,8 +7564,7 @@ footer.ws-footer {
           urlSpan.appendChild(dName);
 
           var badgeGroup = document.createElement('div');
-          badgeGroup.style.display = 'flex';
-          badgeGroup.style.gap = '0.35rem';
+          badgeGroup.className = 'card-badge-group';
 
           var engName = item.engine || item.source;
           if (engName) {
@@ -6933,15 +7608,15 @@ footer.ws-footer {
               return;
             }
             if (ex && ex.dataset.failed !== '1') {
-              var isHidden = ex.style.display === 'none';
-              ex.style.display = isHidden ? 'block' : 'none';
+              var isHidden = ex.hidden;
+              ex.hidden = !isHidden;
               scrapeBtn.setAttribute('aria-expanded', isHidden ? 'true' : 'false');
               return;
             }
             var d = ex || document.createElement('div');
             d.className = 'inline-scrape-drawer';
             d.id = drawerId;
-            d.style.display = 'block';
+            d.hidden = false;
             d.dataset.loading = '1';
             delete d.dataset.failed;
             d.innerHTML = '<span class="ui-spinner"></span> URL本文を抽出中...';
@@ -7014,9 +7689,9 @@ footer.ws-footer {
         var telPill = document.getElementById('classic-telemetry-pill');
         var ansContainer = document.getElementById('classic-answers-container');
         var pagBar = document.getElementById('classic-pagination-bar');
-        if (telPill) telPill.style.display = 'none';
+        if (telPill) telPill.hidden = true;
         if (ansContainer) ansContainer.innerHTML = '';
-        if (pagBar) pagBar.style.display = 'none';
+        if (pagBar) pagBar.hidden = true;
         activeRequestContainer = container;
         renderSkeletonCards(container, parseInt(count, 10) || 5);
 
@@ -7035,19 +7710,21 @@ footer.ws-footer {
 
         fetchJson('/deep_search?' + params.toString(), { signal: signal })
           .then(function (res) {
-            if (signal.aborted) return;
+            if (signal.aborted || reqId !== activeRequestId) return;
             container.setAttribute('aria-busy', 'false');
             var ansContainer = document.getElementById('classic-answers-container');
             var pagBar = document.getElementById('classic-pagination-bar');
             if (res.error && (!res.results || !res.results.length)) {
-              if (telPill) telPill.style.display = 'none';
+              if (telPill) telPill.hidden = true;
               if (ansContainer) ansContainer.innerHTML = '';
-              if (pagBar) pagBar.style.display = 'none';
-              container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              if (pagBar) pagBar.hidden = true;
+              container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              announceStatus('検索エラー: ' + String(res.error));
+              if (state.mode === 'classic') updateUrlState(urlSyncReplace);
               return;
             }
             if (telPill) {
-              telPill.style.display = 'block';
+              telPill.hidden = false;
               telPill.innerHTML = '取得: ' + escapeHtml(res.results_count || 0) + '件 (' + escapeHtml(res.elapsed_ms || 0) + ' ms)' +
                 (cat ? ' &middot; カテゴリー: ' + escapeHtml(cat) : '') +
                 (tr ? ' &middot; 期間: ' + escapeHtml(tr) : '');
@@ -7075,10 +7752,11 @@ footer.ws-footer {
             }
 
             renderClassicSearchResults(res.results || [], query, page);
-            updateUrlState(urlSyncReplace);
+            announceStatus('Classic 検索完了: ' + (res.results_count || 0) + '件');
+            if (state.mode === 'classic') updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
-            if (signal.aborted) {
+            if (signal.aborted || reqId !== activeRequestId) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (container.querySelector('.skeleton-card') && initialClassicEmptyHtml) {
@@ -7089,13 +7767,15 @@ footer.ws-footer {
               return;
             }
             container.setAttribute('aria-busy', 'false');
-            if (telPill) telPill.style.display = 'none';
+            if (telPill) telPill.hidden = true;
             var ansContainer = document.getElementById('classic-answers-container');
             if (ansContainer) ansContainer.innerHTML = '';
             var pagBar = document.getElementById('classic-pagination-bar');
-            if (pagBar) pagBar.style.display = 'none';
+            if (pagBar) pagBar.hidden = true;
             var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            announceStatus(errInfo.heading + ': ' + errInfo.message);
+            if (state.mode === 'classic') updateUrlState(urlSyncReplace);
           });
       }
 
@@ -7166,16 +7846,17 @@ footer.ws-footer {
 
         fetchJson(api, { signal: signal })
           .then(function (res) {
-            if (signal.aborted) return;
+            if (signal.aborted || reqId !== activeRequestId) return;
             container.setAttribute('aria-busy', 'false');
             var telBar = document.getElementById('telemetry-bar');
             if (res.error) {
               clearContextState();
               if (telBar) telBar.classList.remove('visible');
-              container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 抽出エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' 抽出エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              announceStatus('抽出エラー: ' + String(res.error));
+              if (state.mode === 'deep') updateUrlState(urlSyncReplace);
               return;
             }
-            state.lastData = res;
             state.markdown = res.markdown || res.content || '';
             state.prompt = res.rag_prompt || ('以下のWebページ抽出本文を根拠として要点を解説してください。\n\nURL: ' + targetUrl + '\n\n' + state.markdown);
             state.jsonStr = JSON.stringify(res, null, 2);
@@ -7205,9 +7886,7 @@ footer.ws-footer {
 
             if (res.highlights && res.highlights.length) {
               var hlHeader = document.createElement('div');
-              hlHeader.style.fontWeight = '700';
-              hlHeader.style.fontSize = '0.84rem';
-              hlHeader.style.margin = '0.5rem 0 0.3rem';
+              hlHeader.className = 'hl-section-title';
               hlHeader.textContent = 'BM25 関連ハイライト (' + (res.query || '') + ')';
               card.appendChild(hlHeader);
               renderHighlights(card, res.highlights, '');
@@ -7215,15 +7894,15 @@ footer.ws-footer {
 
             var pre = document.createElement('div');
             pre.className = 'scrape-result-content';
-            pre.style.maxHeight = '34rem';
             pre.textContent = res.content || '';
             card.appendChild(pre);
             container.appendChild(card);
+            announceStatus('URL 本文抽出完了: ' + (res.char_count || 0) + ' 文字');
             updateContextView();
             if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
-            if (signal.aborted) {
+            if (signal.aborted || reqId !== activeRequestId) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (initialResultsEmptyHtml) {
@@ -7239,11 +7918,11 @@ footer.ws-footer {
             clearContextState();
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
-            var oldBar = document.querySelector('.telemetry-bar:not(#telemetry-bar)');
-            if (oldBar) oldBar.remove();
             container.setAttribute('aria-busy', 'false');
             var errInfo = formatFetchErrorInfo(err, '抽出エラー', '通信エラー');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            announceStatus(errInfo.heading + ': ' + errInfo.message);
+            if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           });
       }
 
@@ -7251,21 +7930,50 @@ footer.ws-footer {
        * Settings Dashboard Implementation
        * ------------------------------------------------------------- */
       function setUnsavedChanges(modified) {
-        state.togglesModified = modified;
+        state.togglesModified = Boolean(modified);
         var bar = document.getElementById('unsaved-bar');
         if (bar) {
-          bar.classList.toggle('show', modified);
+          bar.classList.toggle('show', state.togglesModified);
         }
+        document.body.classList.toggle('has-unsaved', state.togglesModified);
+      }
+
+      function syncEngineDirtyState() {
+        var isDirty = state.settingsEngines.some(function (e) {
+          if (!e || typeof e !== 'object') return false;
+          var origEn = (e._origEnabled !== undefined) ? !!e._origEnabled : !!e.default_enabled;
+          return !!e.enabled !== origEn;
+        });
+        setUnsavedChanges(isDirty);
+      }
+
+      function effectiveEngineStatus(e) {
+        if (!e.enabled) return 'disabled';
+        if (e._origStatus === 'suspended' && (e.suspend_remaining_sec || 0) > 0) return 'suspended';
+        return 'online';
       }
 
       var engineSettingsGeneration = 0;
+      var engineMutationInFlight = false;
+      var engineSearchDebounceTimer = null;
+      var generalPrefsGen = 0;
+
       function setEngineMutationControlsDisabled(disabled) {
+        engineMutationInFlight = Boolean(disabled);
         document.querySelectorAll(
-          '#settings-view input[type="checkbox"], #btn-enable-all-cat, #btn-disable-all-cat, ' +
-          '#btn-reset-engines-def, #btn-save-settings-engines, #btn-save-unsaved, #btn-discard-unsaved'
+          '#settings-view input[type="checkbox"], #engine-search-input, #settings-engine-cat-chips button, ' +
+          '#btn-enable-all-cat, #btn-disable-all-cat, #btn-reset-engines-def, ' +
+          '#btn-save-settings-engines, #btn-save-unsaved, #btn-discard-unsaved, .engine-item-card button'
         ).forEach(function (el) {
-          el.disabled = disabled;
+          el.disabled = engineMutationInFlight;
         });
+      }
+
+      function setGeneralPrefsControlsDisabled(disabled) {
+        var savePrefsBtn = document.getElementById('btn-save-general-prefs');
+        var resetPrefsBtn = document.getElementById('btn-reset-general-prefs');
+        if (savePrefsBtn) savePrefsBtn.disabled = Boolean(disabled);
+        if (resetPrefsBtn) resetPrefsBtn.disabled = Boolean(disabled);
       }
 
       window.addEventListener('beforeunload', function (e) {
@@ -7277,10 +7985,11 @@ footer.ws-footer {
       });
 
       addListener('btn-discard-unsaved', 'click', function () {
+        if (engineMutationInFlight) return;
         engineSettingsGeneration += 1;
         var capturedGen = engineSettingsGeneration;
         setEngineMutationControlsDisabled(true);
-        Promise.resolve(loadSettingsDashboard(true))
+        Promise.resolve(loadSettingsDashboard(true, capturedGen))
           .then(function (ok) {
             if (engineSettingsGeneration !== capturedGen) return;
             if (ok !== false) {
@@ -7298,9 +8007,6 @@ footer.ws-footer {
       addListener('btn-save-unsaved', 'click', function () {
         var saveEngBtn = document.getElementById('btn-save-settings-engines');
         if (saveEngBtn) saveEngBtn.click();
-        // NOTE: togglesModified is cleared by the save handler's .then() on
-        // success. Clearing it here would disable the beforeunload warning
-        // even when the POST fails and the changes are actually lost.
       });
 
       function renderSettingsEngineCards() {
@@ -7311,22 +8017,35 @@ footer.ws-footer {
         var cat = state.settingsCurrentCat || '';
 
         var list = state.settingsEngines.filter(function (e) {
-          if (cat && (!e.categories || e.categories.indexOf(cat) === -1)) return false;
+          if (!e || typeof e !== 'object') return false;
+          var engName = (e.name != null ? String(e.name) : '').toLowerCase();
+          var engCats = Array.isArray(e.categories)
+            ? e.categories.filter(function (c) { return typeof c === 'string'; })
+            : [];
+          var engBang = (e.shortcut != null ? String(e.shortcut) : '').toLowerCase();
+          if (cat && engCats.indexOf(cat) === -1) return false;
           if (filter) {
-            var matchName = e.name.toLowerCase().indexOf(filter) !== -1;
-            var matchCat = (e.categories || []).some(function (c) { return c.toLowerCase().indexOf(filter) !== -1; });
-            var matchBang = (e.shortcut || '').toLowerCase().indexOf(filter) !== -1;
+            var matchName = engName.indexOf(filter) !== -1;
+            var matchCat = engCats.some(function (c) { return c.toLowerCase().indexOf(filter) !== -1; });
+            var matchBang = engBang.indexOf(filter) !== -1;
             if (!matchName && !matchCat && !matchBang) return false;
           }
           return true;
         });
 
         if (!list.length) {
-          grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;color:var(--text-muted);">該当する検索エンジンがありません</div>';
+          grid.innerHTML = '<div class="grid-msg text-muted">該当する検索エンジンがありません</div>';
           return;
         }
 
+        var frag = document.createDocumentFragment();
         list.forEach(function (e) {
+          var engName = e.name != null ? String(e.name) : '';
+          var engCats = Array.isArray(e.categories)
+            ? e.categories.filter(function (x) { return typeof x === 'string' && x; })
+            : [];
+          var engShortcut = e.shortcut != null ? String(e.shortcut) : '';
+
           var c = document.createElement('div');
           c.className = 'engine-item-card';
 
@@ -7337,32 +8056,30 @@ footer.ws-footer {
           title.className = 'engine-item-title';
 
           var dot = document.createElement('span');
-          dot.style.width = '8px';
-          dot.style.height = '8px';
-          dot.style.borderRadius = '50%';
-          dot.style.display = 'inline-block';
-          if (e.status === 'suspended') {
-            dot.style.background = 'var(--amber)';
-            dot.title = '一時停止 / レート制限中 (' + (e.suspend_remaining_sec || 0) + 's 残り)';
-          } else if (e.enabled) {
-            dot.style.background = 'var(--emerald)';
-            dot.title = '稼働中';
-          } else {
-            dot.style.background = 'var(--text-muted)';
-            dot.title = '無効';
+          function applyDotVisual() {
+            dot.className = 'engine-status-dot ' + (
+              e.status === 'suspended' ? 'dot-suspended' : (e.enabled ? 'dot-online' : 'dot-disabled')
+            );
+            if (e.status === 'suspended') {
+              dot.title = '一時停止 / レート制限中 (' + (e.suspend_remaining_sec || 0) + 's 残り)';
+            } else if (e.enabled) {
+              dot.title = '稼働中';
+            } else {
+              dot.title = '無効';
+            }
           }
+          applyDotVisual();
 
           var nameSpan = document.createElement('span');
-          nameSpan.textContent = e.name;
+          nameSpan.textContent = engName;
 
           title.appendChild(dot);
           title.appendChild(nameSpan);
 
-          if (e.shortcut) {
+          if (engShortcut) {
             var bang = document.createElement('span');
-            bang.className = 'pill';
-            bang.style.fontSize = '0.7rem';
-            bang.textContent = '!' + e.shortcut;
+            bang.className = 'pill pill-bang';
+            bang.textContent = '!' + engShortcut;
             title.appendChild(bang);
           }
 
@@ -7372,14 +8089,18 @@ footer.ws-footer {
           var chk = document.createElement('input');
           chk.type = 'checkbox';
           chk.checked = !!e.enabled;
-          chk.setAttribute('aria-label', (e.name || '検索エンジン') + ' の有効化/無効化');
+          chk.disabled = engineMutationInFlight;
+          chk.setAttribute('aria-label', (engName || '検索エンジン') + ' の有効化/無効化');
           chk.addEventListener('change', function () {
+            if (engineMutationInFlight) {
+              chk.checked = !!e.enabled;
+              return;
+            }
             engineSettingsGeneration += 1;
             e.enabled = chk.checked;
-            e.status = e.enabled ? 'online' : 'disabled';
-            dot.style.background = e.enabled ? 'var(--emerald)' : 'var(--text-muted)';
-            dot.title = e.enabled ? '稼働中' : '無効';
-            setUnsavedChanges(true);
+            e.status = effectiveEngineStatus(e);
+            applyDotVisual();
+            syncEngineDirtyState();
             updateOverviewStats();
           });
           var sld = document.createElement('span');
@@ -7395,7 +8116,7 @@ footer.ws-footer {
           var meta = document.createElement('div');
           meta.className = 'engine-item-meta';
 
-          (e.categories || []).forEach(function (catName) {
+          engCats.forEach(function (catName) {
             var cp = document.createElement('span');
             cp.className = 'pill';
             cp.textContent = catName;
@@ -7404,10 +8125,10 @@ footer.ws-footer {
 
           var latPill = document.createElement('span');
           latPill.className = 'pill';
-          latPill.textContent = (typeof e.latency_ms === 'number' && e.latency_ms > 0) ? (e.latency_ms + ' ms') : '-- ms';
+          latPill.textContent = (typeof e.latency_ms === 'number' && isFinite(e.latency_ms) && e.latency_ms > 0) ? (e.latency_ms + ' ms') : '-- ms';
           meta.appendChild(latPill);
 
-          if (typeof e.reliability === 'number') {
+          if (typeof e.reliability === 'number' && isFinite(e.reliability)) {
             var relPill = document.createElement('span');
             relPill.className = 'pill ' + (e.reliability >= 90 ? 'pill-emerald' : 'pill-amber');
             relPill.textContent = '信頼性 ' + e.reliability + '%';
@@ -7417,34 +8138,35 @@ footer.ws-footer {
           // Individual Engine Test (Ping) button
           var testBtn = document.createElement('button');
           testBtn.type = 'button';
-          testBtn.className = 'btn btn-sm';
-          testBtn.style.marginLeft = 'auto';
+          testBtn.className = 'btn btn-sm btn-push-end';
+          testBtn.disabled = engineMutationInFlight;
           testBtn.textContent = 'テスト';
           testBtn.addEventListener('click', function () {
+            if (engineMutationInFlight) return;
             testBtn.disabled = true;
             testBtn.innerHTML = '<span class="ui-spinner"></span>';
             var t0 = performance.now();
             var pingCtrl = new AbortController();
             activePingControllers.add(pingCtrl);
-            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(e.name) + '&mode=classic&no_fallback=1', { signal: pingCtrl.signal })
+            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(engName) + '&mode=classic&no_fallback=1', { signal: pingCtrl.signal })
               .then(function (res) {
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
                 var elapsed = Math.round(performance.now() - t0);
-                testBtn.disabled = false;
+                testBtn.disabled = engineMutationInFlight;
                 testBtn.textContent = 'テスト';
                 if (res.results && res.results.length) {
                   latPill.textContent = elapsed + ' ms';
                   latPill.className = 'pill pill-emerald';
-                  showToast(e.name + ': 疎通成功 (' + elapsed + 'ms)');
+                  showToast(engName + ': 疎通成功 (' + elapsed + 'ms)');
                 } else {
-                  showToast(e.name + ': 応答なし / 0件', true);
+                  showToast(engName + ': 応答なし / 0件', true);
                 }
               })
               .catch(function (err) {
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
-                testBtn.disabled = false;
+                testBtn.disabled = engineMutationInFlight;
                 testBtn.textContent = 'テスト';
-                showToast(e.name + ': ' + (err && err.message ? err.message : '通信エラー'), true);
+                showToast(engName + ': ' + (err && err.message ? err.message : '通信エラー'), true);
               })
               .finally(function () {
                 activePingControllers.delete(pingCtrl);
@@ -7453,18 +8175,19 @@ footer.ws-footer {
           meta.appendChild(testBtn);
 
           c.appendChild(meta);
-          grid.appendChild(c);
+          frag.appendChild(c);
         });
+        grid.appendChild(frag);
       }
 
       function updateOverviewStats() {
-        var active = state.settingsEngines.filter(function (e) { return e.enabled; }).length;
-        var suspended = state.settingsEngines.filter(function (e) { return e.status === 'suspended'; }).length;
+        var active = state.settingsEngines.filter(function (e) { return e && e.enabled; }).length;
+        var suspended = state.settingsEngines.filter(function (e) { return e && e.status === 'suspended'; }).length;
         document.getElementById('stat-active-engines').textContent = active + ' / ' + state.settingsEngines.length;
-        document.getElementById('stat-suspended-engines').textContent = suspended;
+        document.getElementById('stat-suspended-engines').textContent = String(suspended);
       }
 
-      function loadSettingsDashboard(forceReload) {
+      function loadSettingsDashboard(forceReload, expectedGen) {
         var grid = document.getElementById('settings-engines-grid');
         if (state.settingsEngines.length && !forceReload) {
           renderSettingsEngineCards();
@@ -7478,31 +8201,41 @@ footer.ws-footer {
         settingsLoadController = new AbortController();
         var loadSignal = settingsLoadController.signal;
 
-        grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;"><span class="ui-spinner"></span> エンジン稼働状況を取得中...</div>';
+        grid.innerHTML = '<div class="grid-msg"><span class="ui-spinner"></span> エンジン稼働状況を取得中...</div>';
 
         return fetchJson('/api/settings/engines', { signal: loadSignal })
           .then(function (res) {
-            if (loadSignal.aborted) return false;
-            if (!res.success) throw new Error('Failed to load engines');
-            state.settingsEngines = (res.engines || []).map(function (eng) {
-              eng._origEnabled = !!eng.enabled;
-              return eng;
-            });
-            state.settingsCategories = res.categories || [];
-            if (!safeGetStorage('sxng_pref_safesearch', null) && res.safesearch !== undefined && document.getElementById('pref-safesearch')) {
+            if (loadSignal.aborted || (expectedGen !== undefined && engineSettingsGeneration !== expectedGen)) return false;
+            if (!res || res.success === false) throw new Error((res && res.error) || 'Failed to load engines');
+            state.settingsEngines = (Array.isArray(res.engines) ? res.engines : [])
+              .filter(function (eng) { return eng && typeof eng === 'object'; })
+              .map(function (eng) {
+                eng._origEnabled = !!eng.enabled;
+                eng._origStatus = eng.status || (eng.enabled ? 'online' : 'disabled');
+                return eng;
+              });
+            if (!safeGetStorage('sxng_pref_safesearch', null) && res.safesearch !== undefined && res.safesearch !== null && document.getElementById('pref-safesearch')) {
               setSelectValue('pref-safesearch', String(res.safesearch), '1');
             }
-            if (!safeGetStorage('sxng_pref_autocomplete', null) && res.autocomplete && document.getElementById('pref-autocomplete')) {
-              setSelectValue('pref-autocomplete', String(res.autocomplete), 'duckduckgo');
+            if (!safeGetStorage('sxng_pref_autocomplete', null) && res.autocomplete !== undefined && res.autocomplete !== null && document.getElementById('pref-autocomplete')) {
+              var rawAc = String(res.autocomplete).trim().toLowerCase();
+              setSelectValue('pref-autocomplete', rawAc === '' ? 'off' : rawAc, 'duckduckgo');
             }
 
-            document.getElementById('stat-active-engines').textContent = res.active_engines + ' / ' + res.total_engines;
-            document.getElementById('stat-suspended-engines').textContent = res.suspended_engines;
-            document.getElementById('stat-avg-latency').textContent = res.avg_latency_ms + ' ms';
-            document.getElementById('stat-avg-reliability').textContent = res.avg_reliability + '%';
+            var totalStr = (typeof res.total_engines === 'number' && isFinite(res.total_engines)) ? String(res.total_engines) : '--';
+            var activeStr = (typeof res.active_engines === 'number' && isFinite(res.active_engines)) ? String(res.active_engines) : '--';
+            var suspStr = (typeof res.suspended_engines === 'number' && isFinite(res.suspended_engines)) ? String(res.suspended_engines) : '0';
+            var latStr = (typeof res.avg_latency_ms === 'number' && isFinite(res.avg_latency_ms)) ? (res.avg_latency_ms + ' ms') : '-- ms';
+            var relStr = (typeof res.avg_reliability === 'number' && isFinite(res.avg_reliability)) ? (res.avg_reliability + '%') : '--%';
+            document.getElementById('stat-active-engines').textContent = activeStr + ' / ' + totalStr;
+            document.getElementById('stat-suspended-engines').textContent = suspStr;
+            document.getElementById('stat-avg-latency').textContent = latStr;
+            document.getElementById('stat-avg-reliability').textContent = relStr;
 
             // Render category chips (preserving state.settingsCurrentCat if still present)
-            var catsList = res.categories || [];
+            var catsList = Array.isArray(res.categories)
+              ? res.categories.filter(function (c) { return typeof c === 'string' && c; })
+              : [];
             if (state.settingsCurrentCat && catsList.indexOf(state.settingsCurrentCat) === -1) {
               state.settingsCurrentCat = '';
             }
@@ -7510,11 +8243,13 @@ footer.ws-footer {
             chipsContainer.innerHTML = '';
             var allBtn = document.createElement('button');
             allBtn.type = 'button';
+            allBtn.disabled = engineMutationInFlight;
             var allActive = !state.settingsCurrentCat;
             allBtn.className = 'cat-btn' + (allActive ? ' active' : '');
             allBtn.setAttribute('aria-pressed', allActive ? 'true' : 'false');
-            allBtn.textContent = 'すべて (' + res.total_engines + ')';
+            allBtn.textContent = 'すべて (' + (res.total_engines != null ? res.total_engines : state.settingsEngines.length) + ')';
             allBtn.addEventListener('click', function () {
+              if (engineMutationInFlight) return;
               chipsContainer.querySelectorAll('.cat-btn').forEach(function (b) {
                 b.classList.remove('active');
                 b.setAttribute('aria-pressed', 'false');
@@ -7527,14 +8262,18 @@ footer.ws-footer {
             chipsContainer.appendChild(allBtn);
 
             catsList.forEach(function (cat) {
-              var count = state.settingsEngines.filter(function (e) { return (e.categories || []).indexOf(cat) !== -1; }).length;
+              var count = state.settingsEngines.filter(function (e) {
+                return Array.isArray(e.categories) && e.categories.indexOf(cat) !== -1;
+              }).length;
               var b = document.createElement('button');
               b.type = 'button';
+              b.disabled = engineMutationInFlight;
               var isCatActive = state.settingsCurrentCat === cat;
               b.className = 'cat-btn' + (isCatActive ? ' active' : '');
               b.setAttribute('aria-pressed', isCatActive ? 'true' : 'false');
               b.textContent = cat + ' (' + count + ')';
               b.addEventListener('click', function () {
+                if (engineMutationInFlight) return;
                 chipsContainer.querySelectorAll('.cat-btn').forEach(function (btn) {
                   btn.classList.remove('active');
                   btn.setAttribute('aria-pressed', 'false');
@@ -7548,10 +8287,12 @@ footer.ws-footer {
             });
 
             renderSettingsEngineCards();
+            return true;
           })
           .catch(function (err) {
-            if (loadSignal.aborted) return false;
-            grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;color:var(--danger);">' + icon('alert') + ' エンジン設定の取得に失敗しました: ' + escapeHtml(err) + '</div>';
+            if (loadSignal.aborted || (expectedGen !== undefined && engineSettingsGeneration !== expectedGen)) return false;
+            var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
+            grid.innerHTML = '<div class="grid-msg text-danger">' + icon('alert') + ' エンジン設定の取得に失敗しました: ' + escapeHtml(msg) + '</div>';
             return false;
           });
       }
@@ -7568,8 +8309,8 @@ footer.ws-footer {
           genBtn.classList.remove('active');
           genBtn.setAttribute('aria-selected', 'false');
           genBtn.setAttribute('tabindex', '-1');
-          engSec.style.display = 'block';
-          genSec.style.display = 'none';
+          engSec.hidden = false;
+          genSec.hidden = true;
         } else if (name === 'general') {
           genBtn.classList.add('active');
           genBtn.setAttribute('aria-selected', 'true');
@@ -7577,8 +8318,8 @@ footer.ws-footer {
           engBtn.classList.remove('active');
           engBtn.setAttribute('aria-selected', 'false');
           engBtn.setAttribute('tabindex', '-1');
-          engSec.style.display = 'none';
-          genSec.style.display = 'block';
+          engSec.hidden = true;
+          genSec.hidden = false;
         }
       }
 
@@ -7592,74 +8333,85 @@ footer.ws-footer {
       var subtabBtns = [document.getElementById('subtab-engines-btn'), document.getElementById('subtab-general-btn')].filter(Boolean);
       subtabBtns.forEach(function (btn, idx) {
         btn.addEventListener('keydown', function (e) {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+          var next = null;
+          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = subtabBtns[(idx + 1) % subtabBtns.length];
+          else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = subtabBtns[(idx - 1 + subtabBtns.length) % subtabBtns.length];
+          else if (e.key === 'Home') next = subtabBtns[0];
+          else if (e.key === 'End') next = subtabBtns[subtabBtns.length - 1];
+          if (next) {
             e.preventDefault();
-            var next = subtabBtns[(idx + 1) % subtabBtns.length];
             next.focus();
             selectSettingsSubtab(next.getAttribute('data-subtab'));
-          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-            e.preventDefault();
-            var prev = subtabBtns[(idx - 1 + subtabBtns.length) % subtabBtns.length];
-            prev.focus();
-            selectSettingsSubtab(prev.getAttribute('data-subtab'));
           }
         });
       });
 
       addListener('engine-search-input', 'input', function () {
+        if (engineMutationInFlight) return;
         state.settingsSearch = this.value;
-        renderSettingsEngineCards();
+        if (engineSearchDebounceTimer) clearTimeout(engineSearchDebounceTimer);
+        engineSearchDebounceTimer = setTimeout(function () {
+          engineSearchDebounceTimer = null;
+          renderSettingsEngineCards();
+        }, 120);
       });
 
       addListener('btn-enable-all-cat', 'click', function () {
+        if (engineMutationInFlight) return;
         engineSettingsGeneration += 1;
         var cat = state.settingsCurrentCat;
         state.settingsEngines.forEach(function (e) {
-          if (!cat || (e.categories && e.categories.indexOf(cat) !== -1)) {
+          if (!e || typeof e !== 'object') return;
+          if (!cat || (Array.isArray(e.categories) && e.categories.indexOf(cat) !== -1)) {
             e.enabled = true;
-            e.status = 'online';
+            e.status = effectiveEngineStatus(e);
           }
         });
         updateOverviewStats();
         renderSettingsEngineCards();
-        setUnsavedChanges(true);
+        syncEngineDirtyState();
         showToast('カテゴリー内をすべて有効化しました');
       });
 
       addListener('btn-disable-all-cat', 'click', function () {
+        if (engineMutationInFlight) return;
         engineSettingsGeneration += 1;
         var cat = state.settingsCurrentCat;
         state.settingsEngines.forEach(function (e) {
-          if (!cat || (e.categories && e.categories.indexOf(cat) !== -1)) {
+          if (!e || typeof e !== 'object') return;
+          if (!cat || (Array.isArray(e.categories) && e.categories.indexOf(cat) !== -1)) {
             e.enabled = false;
             e.status = 'disabled';
           }
         });
         updateOverviewStats();
         renderSettingsEngineCards();
-        setUnsavedChanges(true);
+        syncEngineDirtyState();
         showToast('カテゴリー内をすべて無効化しました');
       });
 
       addListener('btn-reset-engines-def', 'click', function () {
+        if (engineMutationInFlight) return;
         engineSettingsGeneration += 1;
         state.settingsEngines.forEach(function (e) {
+          if (!e || typeof e !== 'object') return;
           e.enabled = !!e.default_enabled;
-          e.status = e.enabled ? 'online' : 'disabled';
+          e.status = effectiveEngineStatus(e);
         });
         updateOverviewStats();
         renderSettingsEngineCards();
-        setUnsavedChanges(true);
+        syncEngineDirtyState();
         showToast('デフォルト構成を復元しました');
       });
 
       addListener('btn-save-settings-engines', 'click', function () {
         var saveBtn = document.getElementById('btn-save-settings-engines');
-        if (saveBtn && saveBtn.disabled) return;
+        if (engineMutationInFlight || (saveBtn && saveBtn.disabled)) return;
         var disabled = [];
         var enabled = [];
         var submittedEnabled = {};
         state.settingsEngines.forEach(function (e) {
+          if (!e || typeof e !== 'object') return;
           var isEn = !!e.enabled;
           var defEn = !!e.default_enabled;
           var origEn = (e._origEnabled !== undefined) ? !!e._origEnabled : defEn;
@@ -7689,10 +8441,13 @@ footer.ws-footer {
           body: JSON.stringify({ disabled_engines: disabled, enabled_engines: enabled })
         })
           .then(parseJsonResponse)
-          .then(function () {
+          .then(function (res) {
+            if (!res || res.success === false || res.synced_settings_yml === false) {
+              throw new Error((res && res.error) || 'Failed to persist settings.yml');
+            }
             if (engineSettingsGeneration !== capturedGen) return;
             state.settingsEngines.forEach(function (e) {
-              if (Object.prototype.hasOwnProperty.call(submittedEnabled, e.name)) {
+              if (e && Object.prototype.hasOwnProperty.call(submittedEnabled, e.name)) {
                 e._origEnabled = submittedEnabled[e.name];
               }
             });
@@ -7751,7 +8506,8 @@ footer.ws-footer {
         var tok = document.getElementById('pref-default-tokens') ? document.getElementById('pref-default-tokens').value : '3000';
         var ac = document.getElementById('pref-autocomplete') ? document.getElementById('pref-autocomplete').value : 'duckduckgo';
 
-        if (savePrefsBtn) savePrefsBtn.disabled = true;
+        var capturedPrefsGen = ++generalPrefsGen;
+        setGeneralPrefsControlsDisabled(true);
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -7759,11 +8515,13 @@ footer.ws-footer {
         })
           .then(parseJsonResponse)
           .then(function (res) {
-            if (res && res.synced_settings_yml === false) {
-              throw new Error(res.error || 'Failed to persist preferences');
+            if (!res || res.success === false || res.synced_settings_yml === false) {
+              throw new Error((res && res.error) || 'Failed to persist preferences');
             }
+            if (generalPrefsGen !== capturedPrefsGen) return;
           })
           .then(function () {
+            if (generalPrefsGen !== capturedPrefsGen) return;
             var ok = safeSetStorage('sxng_pref_mode', mode)
               & safeSetStorage('sxng_pref_safesearch', ss)
               & safeSetStorage('sxng_pref_count', count)
@@ -7778,17 +8536,21 @@ footer.ws-footer {
             }
           })
           .catch(function (err) {
+            if (generalPrefsGen !== capturedPrefsGen) return;
             showToast('一般設定の保存に失敗しました' + (err && err.message ? ': ' + err.message : ''), true);
           })
           .finally(function () {
-            if (savePrefsBtn) savePrefsBtn.disabled = false;
+            if (generalPrefsGen === capturedPrefsGen) {
+              setGeneralPrefsControlsDisabled(false);
+            }
           });
       });
 
       addListener('btn-reset-general-prefs', 'click', function () {
         var resetPrefsBtn = document.getElementById('btn-reset-general-prefs');
         if (resetPrefsBtn && resetPrefsBtn.disabled) return;
-        if (resetPrefsBtn) resetPrefsBtn.disabled = true;
+        var capturedPrefsGen = ++generalPrefsGen;
+        setGeneralPrefsControlsDisabled(true);
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -7796,28 +8558,34 @@ footer.ws-footer {
         })
           .then(parseJsonResponse)
           .then(function (res) {
+            if (!res || res.success === false || res.synced_settings_yml === false) {
+              throw new Error((res && res.error) || 'Failed to reset preferences');
+            }
+            if (generalPrefsGen !== capturedPrefsGen) return;
             var defSs = (res && res.safesearch != null) ? String(res.safesearch) : '1';
-            var defAc = (res && res.autocomplete) ? String(res.autocomplete) : 'duckduckgo';
+            var defAc = (res && res.autocomplete !== undefined && res.autocomplete !== null) ? String(res.autocomplete).trim().toLowerCase() : 'duckduckgo';
+            if (defAc === '') defAc = 'off';
             if (document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = 'deep';
             if (document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = defSs;
             applySearchPreferenceControls('10', '3000');
             if (document.getElementById('pref-autocomplete')) {
               setSelectValue('pref-autocomplete', defAc, 'duckduckgo');
             }
-            try {
-              localStorage.removeItem('sxng_pref_mode');
-              localStorage.removeItem('sxng_pref_safesearch');
-              localStorage.removeItem('sxng_pref_count');
-              localStorage.removeItem('sxng_pref_tokens');
-              localStorage.removeItem('sxng_pref_autocomplete');
-            } catch (e) {}
+            safeRemoveStorage('sxng_pref_mode');
+            safeRemoveStorage('sxng_pref_safesearch');
+            safeRemoveStorage('sxng_pref_count');
+            safeRemoveStorage('sxng_pref_tokens');
+            safeRemoveStorage('sxng_pref_autocomplete');
             showToast('初期設定を復元しました');
           })
           .catch(function () {
+            if (generalPrefsGen !== capturedPrefsGen) return;
             showToast('初期設定の復元に失敗しました', true);
           })
           .finally(function () {
-            if (resetPrefsBtn) resetPrefsBtn.disabled = false;
+            if (generalPrefsGen === capturedPrefsGen) {
+              setGeneralPrefsControlsDisabled(false);
+            }
           });
       });
 
@@ -7837,7 +8605,10 @@ footer.ws-footer {
         fetchJson('/api/ai_info', { signal: hubSignal })
           .then(function (info) {
             if (hubSignal.aborted) return;
-            var snippets = (info && info.snippets) ? info.snippets : {};
+            if (!info || typeof info !== 'object' || !info.snippets || typeof info.snippets !== 'object' || !Object.keys(info.snippets).length) {
+              throw new Error('Invalid AI info response');
+            }
+            var snippets = info.snippets;
             container.dataset.loaded = '1';
             container.innerHTML = '';
             var items = [
@@ -7914,7 +8685,8 @@ footer.ws-footer {
           })
           .catch(function (err) {
             if (hubSignal.aborted) return;
-            container.innerHTML = '<div class="empty-state"><p style="color:var(--danger);">' + icon('alert') + ' エラー: ' + escapeHtml(err) + '</p></div>';
+            var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
+            container.innerHTML = '<div class="empty-state"><p class="text-danger">' + icon('alert') + ' エラー: ' + escapeHtml(msg) + '</p></div>';
           });
       }
 
@@ -7951,15 +8723,32 @@ footer.ws-footer {
       /* -------------------------------------------------------------
        * Keyboard Navigation & Global Shortcuts (j/k, c, s, Alt+1..4)
        * ------------------------------------------------------------- */
+      function updateShortcutsToggleUi() {
+        var btn = document.getElementById('shortcuts-toggle-btn');
+        if (!btn) return;
+        btn.setAttribute('aria-pressed', shortcutsEnabled ? 'true' : 'false');
+        btn.textContent = shortcutsEnabled ? 'ショートカット: ON' : 'ショートカット: OFF';
+      }
+      shortcutsEnabled = safeGetStorage('sxng_pref_shortcuts', 'on') !== 'off';
+      updateShortcutsToggleUi();
+      addListener('shortcuts-toggle-btn', 'click', function () {
+        shortcutsEnabled = !shortcutsEnabled;
+        safeSetStorage('sxng_pref_shortcuts', shortcutsEnabled ? 'on' : 'off');
+        updateShortcutsToggleUi();
+        showToast(shortcutsEnabled ? 'ショートカット (j/k/c/s) を有効にしました' : 'ショートカット (j/k/c/s) を無効にしました');
+      });
+
       document.addEventListener('keydown', function (e) {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape') {
           closeSuggest();
+          cancelInlineRequests();
           var toast = document.getElementById('toast-notice');
           if (toast && toast.classList.contains('show')) {
             toast.classList.remove('show');
           }
           document.querySelectorAll('.inline-scrape-drawer').forEach(function (d) {
-            d.style.display = 'none';
+            d.hidden = true;
           });
           document.querySelectorAll('button[aria-expanded="true"]').forEach(function (b) {
             b.setAttribute('aria-expanded', 'false');
@@ -7992,8 +8781,8 @@ footer.ws-footer {
 
         if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-        // Power user j/k card navigation when not editing
-        if (!isEditing && (state.mode === 'deep' || state.mode === 'classic')) {
+        // Power user j/k card navigation when not editing and single-key shortcuts are enabled
+        if (shortcutsEnabled && !isEditing && (state.mode === 'deep' || state.mode === 'classic')) {
           var containerId = (state.mode === 'deep') ? 'results-container' : 'classic-results-container';
           var cards = Array.prototype.slice.call(document.querySelectorAll('#' + containerId + ' article'));
           if (!cards.length) return;
@@ -8068,11 +8857,12 @@ footer.ws-footer {
       if (initTokens) {
         setSelectValue('opt-tokens', initTokens);
       }
+      var initTokEl = document.getElementById('opt-tokens');
+      state.maxTokens = initTokEl ? (parseInt(initTokEl.value, 10) || 3000) : 3000;
       if (initDepth) {
         setSelectValue('opt-depth', initDepth, 'advanced');
       }
       if (initTimeRange && ['day', 'week', 'month', 'year'].indexOf(initTimeRange) !== -1) {
-        state.classicTimeRange = initTimeRange;
         setSelectValue('classic-time-range', initTimeRange, '');
       }
       if (initCat) {
@@ -8098,14 +8888,15 @@ footer.ws-footer {
       } else if (effectiveInitMode && ['deep', 'classic', 'agent', 'settings'].indexOf(effectiveInitMode) !== -1) {
         setMode(effectiveInitMode, true);
       }
-      if (initQ) {
+      updateContextView();
+      if (initQ && initQ.trim()) {
         document.getElementById('q').value = initQ;
         syncInputOptionsVisibility();
         if (state.mode === 'deep' || state.mode === 'classic') {
           suppressUrlSync = true;
           try {
             if (state.mode === 'classic' && initPage > 1) {
-              runClassicSearch(initQ, initPage);
+              runClassicSearch(initQ.trim(), initPage);
             } else {
               executeCurrentAction();
             }
@@ -8191,13 +8982,31 @@ def _get_rate_capacity() -> float:
         return _RATE_CAPACITY
 
 
+_MIN_RATE_REFILL_PER_SEC: float = 1e-4
+
+
 def _get_rate_refill() -> float:
     """Get active rate limit refill rate in tokens/sec (env SEARXNG_RATE_REFILL overrides default)."""
     try:
         val = float(os.environ.get("SEARXNG_RATE_REFILL", _RATE_REFILL_PER_SEC))
-        return val if math.isfinite(val) and val > 0 else _RATE_REFILL_PER_SEC
+        if math.isfinite(val) and val > 0:
+            return max(_MIN_RATE_REFILL_PER_SEC, val)
+        return _RATE_REFILL_PER_SEC
     except ValueError, TypeError:
         return _RATE_REFILL_PER_SEC
+
+
+def _inject_csp_nonce(html: str, nonce: str) -> str:
+    """Inject a per-request CSP nonce onto the single <style> and <script> tags of workspace HTML."""
+    head_end = html.find("</head>")
+    style_idx = html.find("<style>")
+    if head_end != -1 and 0 <= style_idx < head_end:
+        html = html[:style_idx] + f'<style nonce="{nonce}">' + html[style_idx + len("<style>") :]
+    script_marker = "<script>"
+    script_idx = html.rfind(script_marker)
+    if script_idx != -1:
+        html = html[:script_idx] + f'<script nonce="{nonce}">' + html[script_idx + len(script_marker) :]
+    return html
 
 
 def _is_rate_limiting_enabled() -> bool:
@@ -8253,7 +9062,12 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     if app.config.get("MAX_CONTENT_LENGTH") is None:
         app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
-    from flask import Response, jsonify, redirect, request
+    from flask import Response, g, jsonify, redirect, request
+
+    def _workspace_html_response() -> Response:
+        nonce = secrets.token_urlsafe(16)
+        g._sxng_csp_nonce = nonce
+        return Response(_inject_csp_nonce(AI_WORKSPACE_HTML, nonce), mimetype="text/html")
 
     orig_search: Callable[..., Any] | None = app.view_functions.get("search")
     orig_preferences: Callable[..., Any] | None = app.view_functions.get("preferences")
@@ -8277,11 +9091,26 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         else:
             cookie_ac = ""
 
-        effective_backend = req_backend or cookie_ac
+        # Read server-configured autocomplete setting before calling upstream/fallbacks.
+        has_cfg_ac = False
+        cfg_ac = ""
+        if webapp_mod is not None:
+            w_searx = getattr(webapp_mod, "searx", None)
+            w_settings = getattr(w_searx, "settings", None) if w_searx else getattr(webapp_mod, "settings", None)
+            if isinstance(w_settings, dict):
+                search_cfg = w_settings.get("search") or {}
+                if isinstance(search_cfg, dict) and "autocomplete" in search_cfg:
+                    has_cfg_ac = True
+                    cfg_ac = str(search_cfg.get("autocomplete") or "").strip().lower()
+
+        if has_cfg_ac and cfg_ac in ("", "off", "none", "0", "false") and not req_backend and not cookie_ac:
+            return Response("[]", mimetype="application/json")
+
+        explicit_backend = req_backend or (cookie_ac if cookie_ac not in ("off", "none", "0", "false") else "")
         results: list[str] = []
         # Skip orig_autocompleter when caller explicitly requested a backend override.
         if orig_autocompleter is not None and not req_backend:
-            with contextlib.suppress(Exception):
+            try:
                 upstream_resp = orig_autocompleter()
                 if isinstance(upstream_resp, tuple) and upstream_resp:
                     upstream_resp = upstream_resp[0]
@@ -8293,27 +9122,22 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                             results = [x for x in parsed[1] if isinstance(x, str) and x.strip()]
                         else:
                             results = [x for x in parsed if isinstance(x, str) and x.strip() and x != "[object Object]"]
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("upstream autocompleter failed: %s", exc)
 
         if not results:
-            with contextlib.suppress(Exception):
+            try:
                 sxng_ac = importlib.import_module("searx.autocomplete")
-
-                cfg_ac = ""
-                if webapp_mod is not None:
-                    w_searx = getattr(webapp_mod, "searx", None)
-                    w_settings = (
-                        getattr(w_searx, "settings", None) if w_searx else getattr(webapp_mod, "settings", None)
-                    )
-                    if isinstance(w_settings, dict):
-                        cfg_ac = str((w_settings.get("search") or {}).get("autocomplete") or "").strip().lower()
-
                 backends_dict = getattr(sxng_ac, "backends", {})
-                candidate_pref = effective_backend or cfg_ac
-                preferred = candidate_pref if candidate_pref and candidate_pref in backends_dict else "duckduckgo"
-                fallback_backends = [preferred]
-                for fb in ("duckduckgo", "brave"):
-                    if fb not in fallback_backends and fb in backends_dict:
-                        fallback_backends.append(fb)
+                if explicit_backend:
+                    # Do not leak queries to unrelated fallback backends when user explicitly chose one.
+                    fallback_backends = [explicit_backend] if explicit_backend in backends_dict else []
+                else:
+                    preferred = cfg_ac if cfg_ac and cfg_ac in backends_dict else "duckduckgo"
+                    fallback_backends = [preferred] if preferred in backends_dict else []
+                    for fb in ("duckduckgo", "brave"):
+                        if fb not in fallback_backends and fb in backends_dict:
+                            fallback_backends.append(fb)
 
                 raw_locale = (
                     request.args.get("locale") or request.args.get("lang") or request.cookies.get("language") or ""
@@ -8330,7 +9154,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                 ac_locale = ac_locale or "all"
 
                 for backend in fallback_backends:
-                    with contextlib.suppress(Exception):
+                    try:
                         cand = sxng_ac.search_autocomplete(backend, q, ac_locale)
                         if cand and isinstance(cand, list):
                             clean_cand = [
@@ -8339,6 +9163,10 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                             if clean_cand:
                                 results = clean_cand
                                 break
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("autocomplete backend %s failed: %s", backend, exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("autocomplete fallback module error: %s", exc)
 
         is_ajax = (
             request.headers.get("X-Requested-With") == "XMLHttpRequest"
@@ -8412,6 +9240,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     _PROTECTED_GET_PATHS = frozenset(
         {
             "/clear_cookies",
+            "/autocompleter",
             "/mcp",
             "/scrape",
             "/deep_search",
@@ -8476,8 +9305,8 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             return False
         if req_name in _LOOPBACK_HOST_NAMES:
             return True
-        # Honor the configured public base URL (reverse-proxy deployments)
-        base_host, base_port, _ = _configured_base_origin()
+        # Honor the configured public base URL (reverse-proxy TLS termination allowed)
+        base_host, base_port, _base_scheme = _configured_base_origin()
         if base_host and req_name == base_host:
             return not (base_port is not None and req_port is not None and req_port != base_port)
         bind_addr = (os.environ.get("SEARXNG_BIND_ADDRESS") or "").strip().lower().strip("[]")
@@ -8519,10 +9348,16 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                 allowed_ports.add(cfg_port)
             return o_port in allowed_ports
 
-        # Non-loopback deployment: strictly require matching host & port (never accept loopback Origins)
-        base_host, base_port, _ = _configured_base_origin()
+        # Non-loopback deployment: strictly require matching host, scheme, & port
+        # (never accept loopback Origins or scheme downgrades against SEARXNG_BASE_URL).
+        base_host, base_port, base_scheme = _configured_base_origin()
         host_ok = o_name == req_name or (base_host != "" and o_name == base_host)
         if not host_ok:
+            return False
+        if base_host and base_scheme in ("http", "https") and o_name == base_host:
+            if scheme != base_scheme:
+                return False
+        elif request.scheme in ("http", "https") and scheme != request.scheme:
             return False
         target_port = req_port if req_port is not None else base_port
         if target_port is not None:
@@ -8546,7 +9381,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         norm_path = request.path.rstrip("/") or "/"
         is_search_api = _is_search_api_request()
         is_api_or_tool = norm_path.startswith(_PROTECTED_PREFIXES) or norm_path in _PROTECTED_EXACT or is_search_api
-        is_mutating = request.method in ("POST", "PUT", "DELETE") and (
+        is_mutating = request.method in ("POST", "PUT", "DELETE", "PATCH") and (
             norm_path in _STATE_CHANGING_PATHS or is_api_or_tool
         )
         is_clear_cookies_get = request.method in ("GET", "HEAD") and norm_path == "/clear_cookies"
@@ -8598,7 +9433,8 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             client_id = _rate_limit_client_id()
             if not _rate_limit_check(client_id):
                 refill_rate = _get_rate_refill()
-                retry_after = max(1, round(1.0 / refill_rate)) if refill_rate > 0 else 2
+                raw_retry = (1.0 / refill_rate) if (math.isfinite(refill_rate) and refill_rate > 0) else 2.0
+                retry_after = max(1, min(3600, round(raw_retry))) if math.isfinite(raw_retry) else 3600
                 resp = jsonify({"error": "Rate limit exceeded", "retry_after": retry_after})
                 resp.status_code = 429
                 resp.headers["Retry-After"] = str(retry_after)
@@ -8612,12 +9448,16 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         if request.method in ("GET", "HEAD"):
             # 1. Root / -> immediately serve AI-First Studio
             if path == "/":
-                return Response(AI_WORKSPACE_HTML, mimetype="text/html")
+                return _workspace_html_response()
             # 2. Browser /search -> 302 redirect to /?q=... unless data format requested
             if path == "/search":
                 out_fmt = (request.args.get("format") or "").strip().lower()
                 accept = request.headers.get("Accept") or ""
-                if not out_fmt and "application/json" not in accept and "text/json" not in accept:
+                if (
+                    (not out_fmt or out_fmt == "html")
+                    and "application/json" not in accept
+                    and "text/json" not in accept
+                ):
                     params = request.args.to_dict(flat=False)
                     qs = urllib.parse.urlencode(params, doseq=True)
                     return redirect(f"/?{qs}" if qs else "/", code=302)
@@ -8641,12 +9481,20 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         headers.setdefault("X-Content-Type-Options", "nosniff")
         headers.setdefault("X-Frame-Options", "DENY")
         headers.setdefault("Referrer-Policy", "no-referrer")
-        headers.setdefault(
-            "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: https: http:; connect-src 'self'; font-src 'self' data:; "
-            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-        )
+        nonce = getattr(g, "_sxng_csp_nonce", None)
+        if nonce and (getattr(response, "mimetype", "") or "").lower() == "text/html":
+            csp = (
+                f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'nonce-{nonce}'; "
+                "img-src 'self' data: https: http:; connect-src 'self'; font-src 'self' data:; "
+                "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+            )
+        else:
+            csp = (
+                "default-src 'self'; script-src 'self'; style-src 'self'; "
+                "img-src 'self' data: https: http:; connect-src 'self'; font-src 'self' data:; "
+                "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+            )
+        headers.setdefault("Content-Security-Policy", csp)
         return response
 
     @app.errorhandler(413)
@@ -8679,14 +9527,12 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                     arg_items.append((k, v))
             qs = urllib.parse.urlencode(arg_items, doseq=True)
             return redirect(f"/search?{qs}" if qs else "/search", code=308)
-        return Response(AI_WORKSPACE_HTML, mimetype="text/html")
+        return _workspace_html_response()
 
     def unified_search_view() -> Any:
         out_fmt = (request.values.get("format") or "").strip().lower()
         accept = request.headers.get("Accept") or ""
-        if (
-            out_fmt in ("json", "json_lite", "csv", "rss") or "application/json" in accept or "text/json" in accept
-        ) and orig_search:
+        if ((out_fmt and out_fmt != "html") or "application/json" in accept or "text/json" in accept) and orig_search:
             return orig_search()
         params = request.values.to_dict(flat=False)
         qs = urllib.parse.urlencode(params, doseq=True)
@@ -8713,7 +9559,12 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     @app.route("/next", methods=["GET"])
     def ai_workspace() -> Any:
         """Render the lightweight AI Search & Context Studio."""
-        return Response(AI_WORKSPACE_HTML, mimetype="text/html")
+        return _workspace_html_response()
+
+    @app.route("/favicon.ico", methods=["GET"])
+    def favicon_ico() -> Any:
+        """Avoid 404 noise for browsers probing /favicon.ico directly."""
+        return Response("", status=204, headers={"Cache-Control": "public, max-age=86400"})
 
     @app.route("/ai/embed.css", methods=["GET"])
     def ai_embed_css() -> Any:
@@ -8776,7 +9627,12 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             if not data.get("success", False):
                 err_status = 400 if data.get("error_code") in ("unknown_engine", "invalid_request") else 500
                 return jsonify(data), err_status
-            if payload.get("enabled_engines") is not None or payload.get("disabled_engines") is not None:
+            if (
+                payload.get("enabled_engines") is not None
+                or payload.get("disabled_engines") is not None
+                or "safesearch" in payload
+                or payload.get("reset_preferences") is True
+            ):
                 srv_cache = _active_server_cache()
                 if srv_cache is not None:
                     srv_cache.invalidate_search()
@@ -8796,15 +9652,17 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             return json_err
 
         url = _first_present(request.values.get("url"), payload.get("url")) or ""
-        query = (
-            _first_present(
-                request.values.get("q"),
-                request.values.get("query"),
-                payload.get("q"),
-                payload.get("query"),
-            )
-            or ""
+        raw_q_arg = _first_present(
+            request.values.get("q"),
+            request.values.get("query"),
+            payload.get("q"),
+            payload.get("query"),
         )
+        if raw_q_arg is not None and not isinstance(raw_q_arg, str):
+            return jsonify(
+                {"error": "query must be a string", "error_code": "invalid_request", "url": url, "content": ""}
+            ), 400
+        query = raw_q_arg or ""
         max_len = _parse_int(
             _first_present(request.values.get("max_length"), payload.get("max_length")), 8000, 500, 50000
         )
@@ -8815,7 +9673,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
         res = execute_scrape_analyze(
             url=url,
-            query=str(query) if query else "",
+            query=query,
             max_length=max_len,
             webapp_mod=webapp_mod,
             timeout=timeout,
@@ -8931,15 +9789,14 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             payload.get("max_length"),
         )
         max_scrape_length = _parse_int(raw_scrape_len, 8000, 500, 50000)
-        categories = _parse_csv_param(
-            _first_present(
-                request.values.get("categories"),
-                request.values.get("category"),
-                payload.get("categories"),
-                payload.get("category"),
-            )
+        cat_vals = [*request.values.getlist("categories"), *request.values.getlist("category")]
+        categories = (
+            _parse_csv_param_list(cat_vals)
+            if cat_vals
+            else _parse_csv_param(_first_present(payload.get("categories"), payload.get("category")))
         )
-        engines = _parse_csv_param(_first_present(request.values.get("engines"), payload.get("engines")))
+        eng_vals = request.values.getlist("engines")
+        engines = _parse_csv_param_list(eng_vals) if eng_vals else _parse_csv_param(payload.get("engines"))
         time_range = _parse_csv_param(_first_present(request.values.get("time_range"), payload.get("time_range")))
         raw_timeout = _first_present(request.values.get("timeout"), payload.get("timeout"))
         timeout = _parse_float(raw_timeout, 15.0, 1.0, 60.0) if raw_timeout is not None else None
@@ -8957,7 +9814,26 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         inc_domains = _extract_domain_param(payload, "include_domains", "site")
         exc_domains = _extract_domain_param(payload, "exclude_domains", "exclude_site")
 
-        if out_fmt in ("json_ai", "evidence_json", "ai") or mode in ("balanced", "retrieval") or depth == "balanced":
+        is_retrieval_fmt = out_fmt in ("json_ai", "evidence_json", "ai")
+        has_explicit_depth = (
+            _first_present(
+                request.values.get("depth"),
+                request.values.get("search_depth"),
+                payload.get("search_depth"),
+                payload.get("depth"),
+            )
+            is not None
+        )
+        if mode == "fast" and depth == "balanced":
+            return jsonify(
+                {"error": "Conflicting parameters: mode='fast' cannot be combined with depth='balanced'"}
+            ), 400
+        if mode == "classic" and (is_retrieval_fmt or (has_explicit_depth and depth == "balanced")):
+            return jsonify(
+                {"error": "Conflicting parameters: mode='classic' cannot be combined with retrieval format/depth"}
+            ), 400
+
+        if is_retrieval_fmt or mode in ("balanced", "retrieval") or depth == "balanced":
             unsupported = [
                 name
                 for name, raw in (
@@ -9066,8 +9942,10 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             payload.get("pageno"),
         )
         pageno = _parse_int(raw_page, 1, 1, 100)
-        categories = _parse_csv_param(_first_present(request.values.get("categories"), payload.get("categories")))
-        engines = _parse_csv_param(_first_present(request.values.get("engines"), payload.get("engines")))
+        cat_vals = request.values.getlist("categories")
+        categories = _parse_csv_param_list(cat_vals) if cat_vals else _parse_csv_param(payload.get("categories"))
+        eng_vals = request.values.getlist("engines")
+        engines = _parse_csv_param_list(eng_vals) if eng_vals else _parse_csv_param(payload.get("engines"))
         time_range = _parse_csv_param(_first_present(request.values.get("time_range"), payload.get("time_range")))
         raw_timeout = _first_present(request.values.get("timeout"), payload.get("timeout"))
         timeout = _parse_float(raw_timeout, 15.0, 1.0, 60.0) if raw_timeout is not None else None
@@ -9097,9 +9975,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         raw_end = _first_present(request.values.get("end_date"), payload.get("end_date"))
         end_date = raw_end.strip() if isinstance(raw_end, str) and raw_end.strip() else None
         raw_max_tokens = _first_present(request.values.get("max_tokens"), payload.get("max_tokens"))
-        max_tokens = _parse_int(raw_max_tokens, 0, 500, 20000) if raw_max_tokens is not None else None
+        max_tokens = _parse_optional_int(raw_max_tokens, 500, 20000)
         raw_chunks = _first_present(request.values.get("chunks_per_source"), payload.get("chunks_per_source"))
-        chunks_per_source = _parse_int(raw_chunks, 0, 1, 8) if raw_chunks is not None else None
+        chunks_per_source = _parse_optional_int(raw_chunks, 1, 8)
         inc_raw = _parse_bool(
             _first_present(request.values.get("include_raw_content"), payload.get("include_raw_content")), False
         )
@@ -9345,9 +10223,17 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             payload, err_resp = _json_payload_or_values()
             if err_resp is not None:
                 return err_resp
-            if str(payload.get("action") or "").strip().lower() == "clear":
+            action = str(payload.get("action") or "").strip().lower()
+            if action == "clear":
                 cleared = srv_cache.clear()
                 return jsonify({"success": True, **cleared, "stats": srv_cache.stats()}), 200
+            return jsonify(
+                {
+                    "success": False,
+                    "error": "Unsupported action; expected 'clear'",
+                    "error_code": "invalid_request",
+                }
+            ), 400
         return jsonify({"success": True, "stats": srv_cache.stats()}), 200
 
     @app.route("/mcp", methods=["POST", "GET"])

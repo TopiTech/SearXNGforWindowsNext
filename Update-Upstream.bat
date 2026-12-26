@@ -3,7 +3,9 @@ setlocal EnableExtensions
 
 REM Usage:
 REM   Update-Upstream.bat
-REM   Update-Upstream.bat 74f1ca2
+REM   Update-Upstream.bat master
+REM   Update-Upstream.bat <full-40-char-commit-sha>
+REM Note: Shallow fetch (--depth 1) may reject abbreviated SHAs on GitHub.
 
 cd /d "%~dp0"
 set "SYNC_SCRIPT=%~dp0tools\sync-upstream.ps1"

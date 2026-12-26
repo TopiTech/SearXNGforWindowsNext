@@ -39,7 +39,7 @@ def _encode_idna_host(host: str) -> str:
         try:
             return clean.encode("idna").decode("ascii").lower()
         except UnicodeError, ValueError:
-            return clean
+            return ""
 
 
 def _normalize_domain_token(raw: str) -> str:
@@ -163,17 +163,25 @@ class URLNormalizer:
         _userinfo, _at_sep, hostport = raw.rpartition("@")
         h = hostport.strip()
         if not h:
-            return raw
+            return ""
 
         # Handle bracketed IPv6 host like [::1]:8080
         port_suffix = ""
         if h.startswith("["):
             bracket_end = h.find("]")
             if bracket_end != -1:
-                ip6_part = h[: bracket_end + 1]
+                ip6_inner = h[1:bracket_end]
+                ip6_part = h[: bracket_end + 1].lower()
+                if "%" not in ip6_inner:
+                    try:
+                        ip6_part = f"[{ipaddress.IPv6Address(ip6_inner).compressed}]"
+                    except ValueError:
+                        pass
                 port_part = h[bracket_end + 1 :]
                 if port_part:
-                    if port_part.startswith(":"):
+                    if port_part == ":":
+                        port_suffix = ""
+                    elif port_part.startswith(":"):
                         port_str = port_part[1:]
                         if port_str.isascii() and port_str.isdigit():
                             try:
@@ -186,14 +194,15 @@ class URLNormalizer:
                             port_suffix = port_part
                     else:
                         port_suffix = port_part
-                norm_hostport = f"{ip6_part.lower()}{port_suffix}"
-                return norm_hostport
+                return f"{ip6_part}{port_suffix}"
 
         # Standard IPv4 or hostname with optional port
         if h.count(":") == 1:
             parts = h.split(":", 1)
             h_part = parts[0]
-            if parts[1].isascii() and parts[1].isdigit():
+            if parts[1] == "":
+                port_suffix = ""
+            elif parts[1].isascii() and parts[1].isdigit():
                 try:
                     p = int(parts[1])
                     if p != cls.DEFAULT_PORTS.get(scheme.lower()):
@@ -206,9 +215,46 @@ class URLNormalizer:
             h_part = h
 
         h_clean = _encode_idna_host(h_part)
+        if h_part and not h_clean:
+            return ""
 
-        norm_hostport = f"{h_clean}{port_suffix}"
-        return norm_hostport
+        return f"{h_clean}{port_suffix}"
+
+    @staticmethod
+    def _collapse_dot_segments(path: str) -> str:
+        """Collapse RFC 3986 dot segments while preserving embedded URL scheme separators."""
+        if "/./" not in path and "/../" not in path and not path.endswith(("/.", "/..")):
+            return path
+        out: list[str] = []
+        for seg in path.split("/"):
+            if seg == ".":
+                continue
+            if seg == "..":
+                if (
+                    len(out) > 1
+                    and not (out[-1] == "" and len(out) >= 2 and out[-2].endswith(":"))
+                    and not out[-1].endswith(":")
+                ):
+                    out.pop()
+                continue
+            out.append(seg)
+        collapsed = "/".join(out)
+        if path.endswith(("/.", "/..")) and not collapsed.endswith("/"):
+            collapsed += "/"
+        return collapsed or "/"
+
+    @staticmethod
+    def _parse_query_bytes(query: str) -> list[tuple[bytes, bytes]]:
+        """Parse query parameters preserving arbitrary raw byte sequences (lossless for non-UTF-8)."""
+        pairs: list[tuple[bytes, bytes]] = []
+        for chunk in query.split("&"):
+            if not chunk:
+                continue
+            k_raw, _eq, v_raw = chunk.partition("=")
+            k_bytes = urllib.parse.unquote_to_bytes(k_raw.replace("+", " "))
+            v_bytes = urllib.parse.unquote_to_bytes(v_raw.replace("+", " "))
+            pairs.append((k_bytes, v_bytes))
+        return pairs
 
     @classmethod
     def normalize_url(
@@ -237,9 +283,8 @@ class URLNormalizer:
         if not raw:
             return ""
 
-        # Remove ASCII control characters
-        raw = _CONTROL_CHARS_PATTERN.sub("", raw)
-        if not raw:
+        # Reject ASCII control characters remaining after stripping outer whitespace
+        if _CONTROL_CHARS_PATTERN.search(raw):
             return ""
 
         try:
@@ -250,46 +295,57 @@ class URLNormalizer:
         if not parsed.scheme and not parsed.netloc:
             return raw
 
+        # Reject protocol-relative URLs (e.g. //evil.com) and dangerous script/data schemes
+        if not parsed.scheme and parsed.netloc:
+            return ""
+
+        scheme = parsed.scheme.lower()
+        if scheme in ("javascript", "vbscript", "data"):
+            return ""
+
         # URLs carrying userinfo are rejected by the SSRF validator; never
         # canonicalise or emit embedded credentials in citations/dedup keys.
         if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
             return ""
 
-        parsed_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True) if parsed.query else {}
+        raw_query_pairs = cls._parse_query_bytes(parsed.query) if parsed.query else []
+        parsed_params: dict[str, list[str]] = {}
+        for kb, vb in raw_query_pairs:
+            parsed_params.setdefault(kb.decode("latin-1"), []).append(vb.decode("latin-1"))
 
         # Signed URLs (S3/GCS/Azure SAS, ...) are opaque: the signature covers the
         # exact path and query encoding, so any canonicalisation (trailing-slash
         # removal, percent-encoding changes, parameter sorting, scheme casing)
-        # invalidates it. Preserve the original string and only honour the
-        # fragment preference.
-        if parsed_params and cls.is_signed_url(parsed_params):
+        # invalidates it. Only apply verbatim passthrough for http/https.
+        if scheme in ("http", "https") and parsed_params and cls.is_signed_url(parsed_params):
             if remove_fragment:
                 return raw.split("#", 1)[0]
             return raw
 
-        scheme = (parsed.scheme or "http").lower()
         netloc = cls.normalize_host(parsed.netloc, scheme)
+        if parsed.netloc and not netloc:
+            return ""
 
         # Normalize path (preserve embedded URL scheme separators like web.archive.org/.../https://...)
         raw_path = parsed.path or "/"
         path = re.sub(r"(?<!:)/{2,}", "/", raw_path)
+        path = cls._collapse_dot_segments(path)
         path = cls.normalize_percent_encoding(path)
 
         # Remove trailing slash unless it is root '/' or indicates a directory
         if len(path) > 1 and path.endswith("/"):
             path = path.rstrip("/")
 
-        cleaned_params: list[tuple[str, str]] = []
-        for k, val_list in parsed_params.items():
-            if strip_tracking and k.strip().lower() in cls.TRACKING_PARAMS:
+        cleaned_params: list[tuple[bytes, bytes]] = []
+        for kb, vb in raw_query_pairs:
+            if strip_tracking and kb.decode("latin-1").strip().lower() in cls.TRACKING_PARAMS:
                 continue
-            for v in val_list:
-                cleaned_params.append((k, v))
+            cleaned_params.append((kb, vb))
 
         if sort_params:
             cleaned_params.sort(key=lambda x: (x[0], x[1]))
 
-        new_query = urllib.parse.urlencode(cleaned_params, doseq=True)
+        new_query = urllib.parse.urlencode(cleaned_params)
         new_query = cls.normalize_percent_encoding(new_query)
 
         fragment = "" if remove_fragment else (parsed.fragment or "")
@@ -328,7 +384,7 @@ class URLNormalizer:
             if not url or not isinstance(url, str):
                 return ""
             raw = url.strip()
-            if not raw:
+            if not raw or _CONTROL_CHARS_PATTERN.search(raw):
                 return ""
             raw = raw.translate(_HOST_DOT_TRANSLATION)
             if "://" not in raw and not raw.startswith("//"):
@@ -337,7 +393,7 @@ class URLNormalizer:
                     raw = f"http://{raw}"
             parsed = urllib.parse.urlsplit(raw)
             host = (parsed.hostname or "").strip().strip("[]").strip(".")
-            if not host or any(c.isspace() for c in host):
+            if not host or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in host):
                 return ""
             netloc = _encode_idna_host(host).strip(".")
             return netloc.removeprefix("www.").strip(".")
@@ -345,22 +401,43 @@ class URLNormalizer:
             return ""
 
 
+_MAX_CACHE_URL_LEN = 4096
+
+
 @functools.lru_cache(maxsize=2048)
-def normalize_url(url: str, strip_tracking: bool = True) -> str:
-    """Convenience wrapper for URL normalizer."""
+def _normalize_url_cached(url: str, strip_tracking: bool = True) -> str:
     return URLNormalizer.normalize_url(url, strip_tracking=strip_tracking)
 
 
+def normalize_url(url: str, strip_tracking: bool = True) -> str:
+    """Convenience wrapper for URL normalizer."""
+    if isinstance(url, str) and len(url) > _MAX_CACHE_URL_LEN:
+        return URLNormalizer.normalize_url(url, strip_tracking=strip_tracking)
+    return _normalize_url_cached(url, strip_tracking=strip_tracking)
+
+
 @functools.lru_cache(maxsize=2048)
-def get_dedup_key(url: str) -> str:
-    """Convenience wrapper for dedup key extraction."""
+def _get_dedup_key_cached(url: str) -> str:
     return URLNormalizer.get_dedup_key(url)
 
 
+def get_dedup_key(url: str) -> str:
+    """Convenience wrapper for dedup key extraction."""
+    if isinstance(url, str) and len(url) > _MAX_CACHE_URL_LEN:
+        return URLNormalizer.get_dedup_key(url)
+    return _get_dedup_key_cached(url)
+
+
 @functools.lru_cache(maxsize=2048)
+def _extract_domain_cached(url: str) -> str:
+    return URLNormalizer.extract_domain(url)
+
+
 def extract_domain(url: str) -> str:
     """Convenience wrapper for domain extraction."""
-    return URLNormalizer.extract_domain(url)
+    if isinstance(url, str) and len(url) > _MAX_CACHE_URL_LEN:
+        return URLNormalizer.extract_domain(url)
+    return _extract_domain_cached(url)
 
 
 def normalize_domain_list(
@@ -514,197 +591,139 @@ def _parse_ipv4_candidate(raw_ip: str) -> ipaddress.IPv4Address | None:
         return None
 
 
+def _wildcard_numeric_run_is_blocked(run: list[str]) -> bool:
+    """Validate a contiguous run of IPv4-like numeric tokens (sliding windows + single-token ints)."""
+    run_len = len(run)
+    if run_len >= 4:
+        # Check every sliding 4-token window so prepended public octets or prefixes
+        # (e.g. foo-192.168.1.1.nip.io, 8.8.169.254.169.254.nip.io) cannot hide a private IPv4.
+        for w_start in range(run_len - 3):
+            ip_v4 = _parse_ipv4_candidate(".".join(run[w_start : w_start + 4]))
+            if ip_v4 is None or _is_ip_blocked(ip_v4):
+                return True
+        rem = run_len % 4
+        if rem in (2, 3):
+            ip_v4 = _parse_ipv4_candidate(".".join(run[run_len - rem : run_len]))
+            if ip_v4 is None or _is_ip_blocked(ip_v4):
+                return True
+        elif rem == 1 and _wildcard_single_token_is_blocked(run[-1]):
+            return True
+        return False
+    if run_len in (2, 3):
+        ip_v4 = _parse_ipv4_candidate(".".join(run))
+        return ip_v4 is None or _is_ip_blocked(ip_v4)
+    return _wildcard_single_token_is_blocked(run[0])
+
+
+def _wildcard_single_token_is_blocked(tok: str) -> bool:
+    """Validate a single numeric/hex/octal/binary token embedded in a wildcard-DNS prefix."""
+    tok_low = tok.lower()
+    if _WILDCARD_HEX8_PATTERN.fullmatch(tok):
+        return _is_ip_blocked(ipaddress.IPv4Address(int(tok, 16)))
+    if tok_low.startswith(("0x", "0o", "0b")):
+        try:
+            ip_int = int(tok_low, 0)
+        except ValueError:
+            return True
+        return not (0 <= ip_int <= 0xFFFFFFFF) or _is_ip_blocked(ipaddress.IPv4Address(ip_int))
+    if tok_low.isascii() and tok_low.isdigit():
+        try:
+            ip_int_val = int(tok_low, 0)
+        except ValueError:
+            ip_v4 = _parse_ipv4_candidate(tok_low)
+            return ip_v4 is None or _is_ip_blocked(ip_v4)
+        if 0 <= ip_int_val <= 0xFFFFFFFF:
+            return _is_ip_blocked(ipaddress.IPv4Address(ip_int_val))
+        ip_v4 = _parse_ipv4_candidate(tok_low)
+        return ip_v4 is None or _is_ip_blocked(ip_v4)
+    return True
+
+
 def _wildcard_prefix_is_blocked(prefix: str) -> bool:
     """Validate embedded IPs in a wildcard-DNS subdomain prefix (fail-closed if unresolved)."""
     if not prefix:
         return True
 
-    matched_any = False
-    labels = [lbl for lbl in prefix.split(".") if lbl]
-    i = 0
-    while i < len(labels):
-        label = labels[i]
+    raw_labels = prefix.split(".")
+    # Reject empty DNS labels (e.g., "..nip.io", "127.0.0.1..nip.io", ".127.0.0.1.nip.io")
+    if any(not lbl for lbl in raw_labels):
+        return True
 
+    matched_any = False
+    pending_num_run: list[str] = []
+
+    def _flush_run() -> bool:
+        nonlocal matched_any, pending_num_run
+        if not pending_num_run:
+            return False
+        blocked = _wildcard_numeric_run_is_blocked(pending_num_run)
+        matched_any = True
+        pending_num_run = []
+        return blocked
+
+    for label in raw_labels:
         # 1. IPv6 dash-encoded label (e.g., --1, fe80--1, 2001-4860-4860--8888)
         if "--" in label or label.count("-") >= 3:
             try:
                 ip_v6 = ipaddress.IPv6Address(label.replace("-", ":"))
+                if _flush_run():
+                    return True
                 matched_any = True
                 if _is_ip_blocked(ip_v6):
                     return True
-                i += 1
                 continue
             except ValueError:
                 pass
 
-        # 2. Hyphen-separated IPv4 / IPv6 inside a single label (e.g., 127-0-0-1, 0177-0-0-1, 0x7f-1)
-        if "-" in label:
-            parts = label.split("-")
-            if 2 <= len(parts) <= 4 and all(_WILDCARD_IPV4_PART.fullmatch(p) for p in parts):
-                ip_v4 = _parse_ipv4_candidate(".".join(parts))
-                if ip_v4 is None or _is_ip_blocked(ip_v4):
+        # 2. Split on '-' so <prefix>-<ip> across dot boundaries (e.g. foo-192.168.1.1)
+        #    forms a single contiguous numeric run ["192", "168", "1", "1"].
+        parts = label.split("-")
+        for sub_p in parts:
+            if _WILDCARD_IPV4_PART.fullmatch(sub_p):
+                pending_num_run.append(sub_p)
+            else:
+                if _flush_run():
                     return True
-                matched_any = True
-                i += 1
-                continue
-            # Also check any embedded dash-separated IPv4/hex substrings inside mixed labels (e.g., app-127-0-0-1)
-            p_idx = 0
-            while p_idx < len(parts):
-                if not _WILDCARD_IPV4_PART.fullmatch(parts[p_idx]):
-                    p_idx += 1
-                    continue
-                p_end = p_idx
-                while p_end < len(parts) and _WILDCARD_IPV4_PART.fullmatch(parts[p_end]):
-                    p_end += 1
-                run_len = p_end - p_idx
-                if run_len >= 4:
-                    # Check every sliding 4-part window so prepended public octets cannot hide
-                    # a trailing private/loopback IPv4 (e.g., 8-8-169-254-169-254.nip.io).
-                    for w_start in range(p_idx, p_end - 3):
-                        ip_v4 = _parse_ipv4_candidate(".".join(parts[w_start : w_start + 4]))
-                        if ip_v4 is None or _is_ip_blocked(ip_v4):
-                            return True
-                        matched_any = True
-                    rem = run_len % 4
-                    if rem in (2, 3):
-                        ip_v4 = _parse_ipv4_candidate(".".join(parts[p_end - rem : p_end]))
-                        if ip_v4 is None or _is_ip_blocked(ip_v4):
-                            return True
-                        matched_any = True
-                elif run_len in (2, 3):
-                    ip_v4 = _parse_ipv4_candidate(".".join(parts[p_idx:p_end]))
-                    if ip_v4 is None or _is_ip_blocked(ip_v4):
-                        return True
-                    matched_any = True
-                p_idx = p_end
-            for sub_p in parts:
-                sub_low = sub_p.lower()
                 if _WILDCARD_HEX8_PATTERN.fullmatch(sub_p):
-                    ip_int = int(sub_p, 16)
-                    if _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
+                    if _is_ip_blocked(ipaddress.IPv4Address(int(sub_p, 16))):
                         return True
                     matched_any = True
-                elif sub_low.startswith(("0x", "0o", "0b")):
+                elif sub_p.lower().startswith(("0x", "0o", "0b")):
                     try:
-                        ip_int = int(sub_low, 0)
+                        ip_int = int(sub_p.lower(), 0)
                     except ValueError:
                         return True
                     if not (0 <= ip_int <= 0xFFFFFFFF) or _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
                         return True
                     matched_any = True
-                elif (
-                    sub_low.isascii()
-                    and sub_low.isdigit()
-                    and (len(sub_low) >= 8 or (len(sub_low) > 1 and sub_low.startswith("0")))
-                ):
-                    try:
-                        ip_int = int(sub_low, 0)
-                        if 0 <= ip_int <= 0xFFFFFFFF and _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
-                            return True
-                    except ValueError:
-                        pass
-                    ip_v4_sub = _parse_ipv4_candidate(sub_low)
-                    if ip_v4_sub is not None and _is_ip_blocked(ip_v4_sub):
-                        return True
-                    if len(sub_low) >= 8:
-                        return True
-            candidate_v6 = label.replace("-", ":")
+
+        # Also check full label as single-label IPv6 if it contains '-'
+        if "-" in label:
             try:
-                ip_v6 = ipaddress.IPv6Address(candidate_v6)
+                ip_v6 = ipaddress.IPv6Address(label.replace("-", ":"))
                 matched_any = True
                 if _is_ip_blocked(ip_v6):
                     return True
             except ValueError:
                 pass
-            i += 1
-            continue
 
-        # 3. Contiguous dot-separated IPv4 numeric/hex run (e.g., 8.8.8.8.127.1 or 0177.0.0.1)
-        if _WILDCARD_IPV4_PART.fullmatch(label):
-            run_end = i
-            while run_end < len(labels) and _WILDCARD_IPV4_PART.fullmatch(labels[run_end]):
-                run_end += 1
-            run_len = run_end - i
-            if run_len >= 4:
-                # Check every sliding 4-label window so prepended public octets cannot mask
-                # a rightmost private/loopback IPv4 (e.g., 8.8.169.254.169.254.nip.io).
-                for w_start in range(i, run_end - 3):
-                    ip_v4 = _parse_ipv4_candidate(".".join(labels[w_start : w_start + 4]))
-                    if ip_v4 is None or _is_ip_blocked(ip_v4):
-                        return True
-                    matched_any = True
-                rem = run_len % 4
-                if rem in (2, 3):
-                    ip_v4 = _parse_ipv4_candidate(".".join(labels[run_end - rem : run_end]))
-                    if ip_v4 is None or _is_ip_blocked(ip_v4):
-                        return True
-                    matched_any = True
-                elif rem == 1:
-                    tok = labels[run_end - 1]
-                    if tok.lower().startswith(("0x", "0o", "0b")) or (tok.isascii() and tok.isdigit()):
-                        ip_int_val: int | None = None
-                        try:
-                            ip_int_val = int(tok, 0)
-                        except ValueError:
-                            ip_int_val = None
-                        if ip_int_val is not None and 0 <= ip_int_val <= 0xFFFFFFFF:
-                            if _is_ip_blocked(ipaddress.IPv4Address(ip_int_val)):
-                                return True
-                            matched_any = True
-                        else:
-                            ip_v4 = _parse_ipv4_candidate(tok)
-                            if ip_v4 is None or _is_ip_blocked(ip_v4):
-                                return True
-                            matched_any = True
-            elif run_len in (2, 3):
-                ip_v4 = _parse_ipv4_candidate(".".join(labels[i:run_end]))
-                if ip_v4 is None or _is_ip_blocked(ip_v4):
-                    return True
-                matched_any = True
-            else:
-                tok = labels[i]
-                if tok.lower().startswith(("0x", "0o", "0b")) or (tok.isascii() and tok.isdigit()):
-                    ip_int_val_single: int | None = None
-                    try:
-                        ip_int_val_single = int(tok, 0)
-                    except ValueError:
-                        ip_int_val_single = None
-                    if ip_int_val_single is not None and 0 <= ip_int_val_single <= 0xFFFFFFFF:
-                        if _is_ip_blocked(ipaddress.IPv4Address(ip_int_val_single)):
-                            return True
-                        matched_any = True
-                    else:
-                        ip_v4 = _parse_ipv4_candidate(tok)
-                        if ip_v4 is None or _is_ip_blocked(ip_v4):
-                            return True
-                        matched_any = True
-            i = run_end
-            continue
-
-        # 4. Single-label 8-hex IPv4 or 0x/0o/0b integer encoding
-        if _WILDCARD_HEX8_PATTERN.fullmatch(label):
-            ip_int = int(label, 16)
-            if _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
-                return True
-            matched_any = True
-        elif label.lower().startswith(("0x", "0o", "0b")):
-            try:
-                ip_int = int(label, 0)
-                if not (0 <= ip_int <= 0xFFFFFFFF) or _is_ip_blocked(ipaddress.IPv4Address(ip_int)):
-                    return True
-                matched_any = True
-            except ValueError:
-                return True
-
-        i += 1
+    if _flush_run():
+        return True
 
     return not matched_any
 
 
 def _is_reserved_scrape_host(host: str) -> bool:
     """Check if host is a local, reserved, loopback, or private wildcard domain name."""
-    h = _normalize_host_spelling((host or "").strip()).lower()
-    if not h or h in ("localhost", "ip6-localhost", "ip6-loopback"):
+    raw_h = (host or "").strip().translate(_HOST_DOT_TRANSLATION).lower()
+    if not raw_h:
+        return True
+    if raw_h.endswith(".."):
+        return True
+    h = raw_h.removesuffix(".")
+    if not h or ".." in h or h.startswith(".") or h.endswith("."):
+        return True
+    if h in ("localhost", "ip6-localhost", "ip6-loopback"):
         return True
     for tld in RESERVED_TLDS:
         bare = tld.lstrip(".")
@@ -774,7 +793,11 @@ def is_safe_retrieval_url(url: str, resolve_dns: bool = False) -> bool:
     host = raw_host.strip().strip("[]").lower()
     for dot in (chr(0x3002), chr(0xFF0E), chr(0xFF61)):
         host = host.replace(dot, ".")
-    host = host.rstrip(".")
+    if host.endswith(".."):
+        return False
+    host = host.removesuffix(".")
+    if not host or ".." in host or host.startswith(".") or host.endswith("."):
+        return False
 
     # Zone IDs (%) are only valid on link-local IPv6 scopes (RFC 4007), which
     # are always blocked for external retrieval, and HTTP URL zone IDs cause

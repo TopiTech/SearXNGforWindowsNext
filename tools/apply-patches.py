@@ -13,7 +13,18 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NoReturn
+
+EX_USAGE = 64
+
+
+class _PatchArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that exits with EX_USAGE (64) so code 2 stays reserved for patch drift."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(EX_USAGE, f"{self.prog}: error: {message}\n")
+
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("apply-patches")
@@ -125,19 +136,23 @@ class PatchTransaction:
             manifest_file = os.path.join(self.backup_dir, "manifest.json")
             meta_file = os.path.join(self.backup_dir, "meta.json")
             current_commit = get_upstream_version_info().get("resolved_commit", "")
-            same_commit = False
-            if current_commit and os.path.exists(meta_file):
+            prev_commit = ""
+            if os.path.exists(meta_file):
                 try:
                     with open(meta_file, "r", encoding="utf-8") as mtf:
                         prev_meta = json.load(mtf)
-                    same_commit = isinstance(prev_meta, dict) and prev_meta.get("resolved_commit") == current_commit
+                    if isinstance(prev_meta, dict):
+                        raw_prev = prev_meta.get("resolved_commit", "")
+                        prev_commit = raw_prev if isinstance(raw_prev, str) else ""
                 except OSError, json.JSONDecodeError:
-                    same_commit = False
-            if not same_commit:
+                    prev_commit = ""
+            commits_differ = bool(current_commit and prev_commit and prev_commit != current_commit)
+            if commits_differ:
                 shutil.rmtree(self.backup_dir, ignore_errors=True)
                 os.makedirs(self.backup_dir, exist_ok=True)
+            keep_existing = not commits_differ
             manifest: dict[str, str] = {}
-            if same_commit and os.path.exists(manifest_file):
+            if keep_existing and os.path.exists(manifest_file):
                 try:
                     with open(manifest_file, "r", encoding="utf-8") as mf:
                         loaded = json.load(mf)
@@ -151,7 +166,7 @@ class PatchTransaction:
                 norm_bak_dir = os.path.normcase(os.path.realpath(self.backup_dir))
                 existing_bak = manifest.get(path)
                 if (
-                    same_commit
+                    keep_existing
                     and isinstance(existing_bak, str)
                     and os.path.normcase(os.path.realpath(existing_bak)).startswith(norm_bak_dir + os.sep)
                     and os.path.exists(existing_bak)
@@ -159,13 +174,13 @@ class PatchTransaction:
                     backup_file = existing_bak
                 else:
                     backup_file = os.path.join(self.backup_dir, f"{safe_rel}_{path_hash}.bak")
-                    if not same_commit or not os.path.exists(backup_file):
+                    if not keep_existing or not os.path.exists(backup_file):
                         _atomic_write(backup_file, content, encoding="utf-8", newline="")
                 manifest[path] = backup_file
             _atomic_write(manifest_file, json.dumps(manifest, indent=2), encoding="utf-8", newline="\n")
             _atomic_write(
                 meta_file,
-                json.dumps({"resolved_commit": current_commit}, indent=2),
+                json.dumps({"resolved_commit": current_commit or prev_commit}, indent=2),
                 encoding="utf-8",
                 newline="\n",
             )
@@ -233,14 +248,6 @@ class PatchTransaction:
                 self.rollback_errors += 1
                 logger.error(f"Failed to restore from disk backups: {exc}")
         return restored
-
-    def cleanup(self) -> None:
-        """Remove disk backups upon full success."""
-        if os.path.exists(self.backup_dir):
-            try:
-                shutil.rmtree(self.backup_dir)
-            except OSError:
-                pass
 
 
 def get_upstream_version_info() -> dict[str, str]:
@@ -339,14 +346,19 @@ def _get_tracked_targets() -> list[str]:
     return sorted(core_targets)
 
 
-def _compute_fingerprints() -> dict[str, dict[str, int]]:
-    """Compute mtime_ns and size for each tracked target."""
-    fp: dict[str, dict[str, int]] = {}
+def _compute_fingerprints() -> dict[str, dict[str, int | str]]:
+    """Compute mtime_ns, size, and SHA-256 content hash for each tracked target."""
+    fp: dict[str, dict[str, int | str]] = {}
     for p in _get_tracked_targets():
         if os.path.exists(p):
-            st = os.stat(p)
+            try:
+                st = os.stat(p)
+                with open(p, "rb") as fh:
+                    digest = hashlib.sha256(fh.read()).hexdigest()
+            except OSError:
+                continue
             rel_p = _safe_relpath(p, REPO_ROOT)
-            fp[rel_p] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
+            fp[rel_p] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "sha256": digest}
     engines_dir = os.path.join(SITE_PACKAGES, "searx", "engines")
     if os.path.isdir(engines_dir):
         try:
@@ -356,6 +368,7 @@ def _compute_fingerprints() -> dict[str, dict[str, int]]:
             fp[_safe_relpath(engines_dir, REPO_ROOT)] = {
                 "mtime_ns": dir_st.st_mtime_ns,
                 "size": len(entries),
+                "sha256": hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest(),
             }
         except OSError:
             pass
@@ -416,6 +429,12 @@ def _atomic_write(file_path: str, data: str, encoding: str = "utf-8", newline: s
                 except OSError:
                     pass
                 fd_closed = True
+
+        if os.path.exists(file_path):
+            try:
+                shutil.copymode(file_path, temp_path)
+            except OSError:
+                pass
 
         last_err = None
         for attempt in range(5):
@@ -492,6 +511,7 @@ def update_file(
     transaction: PatchTransaction | None = None,
     expected_anchors: list[str] | None = None,
     diagnostic_hint: str = "",
+    virtual_files: dict[str, str] | None = None,
 ) -> str | PatchResult:
     """Apply patch_func to file_path with syntax validation and atomic write.
 
@@ -527,26 +547,32 @@ def update_file(
             message="Optional file not found, skipped.",
         )
 
-    try:
-        with open(file_path, "rb") as raw_f:
-            raw_bytes = raw_f.read()
-        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-        content = raw_bytes.decode("utf-8-sig")
-    except Exception as exc:
-        err = f"Could not read {file_path} for {description}: {exc}"
-        if raise_on_failure:
-            raise RuntimeError(err) from exc
-        return PatchResult(
-            name=description,
-            target_path=file_path,
-            severity=severity,
-            status=PatchStatus.FAILED,
-            message=err,
-            error_detail=str(exc),
-        )
-
-    # Normalize CRLF to LF for consistent regex and anchor matching
-    normalized_content = content.replace("\r\n", "\n")
+    vkey = os.path.normcase(os.path.abspath(file_path))
+    has_bom = False
+    raw_bytes = b""
+    if dry_run and virtual_files is not None and vkey in virtual_files:
+        content = virtual_files[vkey]
+        normalized_content = content
+    else:
+        try:
+            with open(file_path, "rb") as raw_f:
+                raw_bytes = raw_f.read()
+            has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+            content = raw_bytes.decode("utf-8-sig")
+        except Exception as exc:
+            err = f"Could not read {file_path} for {description}: {exc}"
+            if raise_on_failure:
+                raise RuntimeError(err) from exc
+            return PatchResult(
+                name=description,
+                target_path=file_path,
+                severity=severity,
+                status=PatchStatus.FAILED,
+                message=err,
+                error_detail=str(exc),
+            )
+        # Normalize CRLF to LF for consistent regex and anchor matching
+        normalized_content = content.replace("\r\n", "\n")
 
     try:
         result = patch_func(normalized_content, file_path)
@@ -627,7 +653,12 @@ def update_file(
                 if raise_on_failure:
                     raise RuntimeError(err) from exc
                 missing, suggestions = diagnose_patch_failure(
-                    file_path, description, expected_anchors, diagnostic_hint, error_message=err, file_content=result
+                    file_path,
+                    description,
+                    expected_anchors,
+                    diagnostic_hint,
+                    error_message=err,
+                    file_content=normalized_content,
                 )
                 suggestions.insert(0, f"SyntaxError line {exc.lineno}: {exc.text or ''}")
                 return PatchResult(
@@ -642,11 +673,9 @@ def update_file(
                 )
 
         if not dry_run:
-            # Record original content in transaction for safe rollback before modifying
+            # Record original raw bytes verbatim (preserving BOM and CRLF without doubling CR)
             if transaction is not None:
-                rollback_content = ("\ufeff" + content) if has_bom else content
-                if "\r\n" in content:
-                    rollback_content = rollback_content.replace("\n", "\r\n")
+                rollback_content = raw_bytes.decode("utf-8")
                 transaction.record_original(file_path, rollback_content)
             orig_nl = "\r\n" if "\r\n" in content else "\n"
             out_encoding = "utf-8-sig" if has_bom else "utf-8"
@@ -654,6 +683,8 @@ def update_file(
             _atomic_write(file_path, out_content, encoding=out_encoding, newline="")
             logger.info(f"Patched: {description}")
         else:
+            if virtual_files is not None:
+                virtual_files[vkey] = result
             logger.info(f"[DRY-RUN] Would patch: {description}")
 
         if raise_on_failure:
@@ -679,7 +710,7 @@ def patch_valkeydb(content, path):
     if "pwd" not in content:
         return "ALREADY_APPLIED"
 
-    # 1. Wrap Unix-only `import pwd` / `from pwd import ...` in try/except
+    # 1. Wrap Unix-only `import pwd` / `import pwd, os` / `from pwd import ...` in try/except
     def _wrap_pwd_import(m: re.Match[str]) -> str:
         line = m.group(0)
         if line.startswith("from pwd import "):
@@ -690,10 +721,19 @@ def patch_valkeydb(content, path):
             ]
             fallback = "\n".join(f"    {n} = None" for n in names) or "    pass"
             return f"try:\n    {line}  # Unix only\nexcept ImportError:\n{fallback}"
-        return "try:\n    import pwd  # Unix only\nexcept ImportError:\n    pwd = None"
+        import_body = line[len("import ") :].split("#", 1)[0]
+        parts = [p.strip() for p in import_body.split(",") if p.strip()]
+        pwd_parts = [p for p in parts if re.fullmatch(r"pwd(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?", p)]
+        sibling_parts = [p for p in parts if p not in pwd_parts]
+        if not pwd_parts:
+            return line
+        pwd_stmt = pwd_parts[0]
+        alias = pwd_stmt.split(" as ")[-1].strip() if " as " in pwd_stmt else "pwd"
+        prefix = f"import {', '.join(sibling_parts)}\n" if sibling_parts else ""
+        return f"{prefix}try:\n    import {pwd_stmt}  # Unix only\nexcept ImportError:\n    {alias} = None"
 
     content = re.sub(
-        r"^(?:import pwd\b|from pwd import\b.*)$",
+        r"^(?:import[ \t]+(?:[^\r\n#]*\b)?pwd\b[^\r\n]*|from pwd import\b.*)$",
         _wrap_pwd_import,
         content,
         flags=re.MULTILINE,
@@ -768,21 +808,97 @@ def _windows_safe_current_user():
 
 
 # --- Patch 2: settings_defaults.py (register json_lite output format) ---
+def _find_balanced_delimiter(text: str, open_idx: int) -> int:
+    """Return index of the closing bracket/paren matching text[open_idx], skipping strings and comments."""
+    opener = text[open_idx]
+    closer = "]" if opener == "[" else ")"
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = text[i : i + 3] if text[i : i + 3] in ("'''", '"""') else ch
+            i += len(quote)
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if len(quote) == 1 and text[i] == "\n":
+                    i += 1
+                    break
+                if text[i : i + len(quote)] == quote:
+                    i += len(quote)
+                    break
+                i += 1
+            continue
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _find_unquoted_hash(text: str) -> int:
+    """Return index of the first '#' outside single/double-quoted strings, or -1."""
+    in_quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote is None:
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "#":
+                return i
+        else:
+            if ch == "\\" and in_quote == '"':
+                i += 2
+                continue
+            if ch == in_quote:
+                if in_quote == "'" and i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+        i += 1
+    return -1
+
+
+def _strip_python_comments_lines(text: str) -> str:
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        h_idx = _find_unquoted_hash(line)
+        out_lines.append(line[:h_idx] if h_idx != -1 else line)
+    return "\n".join(out_lines)
+
+
 def patch_settings_defaults(content, path):
-    # Match list [...] or tuple (...) separately with optional type annotations
+    # Locate OUTPUT_FORMATS = [ or ( and match its balanced closing delimiter while skipping strings/comments
     match = re.search(
-        r"(?ms)(?P<prefix>OUTPUT_FORMATS(?:\s*:\s*[^=]+)?\s*=\s*)(?:\[(?P<list_body>.*?)\]|\((?P<tuple_body>.*?)\))",
+        r"(?m)^(?P<prefix>OUTPUT_FORMATS(?:\s*:\s*[^=\n]+)?\s*=\s*)(?P<open>[\[(])",
         content,
     )
     if not match:
         return content
 
-    is_list = match.group("list_body") is not None
+    open_idx = match.start("open")
+    close_idx = _find_balanced_delimiter(content, open_idx)
+    if close_idx == -1:
+        return content
+
+    is_list = match.group("open") == "["
     opening = match.group("prefix") + ("[" if is_list else "(")
-    body = match.group("list_body") if is_list else match.group("tuple_body")
+    body = content[open_idx + 1 : close_idx]
     closing = "]" if is_list else ")"
 
-    if re.search(r"['\"]json_lite['\"]", body):
+    if re.search(r"['\"]json_lite['\"]", _strip_python_comments_lines(body)):
         return "ALREADY_APPLIED"
 
     json_line = re.search(r"(?m)^([ \t]*)(['\"]json['\"])(\s*,?)([ \t]*(?:#[^\r\n]*)?)$", body)
@@ -791,11 +907,38 @@ def patch_settings_defaults(content, path):
         indent = indent or "    "
         replacement = f"{indent}{literal},{comment}\n{indent}'json_lite',"
         body = body[: json_line.start()] + replacement + body[json_line.end() :]
+    elif "\n" in body:
+        # Multiline sequence: ensure the last non-empty, non-comment code line ends with a comma
+        body_lines = body.splitlines(keepends=True)
+        last_code_idx = -1
+        for b_idx in range(len(body_lines) - 1, -1, -1):
+            code_part = body_lines[b_idx]
+            h_idx = _find_unquoted_hash(code_part)
+            code_only = (code_part[:h_idx] if h_idx != -1 else code_part).strip()
+            if code_only:
+                last_code_idx = b_idx
+                break
+        if last_code_idx != -1:
+            line = body_lines[last_code_idx]
+            nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+            line_no_nl = line[: -len(nl)] if nl else line
+            h_idx = _find_unquoted_hash(line_no_nl)
+            code_part = line_no_nl[:h_idx] if h_idx != -1 else line_no_nl
+            comment_part = line_no_nl[h_idx:] if h_idx != -1 else ""
+            code_r = code_part.rstrip()
+            ws_between = code_part[len(code_r) :]
+            if not code_r.endswith(","):
+                code_r += ","
+            indent_m = re.match(r"^([ \t]*)", line_no_nl)
+            item_indent = indent_m.group(1) if indent_m and indent_m.group(1) else "    "
+            body_lines[last_code_idx] = f"{code_r}{ws_between}{comment_part}{nl or chr(10)}"
+            body_lines.insert(last_code_idx + 1, f"{item_indent}'json_lite',\n")
+            body = "".join(body_lines)
+        else:
+            body = body.rstrip() + "\n    'json_lite',\n"
     elif "#" in body:
-        # Trailing comment on the final body line: insert a new line instead of appending into the comment
         body = body.rstrip() + f"\n    'json_lite'{',' if not is_list else ''}"
     else:
-        # Handle single-line and empty list/tuple cases (strip trailing comma)
         body = body.rstrip()
         if "," in body:
             body = body.rstrip().rstrip(",")
@@ -806,7 +949,7 @@ def patch_settings_defaults(content, path):
         else:
             body = "'json_lite',"
 
-    return content[: match.start()] + opening + body + closing + content[match.end() :]
+    return content[: match.start()] + opening + body + closing + content[close_idx + 1 :]
 
 
 # --- Patch 3: webutils.py (add get_json_lite_response, optimised & hardened) ---
@@ -821,21 +964,12 @@ def patch_webutils(content, path):
         and "isinstance(v, bool)" in fn_body
         and "OverflowError" in fn_body
         and "_get_box" in fn_body
+        and "else None" in fn_body
         and "_format_source" in fn_body
         and ("hasattr(pub, 'isoformat')" in fn_body or "sq, rc" in fn_body)
         and ("ensure_ascii=False" in fn_body or "def get_themes" not in content)
         and "d.get('title') or ''" in fn_body
         and ("unresponsive_engines" in fn_body or "def get_themes" not in content)
-    ):
-        return "ALREADY_APPLIED"
-    # Also support mock canonical form in existing unit tests
-    if (
-        fn_body
-        and "'score': d.get('score', 0)" in fn_body
-        and "_get_box" in fn_body
-        and "_format_source" in fn_body
-        and "sq, rc" in fn_body
-        and "def get_themes" not in content
     ):
         return "ALREADY_APPLIED"
 
@@ -943,9 +1077,9 @@ def get_json_lite_response(sq: "SearchQuery", rc: "ResultContainer") -> str:
     if getattr(rc, 'infoboxes', None):
         def _get_box(i):
             try:
-                d = i.as_dict() if hasattr(i, 'as_dict') else (i if isinstance(i, dict) else {})
+                d = i.as_dict() if hasattr(i, 'as_dict') else (i if isinstance(i, dict) else None)
             except Exception:
-                d = {}
+                d = None
             urls_raw = (d.get('urls') if isinstance(d, dict) else getattr(i, 'urls', [])) or []
             urls = []
             for u in urls_raw:
@@ -1262,6 +1396,7 @@ def patch_webapp_json_handler(content, path):
         "output_format in ('json', 'json_lite')" in content,
         "output_format == 'json_lite'" in content,
         bool(re.search(r"^import ipaddress", content, re.MULTILINE)),
+        bool(re.search(r"(?m)^(?:lazy\s+)?import\s+re(?:\s|$|#|,)", content)),
         "WindowsSelectorEventLoopPolicy" in content,
         (
             "asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())" not in content
@@ -1272,16 +1407,23 @@ def patch_webapp_json_handler(content, path):
     if all(checks):
         return "ALREADY_APPLIED"
 
-    # 1. Widen index_error() to handle json_lite (include in json error path)
+    # 1. Widen index_error() strictly within its own function body to handle json_lite
     if "output_format in ('json', 'json_lite')" not in content:
-        content, n = re.subn(
-            r"(def index_error\b.*?\n\s*)if\s+output_format\s*==\s*['\"]json['\"]:",
-            r"\1if output_format in ('json', 'json_lite'):",
-            content,
-            flags=re.DOTALL,
-        )
-        if n == 0 and "output_format in ('json', 'json_lite')" not in content:
-            logger.warning("Could not patch index_error for json_lite, anchor not found.")
+        idx_fn_m = re.search(r"(?ms)^def index_error\b.*?(?=\n(?:def |class |\Z)|\Z)", content)
+        if idx_fn_m:
+            idx_fn_body = idx_fn_m.group(0)
+            new_idx_body, n = re.subn(
+                r"(?m)^([ \t]+)if\s+output_format\s*==\s*['\"]json['\"]:",
+                r"\1if output_format in ('json', 'json_lite'):",
+                idx_fn_body,
+                count=1,
+            )
+            if n > 0:
+                content = content[: idx_fn_m.start()] + new_idx_body + content[idx_fn_m.end() :]
+            else:
+                logger.warning("Could not patch index_error for json_lite, anchor not found.")
+        else:
+            logger.warning("Could not patch index_error for json_lite, function not found.")
 
     # 2. Add top-level `import ipaddress` (remove any indented duplicates first)
     if not re.search(r"^import ipaddress", content, re.MULTILINE):
@@ -1299,6 +1441,12 @@ def patch_webapp_json_handler(content, path):
             )
         if count == 0:
             content = "import ipaddress\n" + content
+
+    # 2a. Ensure top-level `import re` (CSV filename sanitization depends on it even without /scrape)
+    if not re.search(r"(?m)^(?:lazy\s+)?import\s+re(?:\s|$|#|,)", content):
+        content, count = re.subn(r"(^import ipaddress\n)", r"import re\n\1", content, count=1, flags=re.MULTILINE)
+        if count == 0:
+            content = "import re\n" + content
 
     # 2b. Add Windows selector event loop policy to avoid curl_cffi warning on Windows
     if "WindowsSelectorEventLoopPolicy" not in content:
@@ -1443,7 +1591,16 @@ def patch_webapp_scrape_route(content, path):
         "v26-decomp-bomb-fix",
         "v27-browser-tls-scrape-fix",
         "v28-hardened-curl-cffi-fix",
+        "v29-hardened-scrape-fallback-fix",
         "cffi_requests.Session(curl_options=opts, trust_env=False)",
+        "remaining_redirects",
+        "except (ValueError, zlib.error)",
+        "chunk_idx == 0",
+        "if not raw_chunk:",
+        "if not ch:",
+        "Unsupported Content-Type:",
+        "_scrape_client = None",
+        "_scrape_client_verify_ssl = None",
     ]
     if all(anchor in content for anchor in required_anchors) and (
         "def pinned_dns(" not in content or "prev_pin = getattr(_thread_local_dns, 'pin', None)" in content
@@ -1458,15 +1615,15 @@ def patch_webapp_scrape_route(content, path):
     )
     content = _strip_repeated_blocks(
         content,
-        r"(?s)\n# --- GenAI Scrape Helpers ---.*?(?=\n@app\.route|\n# --- GenAI Scrape Helpers ---|\Z)",
+        r"(?s)\n# --- GenAI Scrape Helpers ---.*?(?=\n@app\.route|\n# --- GenAI Scrape Helpers ---|\n# --- GenAI Next WebUI Integration ---|\n# --- Lightweight Runtime|\ndef run\s*\(|\Z)",
     )
     content = _strip_repeated_blocks(
         content,
-        r'(?s)\n@app\.route\(\s*[\'"]/scrape[\'"].*?(?=\n# --- GenAI Next WebUI Integration ---|\n# --- End GenAI Scrape ---|\n@app\.route|\Z)',
+        r'(?s)\n@app\.route\(\s*[\'"]/scrape[\'"].*?(?=\n# --- GenAI Next WebUI Integration ---|\n# --- Lightweight Runtime|\ndef run\s*\(|\n# --- End GenAI Scrape ---|\n@app\.route|\Z)',
     )
 
     # 2. Add imports at module level using line-anchored word-boundary checks
-    for mod in ("re", "html", "httpx", "idna", "math", "time", "urllib", "urllib.parse"):
+    for mod in ("re", "html", "httpx", "idna", "math", "time", "urllib", "urllib.parse", "zlib"):
         if not re.search(rf"(?m)^(?:lazy\s+)?import\s+{re.escape(mod)}(?:\s|$|#|,)", content):
             imp_stmt = f"lazy import {mod}\n" if mod == "httpx" else f"import {mod}\n"
             content, count = re.subn(r"(import warnings\n)", imp_stmt + r"\1", content, count=1)
@@ -1531,42 +1688,52 @@ class _SxngHTMLTextExtractor(_SxngHTMLParser):
     """Linear-time HTML-to-text extractor (ReDoS-safe replacement for regex stripping)."""
 
     _IGNORE_DEPTH_TAGS = frozenset({'script', 'style', 'noscript', 'iframe', 'template', 'svg', 'head'})
+    _BODY_CONTENT_TAGS = frozenset({
+        'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+        'section', 'article', 'main', 'header', 'footer', 'nav', 'aside',
+        'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'thead', 'tbody', 'tr', 'td', 'th',
+        'form', 'pre', 'code', 'blockquote', 'figure', 'figcaption',
+        'span', 'a', 'img', 'br', 'hr', 'strong', 'em', 'b', 'i', 'button', 'input', 'textarea',
+    })
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self._parts = []
-        self._ignore_depth = 0
-        self._ignore_tag = ''
+        self._ignore_stack = []
 
     def handle_starttag(self, tag, attrs):
         tag_l = tag.lower()
-        if self._ignore_depth:
-            if self._ignore_tag == 'head' and tag_l == 'body':
-                self._ignore_depth = 0
-                self._ignore_tag = ''
-            elif tag_l == self._ignore_tag and tag_l not in ('br', 'img', 'hr', 'meta', 'link', 'input'):
-                self._ignore_depth += 1
-                return
+        if self._ignore_stack:
+            top = self._ignore_stack[-1]
+            if top == 'head':
+                if tag_l in self._IGNORE_DEPTH_TAGS and tag_l != 'head':
+                    self._ignore_stack.append(tag_l)
+                    return
+                if tag_l == 'body' or tag_l in self._BODY_CONTENT_TAGS:
+                    self._ignore_stack.pop()
+                else:
+                    return
             else:
+                if tag_l == top and tag_l not in ('br', 'img', 'hr', 'meta', 'link', 'input'):
+                    self._ignore_stack.append(tag_l)
                 return
         if tag_l in self._IGNORE_DEPTH_TAGS:
-            self._ignore_depth = 1
-            self._ignore_tag = tag_l
+            self._ignore_stack.append(tag_l)
             return
         if tag_l in ('br', 'p', 'div', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
             self._parts.append(' ')
 
     def handle_endtag(self, tag):
         tag_l = tag.lower()
-        if self._ignore_depth:
-            if tag_l == self._ignore_tag:
-                self._ignore_depth -= 1
+        if self._ignore_stack:
+            if tag_l == self._ignore_stack[-1]:
+                self._ignore_stack.pop()
             return
         if tag_l in ('p', 'div', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
             self._parts.append(' ')
 
     def handle_data(self, data):
-        if self._ignore_depth:
+        if self._ignore_stack:
             return
         self._parts.append(data)
 
@@ -1598,6 +1765,24 @@ class _ScrapeResponseTooLargeError(Exception):
 _SCRAPE_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 
 
+def _validate_scrape_content_type(headers):
+    """Reject clearly non-text binary Content-Types before buffering the response body."""
+    raw_ct = (headers.get('content-type') or headers.get('Content-Type') or '').strip()
+    if not raw_ct:
+        return
+    base_ct = raw_ct.split(';', 1)[0].strip().lower()
+    if not base_ct:
+        return
+    if (
+        base_ct.startswith('text/')
+        or base_ct in ('application/xhtml+xml', 'application/xml', 'application/json')
+        or base_ct.endswith('+xml')
+        or base_ct.endswith('+json')
+    ):
+        return
+    raise ValueError(f'Unsupported Content-Type: {base_ct[:64]}')
+
+
 def _read_scrape_response(response, max_duration=15.0):
     raw_env = os.environ.get('SEARXNG_SCRAPE_MAX_DURATION')
     if raw_env is not None and not isinstance(raw_env, bool):
@@ -1614,6 +1799,8 @@ def _read_scrape_response(response, max_duration=15.0):
                         max_duration = env_dur
         except (ValueError, TypeError, OverflowError):
             pass
+
+    _validate_scrape_content_type(response.headers)
 
     content_length = response.headers.get('content-length')
     if content_length:
@@ -1638,9 +1825,12 @@ def _read_scrape_response(response, max_duration=15.0):
     elif content_enc == 'deflate':
         decomp = _zlib_mod.decompressobj(_zlib_mod.MAX_WBITS)
     if decomp is not None and hasattr(response, 'iter_raw'):
+        chunk_idx = 0
         for raw_chunk in response.iter_raw():
             if time.monotonic() - start_time > max_duration:
                 raise httpx.TimeoutException('Response read stream timed out')
+            if not raw_chunk:
+                continue
             raw_total += len(raw_chunk)
             if raw_total > _SCRAPE_MAX_RESPONSE_BYTES:
                 raise _ScrapeResponseTooLargeError()
@@ -1648,11 +1838,12 @@ def _read_scrape_response(response, max_duration=15.0):
             try:
                 out_chunk = decomp.decompress(raw_chunk, rem)
             except _zlib_mod.error:
-                if content_enc == 'deflate' and total == 0:
+                if content_enc == 'deflate' and chunk_idx == 0:
                     decomp = _zlib_mod.decompressobj(-_zlib_mod.MAX_WBITS)
                     out_chunk = decomp.decompress(raw_chunk, rem)
                 else:
                     raise
+            chunk_idx += 1
             total += len(out_chunk)
             if total > _SCRAPE_MAX_RESPONSE_BYTES or decomp.unconsumed_tail:
                 raise _ScrapeResponseTooLargeError()
@@ -1697,13 +1888,23 @@ _scrape_client_verify_ssl = None
 
 
 def _close_scrape_clients() -> None:
+    global _scrape_client, _scrape_client_verify_ssl
     with _scrape_client_lock:
-        for _c in list(_scrape_clients.values()):
+        _seen_ids = set()
+        _to_close = list(_scrape_clients.values())
+        if _scrape_client is not None:
+            _to_close.append(_scrape_client)
+        for _c in _to_close:
+            if id(_c) in _seen_ids:
+                continue
+            _seen_ids.add(id(_c))
             try:
                 _c.close()
             except Exception:
                 pass
         _scrape_clients.clear()
+        _scrape_client = None
+        _scrape_client_verify_ssl = None
 
 
 import atexit as _sxng_scrape_atexit
@@ -2052,10 +2253,7 @@ def _is_blocked_scrape_host(host, resolve_dns=True):
         host_clean = host_clean.replace(dot, '.')
     host_clean = host_clean.rstrip('.')
     if '%' in host_clean:
-        if ':' in host_clean:
-            host_clean = host_clean.split('%', 1)[0]
-        else:
-            return True
+        return True
     ascii_digits = host_clean.replace('.', '')
     if host_clean and ':' not in host_clean and not (ascii_digits.isdigit() and ascii_digits.isascii()):
         try:
@@ -2214,10 +2412,7 @@ def scrape():
                 host_norm = host_norm.replace(dot, '.')
             host_norm = host_norm.rstrip('.')
             if '%' in host_norm:
-                if ':' in host_norm:
-                    host_norm = host_norm.split('%', 1)[0]
-                else:
-                    return ''
+                return ''
             ascii_digits = host_norm.replace('.', '')
             if host_norm and ':' not in host_norm and not (ascii_digits.isdigit() and ascii_digits.isascii()):
                 try:
@@ -2242,9 +2437,6 @@ def scrape():
                 raise _ScrapeBlockedError('Empty hostname')
             if _is_reserved_scrape_host(host_clean):
                 raise _ScrapeBlockedError(f'Blocked: {host} is a private/reserved host')
-
-            if '%' in host_clean:
-                host_clean = host_clean.split('%', 1)[0]
 
             try:
                 ip_direct = ipaddress.ip_address(host_clean)
@@ -2305,7 +2497,7 @@ def scrape():
                 for res in addr_info:
                     ip_raw = res[4][0]
                     if _is_ip_blocked(ip_raw):
-                        raise _ScrapeBlockedError(f'Blocked: {host} resolves to a private/reserved IP: {ip_raw}')
+                        raise _ScrapeBlockedError(f'Blocked: {host} resolves to a private/reserved IP')
                     valid_ips.append(ip_raw)
                 if not valid_ips:
                     raise _ScrapeBlockedError(f'Could not find a global IP for {host}')
@@ -2320,17 +2512,38 @@ def scrape():
             except Exception as e:
                 raise RuntimeError(f'DNS resolution failed for {host}: {e}')
 
-        def _curl_cffi_fallback(start_url, start_headers):
-            """Browser-TLS fallback pinned to validated IPs via CURLOPT_RESOLVE (v28-hardened-curl-cffi-fix)."""
+        def _parse_scrape_retry_after(resp):
+            _ra_raw = (resp.headers.get('retry-after') or '').strip()
+            if _ra_raw.isascii() and _ra_raw.isdigit() and len(_ra_raw) <= 6:
+                return float(_ra_raw)
+            if _ra_raw:
+                try:
+                    import datetime as _dt_ra
+                    import email.utils as _eu_ra
+                    _parsed_ra = _eu_ra.parsedate_to_datetime(_ra_raw)
+                    if _parsed_ra is not None:
+                        if _parsed_ra.tzinfo is None:
+                            _parsed_ra = _parsed_ra.replace(tzinfo=_dt_ra.timezone.utc)
+                        return max(0.0, (_parsed_ra - _dt_ra.datetime.now(_dt_ra.timezone.utc)).total_seconds())
+                except (ValueError, TypeError, OverflowError):
+                    return None
+            return None
+
+        def _curl_cffi_fallback(start_url, start_headers, remaining_redirects=5):
+            """Browser-TLS fallback pinned to validated IPs via CURLOPT_RESOLVE (v29-hardened-scrape-fallback-fix)."""
+            # v28-hardened-curl-cffi-fix
+            _fb_log = _sxng_scrape_logging.getLogger(__name__)
             try:
                 from curl_cffi import CurlOpt
                 from curl_cffi import requests as cffi_requests
-            except Exception:
+            except Exception as _imp_err:
+                _fb_log.debug('curl_cffi fallback unavailable: %s', _imp_err)
                 return None
             cur = start_url
             hdrs = dict(start_headers)
-            hdrs['Accept-Encoding'] = 'gzip, deflate, identity'
-            for _ in range(5):
+            hdrs['Accept-Encoding'] = 'identity'
+            fb_redirects = 0
+            while True:
                 rem = _redirect_deadline - time.monotonic()
                 if rem <= 0:
                     raise httpx.TimeoutException('Scrape redirect deadline exceeded')
@@ -2344,6 +2557,8 @@ def scrape():
                     CurlOpt.DNS_CACHE_TIMEOUT: 0,
                     CurlOpt.MAXFILESIZE_LARGE: _SCRAPE_MAX_RESPONSE_BYTES,
                 }
+                if hasattr(CurlOpt, 'HTTP_CONTENT_DECODING'):
+                    opts[CurlOpt.HTTP_CONTENT_DECODING] = 0
                 _host_is_ip = False
                 try:
                     ipaddress.ip_address(fb_host)
@@ -2355,6 +2570,9 @@ def scrape():
                     opts[CurlOpt.RESOLVE] = [f'{fb_host}:{fb_port}:{_ip_list}']
                 fb_sess = None
                 fb_resp = None
+                ct_hdr = ''
+                ce_hdr = ''
+                fb_body_raw = b''
                 try:
                     fb_sess = cffi_requests.Session(curl_options=opts, trust_env=False)
                     fb_resp = fb_sess.get(
@@ -2365,34 +2583,82 @@ def scrape():
                         verify=verify_ssl,
                         timeout=max(0.1, rem),
                         stream=True,
+                        stream_buffer_chunks=1,
                     )
                     if fb_resp.status_code in (301, 302, 303, 307, 308):
+                        if fb_redirects >= remaining_redirects:
+                            raise RuntimeError('Too many redirects')
                         loc = fb_resp.headers.get('location')
                         if not loc or not loc.strip():
-                            return None
+                            raise RuntimeError(f'Redirect without Location header (status {fb_resp.status_code})')
                         try:
                             cur = urllib.parse.urljoin(fb_url, loc.strip())
                         except ValueError as exc:
                             raise _ScrapeBlockedError(f'Invalid redirect URL: {exc}') from exc
+                        fb_redirects += 1
                         continue
                     if fb_resp.status_code >= 400:
                         return None
+                    _validate_scrape_content_type(fb_resp.headers)
+                    ct_hdr = str(fb_resp.headers.get('content-type') or '')
+                    ce_hdr = (fb_resp.headers.get('content-encoding') or '').strip().lower()
+                    if ce_hdr == 'x-gzip':
+                        ce_hdr = 'gzip'
+                    if ce_hdr not in ('', 'identity', 'gzip', 'deflate'):
+                        raise ValueError(f'Unsupported Content-Encoding: {ce_hdr[:32]}')
                     cl_hdr = (fb_resp.headers.get('content-length') or '').strip()
                     if cl_hdr.isascii() and cl_hdr.isdigit() and (len(cl_hdr) > 15 or int(cl_hdr) > _SCRAPE_MAX_RESPONSE_BYTES):
                         raise _ScrapeResponseTooLargeError()
                     fb_chunks = []
                     fb_total = 0
+                    fb_raw_total = 0
+                    fb_decomp = None
+                    if ce_hdr == 'gzip':
+                        fb_decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    elif ce_hdr == 'deflate':
+                        fb_decomp = zlib.decompressobj(zlib.MAX_WBITS)
+                    chunk_idx = 0
                     for ch in fb_resp.iter_content(chunk_size=16384):
                         if time.monotonic() >= _redirect_deadline:
                             raise httpx.TimeoutException('Scrape redirect deadline exceeded')
-                        fb_total += len(ch)
+                        if not ch:
+                            continue
+                        if fb_decomp is not None:
+                            fb_raw_total += len(ch)
+                            if fb_raw_total > _SCRAPE_MAX_RESPONSE_BYTES:
+                                raise _ScrapeResponseTooLargeError()
+                            rem_b = (_SCRAPE_MAX_RESPONSE_BYTES - fb_total) + 1
+                            try:
+                                out_ch = fb_decomp.decompress(ch, rem_b)
+                            except zlib.error:
+                                if ce_hdr == 'deflate' and chunk_idx == 0:
+                                    fb_decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                                    out_ch = fb_decomp.decompress(ch, rem_b)
+                                else:
+                                    raise
+                            chunk_idx += 1
+                            fb_total += len(out_ch)
+                            if fb_total > _SCRAPE_MAX_RESPONSE_BYTES or fb_decomp.unconsumed_tail:
+                                raise _ScrapeResponseTooLargeError()
+                            if out_ch:
+                                fb_chunks.append(out_ch)
+                        else:
+                            fb_total += len(ch)
+                            if fb_total > _SCRAPE_MAX_RESPONSE_BYTES:
+                                raise _ScrapeResponseTooLargeError()
+                            fb_chunks.append(ch)
+                    if fb_decomp is not None:
+                        fb_tail = fb_decomp.flush((_SCRAPE_MAX_RESPONSE_BYTES - fb_total) + 1)
+                        fb_total += len(fb_tail)
                         if fb_total > _SCRAPE_MAX_RESPONSE_BYTES:
                             raise _ScrapeResponseTooLargeError()
-                        fb_chunks.append(ch)
-                    body = b''.join(fb_chunks)
-                except (_ScrapeBlockedError, _ScrapeResponseTooLargeError, httpx.TimeoutException):
+                        if fb_tail:
+                            fb_chunks.append(fb_tail)
+                    fb_body_raw = b''.join(fb_chunks)
+                except (_ScrapeBlockedError, _ScrapeResponseTooLargeError, httpx.TimeoutException, RuntimeError, ValueError, zlib.error):
                     raise
-                except Exception:
+                except Exception as _fb_err:
+                    _fb_log.debug('curl_cffi fallback failed for %s: %s', cur, _fb_err)
                     return None
                 finally:
                     if fb_resp is not None:
@@ -2406,14 +2672,13 @@ def scrape():
                         except Exception:
                             pass
                 enc = 'utf-8'
-                _m = re.search(r'charset=([A-Za-z0-9_.-]+)', str(fb_resp.headers.get('content-type') or '').lower())
+                _m = re.search(r'charset\s*=\s*["\']?([A-Za-z0-9_.-]+)["\']?', ct_hdr, re.IGNORECASE)
                 if _m:
                     enc = _m.group(1)
                 try:
-                    return body.decode(enc, errors='replace')
+                    return fb_body_raw.decode(enc, errors='replace')
                 except LookupError:
-                    return body.decode('utf-8', errors='replace')
-            return None
+                    return fb_body_raw.decode('utf-8', errors='replace')
 
         try:
             _env_dur = float(os.environ.get('SEARXNG_SCRAPE_MAX_DURATION', '15.0'))
@@ -2467,29 +2732,18 @@ def scrape():
                 # still uses the host name, while the socket connects to the
                 # validated safe IP.
                 with active_client.stream('GET', safe_url, headers=headers, timeout=_hop_timeout) as response:
-                    if response.status_code in (429, 503) and not _retried_429:
-                        _ra_raw = (response.headers.get('retry-after') or '').strip()
-                        _ra_sec = None
-                        if _ra_raw.isascii() and _ra_raw.isdigit() and len(_ra_raw) <= 6:
-                            _ra_sec = float(_ra_raw)
-                        elif _ra_raw:
-                            try:
-                                import datetime as _dt_ra
-                                import email.utils as _eu_ra
-                                _parsed_ra = _eu_ra.parsedate_to_datetime(_ra_raw)
-                                if _parsed_ra is not None:
-                                    if _parsed_ra.tzinfo is None:
-                                        _parsed_ra = _parsed_ra.replace(tzinfo=_dt_ra.timezone.utc)
-                                    _ra_sec = max(0.0, (_parsed_ra - _dt_ra.datetime.now(_dt_ra.timezone.utc)).total_seconds())
-                            except (ValueError, TypeError, OverflowError):
-                                _ra_sec = None
-                        elif not _ra_raw:
-                            _ra_sec = 0.6
-                        _rem_after = _redirect_deadline - time.monotonic()
-                        if _ra_sec is not None and _ra_sec <= 2.5 and _rem_after > (_ra_sec + 1.0):
-                            _retry_wait = max(0.25, _ra_sec)
+                    _ra_sec = None
+                    if response.status_code in (429, 503):
+                        _ra_raw_hdr = (response.headers.get('retry-after') or '').strip()
+                        _ra_sec = _parse_scrape_retry_after(response)
+                        if not _retried_429:
+                            _eff_ra = _ra_sec if _ra_raw_hdr else 0.6
+                            _rem_after = _redirect_deadline - time.monotonic()
+                            if _eff_ra is not None and _eff_ra <= 2.5 and _rem_after > (_eff_ra + 1.0):
+                                _retry_wait = max(0.25, _eff_ra)
                     if _retry_wait is None:
-                        if response.status_code in (403, 405, 429, 500, 502, 503, 504):
+                        _long_retry_after = response.status_code in (429, 503) and _ra_sec is not None and _ra_sec > 2.5
+                        if response.status_code in (403, 405, 429, 503) and not _long_retry_after:
                             _need_cffi_fb = True
                             try:
                                 response.raise_for_status()
@@ -2511,7 +2765,11 @@ def scrape():
                                 raise _ScrapeBlockedError(f'Invalid redirect URL: {exc}') from exc
                             _redirect_count += 1
             if _need_cffi_fb:
-                _fb_text = _curl_cffi_fallback(current_url, headers)
+                _fb_text = _curl_cffi_fallback(
+                    current_url,
+                    headers,
+                    remaining_redirects=max(0, 5 - _redirect_count),
+                )
                 if _fb_text is not None:
                     return _fb_text
                 if _fb_exc is not None:
@@ -2563,6 +2821,8 @@ def scrape():
         return jsonify({'error': f'Fetch failed: {str(e)[:100]}'}), 502
     except _ScrapeBlockedError as e:
         return jsonify({'error': str(e)[:100]}), 400
+    except (ValueError, zlib.error) as e:
+        return jsonify({'error': f'Fetch failed: {str(e)[:100]}'}), 502
     except RuntimeError as e:
         return jsonify({'error': str(e)[:100]}), 502
     except Exception as e:
@@ -2645,7 +2905,7 @@ def patch_engines_fast_load(content: str, path: str) -> str:
         '                engine_data.get("name", "???"),\n'
         "            )"
     )
-    new_log_fmt = (
+    downgraded_log_fmt = (
         "logger.debug(\n"
         '                "(PID %s) %s: can\'t register engine (loading engine skipped or failed)",\n'
         "                os.getpid(),\n"
@@ -2654,7 +2914,9 @@ def patch_engines_fast_load(content: str, path: str) -> str:
     )
     if (
         "sxng-fast-engine-load-v2" in content
-        and old_log_fmt not in content
+        and "isinstance(_raw_cats, (list, tuple, set, frozenset))" in content
+        and downgraded_log_fmt not in content
+        and "loading engine skipped or failed" not in content
         and "engine_data.get('categories', [])" not in content
     ):
         return "ALREADY_APPLIED"
@@ -2665,7 +2927,11 @@ def patch_engines_fast_load(content: str, path: str) -> str:
         "        return None\n"
         "    _using_tor = settings['outgoing'].get('using_tor_proxy') or engine_data.get('using_tor_proxy', False)\n"
         "    _raw_cats = engine_data.get('categories') or ()\n"
-        "    _norm_cats = [c.strip() for c in _raw_cats.split(',')] if isinstance(_raw_cats, str) else list(_raw_cats)\n"
+        "    _norm_cats = (\n"
+        "        [c.strip() for c in _raw_cats.split(',')]\n"
+        "        if isinstance(_raw_cats, str)\n"
+        "        else (list(_raw_cats) if isinstance(_raw_cats, (list, tuple, set, frozenset)) else [])\n"
+        "    )\n"
         "    if not _using_tor and ('onions' in _norm_cats or module_name in ('ahmia', 'torch')):\n"
         "        return None\n"
     )
@@ -2688,15 +2954,27 @@ def patch_engines_fast_load(content: str, path: str) -> str:
                 content = content.replace(target_fb, "        return None\n" + fast_load_code + "    try:", 1)
             else:
                 raise RuntimeError("Could not find injection point in engines/__init__.py for fast-load")
-    elif "engine_data.get('categories', [])" in content:
-        content = content.replace("engine_data.get('categories', [])", "(engine_data.get('categories') or ())")
+    else:
+        if "engine_data.get('categories', [])" in content:
+            content = content.replace("engine_data.get('categories', [])", "(engine_data.get('categories') or ())")
+        old_norm = "    _norm_cats = [c.strip() for c in _raw_cats.split(',')] if isinstance(_raw_cats, str) else list(_raw_cats)\n"
+        new_norm = (
+            "    _norm_cats = (\n"
+            "        [c.strip() for c in _raw_cats.split(',')]\n"
+            "        if isinstance(_raw_cats, str)\n"
+            "        else (list(_raw_cats) if isinstance(_raw_cats, (list, tuple, set, frozenset)) else [])\n"
+            "    )\n"
+        )
+        if old_norm in content:
+            content = content.replace(old_norm, new_norm, 1)
 
-    old_log = "logger.error(\n                f\"(PID {os.getpid()}) {engine_data.get('name', '???')}: can't register engine (loading engine failed)\"\n            )"
-    new_log = "logger.debug(\n                f\"(PID {os.getpid()}) {engine_data.get('name', '???')}: can't register engine (loading engine skipped or failed)\"\n            )"
-    if old_log in content:
-        content = content.replace(old_log, new_log)
-    if old_log_fmt in content:
-        content = content.replace(old_log_fmt, new_log_fmt)
+    # Restore real registration failures back to logger.error (do not hide errors at debug level)
+    downgraded_log = "logger.debug(\n                f\"(PID {os.getpid()}) {engine_data.get('name', '???')}: can't register engine (loading engine skipped or failed)\"\n            )"
+    restored_log = "logger.error(\n                f\"(PID {os.getpid()}) {engine_data.get('name', '???')}: can't register engine (loading engine failed)\"\n            )"
+    if downgraded_log in content:
+        content = content.replace(downgraded_log, restored_log)
+    if downgraded_log_fmt in content:
+        content = content.replace(downgraded_log_fmt, old_log_fmt)
 
     return content
 
@@ -2836,10 +3114,13 @@ def patch_online_captcha(content, path):
     if (
         "except SearxEngineCaptchaException as e:" in content
         and "except SearxEngineTooManyRequestsException as e:" in content
+        and "except SearxEngineAccessDeniedException as e:" in content
+        and "def _parse_retry_after_header" in content
         and ("parsedate_to_datetime" in content or "return max(5, min(v, 900))" not in content)
         and ("datetime.timezone.utc" in content or "return max(5, min(v, 900))" not in content)
         and ("hdr.isascii()" in content or "return max(5, min(v, 900))" not in content)
         and "e.suspended_time = min(e.suspended_time, retry_after)" not in content
+        and "min(e.suspended_time, 900)" not in content
         and "utcnow" not in content
         and ("_ENGINE_SEMAPHORES" in content or "class OnlineProcessor" not in content)
         and ("_progressive_429_suspend" in content or "class OnlineProcessor" not in content)
@@ -2848,6 +3129,11 @@ def patch_online_captcha(content, path):
         and ("with self.suspended_status.lock:" in content or "class OnlineProcessor" not in content)
         and ("_get_engine_gap" in content or "class OnlineProcessor" not in content)
         and ("_LocalConcurrencyTimeout" in content or "class OnlineProcessor" not in content)
+        and (
+            "_ENGINE_LAST_REQ[self.engine.name] = max(_prev_t, _now_t + _eff_sl)" in content
+            or "class OnlineProcessor" not in content
+        )
+        and ("_sxng_timeit.default_timer()" in content or "class OnlineProcessor" not in content)
     ):
         return "ALREADY_APPLIED"
 
@@ -3335,8 +3621,106 @@ def patch_online_captcha(content, path):
         if _old_resv in content:
             content = content.replace(_old_resv, _new_resv, 1)
 
+    if (
+        "class OnlineProcessor" in content
+        and "_sxng_timeit" not in content
+        and "import time as _sxng_time\n" in content
+    ):
+        content = content.replace(
+            "import time as _sxng_time\n",
+            "import time as _sxng_time\nimport timeit as _sxng_timeit\n",
+            1,
+        )
+
+    # Upgrade prior pacing block (slept while holding semaphore and drifted _ENGINE_LAST_REQ)
+    # to shared-deadline reservation performed BEFORE acquiring _eng_sem.
+    _old_sem_sleep_block = (
+        "            _eng_sem = _get_engine_semaphore(self.engine.name)\n"
+        "            _sem_wait = max(0.1, min(2.0, timeout_limit)) if isinstance(timeout_limit, (int, float)) and not isinstance(timeout_limit, bool) and timeout_limit > 0 else 1.0\n"
+        "            _acquired = _eng_sem.acquire(timeout=_sem_wait)\n"
+        "            if not _acquired:\n"
+        "                raise _LocalConcurrencyTimeout('Engine concurrency slot timed out')\n"
+        "            try:\n"
+        "                _gap_s = _get_engine_gap(self.engine.name)\n"
+        "                with _ENGINE_SEM_LOCK:\n"
+        "                    _now_t = _sxng_time.monotonic()\n"
+        "                    _prev_t = _ENGINE_LAST_REQ.get(self.engine.name, 0.0)\n"
+        "                    _target_t = max(_now_t, _prev_t + _gap_s)\n"
+        "                    _ENGINE_LAST_REQ[self.engine.name] = _target_t\n"
+        "                _sleep_s = _target_t - _now_t\n"
+        "                if _sleep_s > 0.0:\n"
+        "                    _max_sl = max(0.0, (timeout_limit - 0.5)) if isinstance(timeout_limit, (int, float)) and not isinstance(timeout_limit, bool) else _sleep_s\n"
+        "                    _eff_sl = min(_sleep_s + _sxng_random.uniform(0.01, 0.06), _max_sl)\n"
+        "                    if _eff_sl > 0.0:\n"
+        "                        _sxng_time.sleep(_eff_sl)\n"
+        "                try:\n"
+        "                    search_results = self._search_basic(query, params)\n"
+        "                except (SearxEngineTooManyRequestsException, SearxEngineCaptchaException, SearxEngineAccessDeniedException):\n"
+        "                    _bump_engine_gap(self.engine.name)\n"
+        "                    raise\n"
+        "                _decay_engine_gap(self.engine.name)\n"
+        "            finally:\n"
+        "                _eng_sem.release()\n"
+    )
+    _new_sem_sleep_block = (
+        "            _gap_s = _get_engine_gap(self.engine.name)\n"
+        "            with _ENGINE_SEM_LOCK:\n"
+        "                _now_t = _sxng_time.monotonic()\n"
+        "                _prev_t = _ENGINE_LAST_REQ.get(self.engine.name, 0.0)\n"
+        "                _target_t = max(_now_t, _prev_t + _gap_s)\n"
+        "                _sleep_s = _target_t - _now_t\n"
+        "                if isinstance(timeout_limit, (int, float)) and not isinstance(timeout_limit, bool) and timeout_limit > 0:\n"
+        "                    _elapsed = max(0.0, _sxng_timeit.default_timer() - start_time) if isinstance(start_time, (int, float)) and not isinstance(start_time, bool) else 0.0\n"
+        "                    _max_sl = max(0.0, timeout_limit - _elapsed - 0.5)\n"
+        "                else:\n"
+        "                    _max_sl = _sleep_s\n"
+        "                _eff_sl = min(_sleep_s, _max_sl)\n"
+        "                _ENGINE_LAST_REQ[self.engine.name] = max(_prev_t, _now_t + _eff_sl)\n"
+        "            if _eff_sl > 0.0:\n"
+        "                _sxng_time.sleep(_eff_sl)\n"
+        "            _eng_sem = _get_engine_semaphore(self.engine.name)\n"
+        "            if isinstance(timeout_limit, (int, float)) and not isinstance(timeout_limit, bool) and timeout_limit > 0:\n"
+        "                _elapsed_sem = max(0.0, _sxng_timeit.default_timer() - start_time) if isinstance(start_time, (int, float)) and not isinstance(start_time, bool) else 0.0\n"
+        "                _sem_wait = max(0.05, min(2.0, timeout_limit - _elapsed_sem))\n"
+        "            else:\n"
+        "                _sem_wait = 1.0\n"
+        "            _acquired = _eng_sem.acquire(timeout=_sem_wait)\n"
+        "            if not _acquired:\n"
+        "                raise _LocalConcurrencyTimeout('Engine concurrency slot timed out')\n"
+        "            try:\n"
+        "                try:\n"
+        "                    search_results = self._search_basic(query, params)\n"
+        "                except (SearxEngineTooManyRequestsException, SearxEngineCaptchaException, SearxEngineAccessDeniedException):\n"
+        "                    _bump_engine_gap(self.engine.name)\n"
+        "                    raise\n"
+        "                _decay_engine_gap(self.engine.name)\n"
+        "            finally:\n"
+        "                _eng_sem.release()\n"
+    )
+    if _old_sem_sleep_block in content:
+        content = content.replace(_old_sem_sleep_block, _new_sem_sleep_block, 1)
+    _old_last_req_assign = "                _ENGINE_LAST_REQ[self.engine.name] = _now_t + _eff_sl\n"
+    _new_last_req_assign = "                _ENGINE_LAST_REQ[self.engine.name] = max(_prev_t, _now_t + _eff_sl)\n"
+    if _old_last_req_assign in content:
+        content = content.replace(_old_last_req_assign, _new_last_req_assign, 1)
+
     if content == original:
-        return "ALREADY_APPLIED" if helper_present else content
+        _basic_done = (
+            helper_present
+            and "def _parse_retry_after_header" in content
+            and "except SearxEngineCaptchaException as e:" in content
+            and "except SearxEngineTooManyRequestsException as e:" in content
+            and "except SearxEngineAccessDeniedException as e:" in content
+            and "min(e.suspended_time, 900)" not in content
+            and (
+                "class OnlineProcessor" not in content
+                or (
+                    "_ENGINE_LAST_REQ[self.engine.name] = max(_prev_t, _now_t + _eff_sl)" in content
+                    and "_sxng_timeit.default_timer()" in content
+                )
+            )
+        )
+        return "ALREADY_APPLIED" if _basic_done else content
     return content
 
 
@@ -3360,11 +3744,43 @@ def _attach_response_to_raises(content: str) -> tuple[str, bool]:
         r"^(?P<indent>[ ]*)raise (?P<cls>SearxEngine(?:Captcha|AccessDenied|TooManyRequests)Exception)(?P<open>\()",
         re.MULTILINE,
     )
+    # When the input parses as valid Python, identify enclosing functions that do NOT
+    # have a `resp` parameter or local assignment so we never inject a NameError.
+    no_resp_spans: list[tuple[int, int]] = []
+    try:
+        tree = ast.parse(content)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                all_args = [a.arg for a in (node.args.posonlyargs + node.args.args + node.args.kwonlyargs)]
+                if node.args.vararg:
+                    all_args.append(node.args.vararg.arg)
+                if node.args.kwarg:
+                    all_args.append(node.args.kwarg.arg)
+                has_resp = "resp" in all_args
+                if not has_resp:
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store) and sub.id == "resp":
+                            has_resp = True
+                            break
+                if not has_resp and node.end_lineno is not None:
+                    no_resp_spans.append((node.lineno, node.end_lineno))
+    except SyntaxError:
+        no_resp_spans = []
+
+    def _in_no_resp_func(offset: int) -> bool:
+        if not no_resp_spans:
+            return False
+        lineno = content.count("\n", 0, offset) + 1
+        enclosing = [(end - start, start, end) for start, end in no_resp_spans if start <= lineno <= end]
+        return bool(enclosing)
+
     out = []
     pos = 0
     changed = False
     n = len(content)
     for match in pattern.finditer(content):
+        if _in_no_resp_func(match.start()):
+            continue
         # Find the matching close paren while ignoring parens inside string literals and comments.
         depth = 1
         i = match.end("open")
@@ -3548,39 +3964,68 @@ def patch_config_settings_yml_json_lite_format(content, path):
     """Ensure an existing user config/settings.yml permits the json_lite output format."""
     lines = content.splitlines(keepends=True)
     in_search = False
+    found_formats = False
     for idx, line in enumerate(lines):
-        if re.match(r"^search\s*:", line):
+        if re.match(r"^search[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?)?$", line):
             in_search = True
             continue
         if in_search and re.match(r"^\S", line):
             in_search = False
         if not in_search:
             continue
-        match = re.match(r"^(  formats\s*:\s*)(.*?)(\r?\n?)$", line)
+        match = re.match(r"^([ \t]+)(formats[ \t]*:[ \t]*)(.*?)(\r?\n?)$", line)
         if not match:
             continue
-        prefix, rest, nl = match.groups()
+        found_formats = True
+        fmt_indent, fmt_key, rest, nl = match.groups()
+        prefix = fmt_indent + fmt_key
         nl = nl or "\n"
-        if re.search(r"\bjson_lite\b", rest):
+        h_idx = _find_unquoted_hash(rest)
+        rest_code = (rest[:h_idx] if h_idx != -1 else rest).rstrip()
+        if re.search(r"\bjson_lite\b", rest_code):
             return "ALREADY_APPLIED"
-        if rest.startswith("["):
+        if rest_code.startswith("["):
             inline_raw = rest.rstrip()
-            comment_start = inline_raw.find(" #")
-            inline = inline_raw[:comment_start].rstrip() if comment_start != -1 else inline_raw
+            h_pos = _find_unquoted_hash(inline_raw)
+            inline = inline_raw[:h_pos].rstrip() if h_pos != -1 else inline_raw
             if not inline.endswith("]"):
-                continue
-            inner = inline[:-1].rstrip()
-            sep = ", " if inner and not inner.endswith(",") else " "
+                logger.warning("Malformed inline search.formats list in %s; cannot safely insert json_lite.", path)
+                return content
+            inner = inline[1:-1].strip()
             suffix = inline_raw[len(inline) :]
-            return "".join(lines[:idx]) + f"{prefix}{inner}{sep}json_lite]{suffix}{nl}" + "".join(lines[idx + 1 :])
-        if rest.strip() and not rest.strip().startswith("#"):
-            continue
+            if not inner:
+                return "".join(lines[:idx]) + f"{prefix}[json_lite]{suffix}{nl}" + "".join(lines[idx + 1 :])
+            sep = " " if inner.endswith(",") else ", "
+            return "".join(lines[:idx]) + f"{prefix}[{inner}{sep}json_lite]{suffix}{nl}" + "".join(lines[idx + 1 :])
+        if rest_code:
+            logger.warning("Unexpected scalar search.formats value in %s; cannot safely insert json_lite.", path)
+            return content
+        fmt_col = len(fmt_indent.expandtabs(8))
+        item_indent = fmt_indent + "  "
         insert_at = idx + 1
-        while insert_at < len(lines) and (re.match(r"^    -\s", lines[insert_at]) or not lines[insert_at].strip()):
-            if re.search(r"\bjson_lite\b", lines[insert_at]):
-                return "ALREADY_APPLIED"
-            insert_at += 1
-        return "".join(lines[:insert_at]) + f"    - json_lite{nl}" + "".join(lines[insert_at:])
+        while insert_at < len(lines):
+            cand = lines[insert_at]
+            if not cand.strip() or cand.lstrip(" \t").startswith("#"):
+                insert_at += 1
+                continue
+            cand_m = re.match(r"^([ \t]+)-(?:[ \t]+|$)(.*)$", cand)
+            if cand_m and len(cand_m.group(1).expandtabs(8)) > fmt_col:
+                item_indent = cand_m.group(1)
+                c_rest = cand_m.group(2)
+                c_hash = _find_unquoted_hash(c_rest)
+                c_code = c_rest[:c_hash] if c_hash != -1 else c_rest
+                if re.search(r"\bjson_lite\b", c_code):
+                    return "ALREADY_APPLIED"
+                insert_at += 1
+                continue
+            break
+        while insert_at > idx + 1 and (
+            not lines[insert_at - 1].strip() or lines[insert_at - 1].lstrip(" \t").startswith("#")
+        ):
+            insert_at -= 1
+        return "".join(lines[:insert_at]) + f"{item_indent}- json_lite{nl}" + "".join(lines[insert_at:])
+    if not found_formats:
+        logger.debug("search.formats not configured in %s; inherits defaults including json_lite.", path)
     return "ALREADY_APPLIED"
 
 
@@ -3605,29 +4050,36 @@ def patch_config_settings_yml(content, path):
 
 # --- Patch 13: webapp.py (register SearXNG Next AI WebUI & /deep_search routes) ---
 def patch_webapp_ai_webui(content, path):
+    start_marker = "# --- GenAI Next WebUI Integration ---"
+    end_marker = "# --- End GenAI Next WebUI Integration ---"
     required_anchors = (
-        "# --- GenAI Next WebUI Integration ---",
+        start_marker,
+        end_marker,
         "_webui_next.register_next_webui(app, sys.modules.get(__name__))",
     )
-    has_def_run = bool(re.search(r"(?m)^def run\s*\(", content))
-    already_at_run = bool(
-        re.search(
-            r"(?m)# --- GenAI Next WebUI Integration ---[\s\S]{1,1200}?^def run\s*\(",
-            content,
-        )
-    )
+    run_m = re.search(r"(?m)^def run\s*\(", content)
+    has_def_run = run_m is not None
+    start_pos = content.find(start_marker)
+    end_pos = content.find(end_marker)
+    already_at_run = bool(run_m is not None and 0 <= start_pos < end_pos < run_m.start())
     if all(anchor in content for anchor in required_anchors) and (not has_def_run or already_at_run):
         return "ALREADY_APPLIED"
 
-    # Remove any previous integration block for idempotency without eating scrape helpers
+    # Remove any previous integration block cleanly using explicit end marker first,
+    # then legacy marker-less fallback stopping before adjacent blocks and def run(.
     content = _strip_repeated_blocks(
         content,
-        r"(?s)\n+# --- GenAI Next WebUI Integration ---.*?(?=\n# --- GenAI Scrape Helpers ---|\n@app\.route|\ndef run\s*\(|\Z)",
+        r"(?s)\n?# --- GenAI Next WebUI Integration ---.*?\n# --- End GenAI Next WebUI Integration ---\n?",
+        "\n",
+    )
+    content = _strip_repeated_blocks(
+        content,
+        r"(?s)\n+# --- GenAI Next WebUI Integration ---.*?(?=\n# --- GenAI Scrape Helpers ---|\n# --- Lightweight Runtime|\n@app\.route|\ndef run\s*\(|\Z)",
     )
 
-    integration_code = """
+    integration_code = f"""
 
-# --- GenAI Next WebUI Integration ---
+{start_marker}
 try:
     _tools_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', '..', 'tools'))
     if os.path.isdir(_tools_dir) and _tools_dir not in sys.path:
@@ -3638,6 +4090,7 @@ except Exception as _webui_exc:
     if os.environ.get('SEARXNG_API_KEY') or os.environ.get('SEARXNG_API_KEYS'):
         raise RuntimeError('SearXNG Next AI WebUI initialization failed while API key auth is configured') from _webui_exc
     logger.warning('Could not initialize SearXNG Next AI WebUI: %s', _webui_exc)
+{end_marker}
 
 """
 
@@ -3830,11 +4283,11 @@ def patch_simple_results_ai_webui(content, path):
 
 # --- Patch 17: settings_loader.py (quoted and whitespace-padded SEARXNG_SETTINGS_PATH) ---
 def patch_settings_loader(content: str, path: str) -> str:
-    """Normalize quotes and whitespace around SEARXNG_SETTINGS_PATH in settings_loader.py."""
+    """Normalize balanced quotes and whitespace around SEARXNG_SETTINGS_PATH in settings_loader.py."""
     required_anchors = (
         'raw_path = os.environ.get("SEARXNG_SETTINGS_PATH", "").strip()',
-        "settings_path = raw_path.strip('\"\\'').strip()",
-        "settings_yml = settings_yml.strip().strip('\"\\'').strip()",
+        "while len(settings_path) >= 2 and settings_path[0] == settings_path[-1] and settings_path[0] in ('\"', \"'\"):",
+        "while len(settings_yml) >= 2 and settings_yml[0] == settings_yml[-1] and settings_yml[0] in ('\"', \"'\"):",
     )
     if all(anchor in content for anchor in required_anchors):
         return "ALREADY_APPLIED"
@@ -3844,18 +4297,26 @@ def patch_settings_loader(content: str, path: str) -> str:
         r'([ \t]*)settings_path\s*=\s*os\.environ\.get\(\s*["\']SEARXNG_SETTINGS_PATH["\']'
         r'(?:\s*,\s*["\'][^"\']*["\'])?\s*\)(?:\.strip\([^\)]*\))?'
     )
+    old_block1_pattern = (
+        r'([ \t]*)raw_path = os\.environ\.get\("SEARXNG_SETTINGS_PATH", ""\)\.strip\(\)\n'
+        r'[ \t]*settings_path = raw_path\.strip\(\'"\\\'\'\)\.strip\(\)\n'
+        r"[ \t]*while settings_path\.startswith\(\('\"', \"'\"\)\) or settings_path\.endswith\(\('\"', \"'\"\)\):\n"
+        r'[ \t]*settings_path = settings_path\.strip\(\'"\\\'\'\)\.strip\(\)'
+    )
 
     def _replace_user_cfg(m: re.Match[str]) -> str:
         indent = m.group(1)
         return (
             f'{indent}raw_path = os.environ.get("SEARXNG_SETTINGS_PATH", "").strip()\n'
-            f"{indent}settings_path = raw_path.strip('\"\\'').strip()\n"
-            f"{indent}while settings_path.startswith(('\"', \"'\")) or settings_path.endswith(('\"', \"'\")):\n"
-            f"{indent}    settings_path = settings_path.strip('\"\\'').strip()"
+            f"{indent}settings_path = raw_path\n"
+            f"{indent}while len(settings_path) >= 2 and settings_path[0] == settings_path[-1] and settings_path[0] in ('\"', \"'\"):\n"
+            f"{indent}    settings_path = settings_path[1:-1].strip()"
         )
 
-    if 'raw_path = os.environ.get("SEARXNG_SETTINGS_PATH", "").strip()' not in content:
-        content, count1 = re.subn(target1_pattern, _replace_user_cfg, content, count=1)
+    if required_anchors[1] not in content:
+        content, count1 = re.subn(old_block1_pattern, _replace_user_cfg, content, count=1)
+        if count1 == 0:
+            content, count1 = re.subn(target1_pattern, _replace_user_cfg, content, count=1)
         if count1 == 0:
             raise RuntimeError(
                 f"Patch failed for {path}: Could not locate settings_path assignment in get_user_cfg_folder."
@@ -3867,20 +4328,30 @@ def patch_settings_loader(content: str, path: str) -> str:
         r'(?:\s*,\s*["\'][^"\']*["\'])?\s*\)\r?\n'
         r"[ \t]*if settings_yml and Path\(settings_yml\)\.is_file\(\):"
     )
+    old_block2_pattern = (
+        r'([ \t]*)settings_yml = os\.environ\.get\("SEARXNG_SETTINGS_PATH"\)\n'
+        r"[ \t]*if settings_yml:\n"
+        r'[ \t]*settings_yml = settings_yml\.strip\(\)\.strip\(\'"\\\'\'\)\.strip\(\)\n'
+        r"[ \t]*while settings_yml\.startswith\(\('\"', \"'\"\)\) or settings_yml\.endswith\(\('\"', \"'\"\)\):\n"
+        r'[ \t]*settings_yml = settings_yml\.strip\(\'"\\\'\'\)\.strip\(\)\n'
+        r"[ \t]*if settings_yml and Path\(settings_yml\)\.is_file\(\):"
+    )
 
     def _replace_load_settings(m: re.Match[str]) -> str:
         indent = m.group(1)
         return (
             f'{indent}settings_yml = os.environ.get("SEARXNG_SETTINGS_PATH")\n'
             f"{indent}if settings_yml:\n"
-            f"{indent}    settings_yml = settings_yml.strip().strip('\"\\'').strip()\n"
-            f"{indent}    while settings_yml.startswith(('\"', \"'\")) or settings_yml.endswith(('\"', \"'\")):\n"
-            f"{indent}        settings_yml = settings_yml.strip('\"\\'').strip()\n"
+            f"{indent}    settings_yml = settings_yml.strip()\n"
+            f"{indent}    while len(settings_yml) >= 2 and settings_yml[0] == settings_yml[-1] and settings_yml[0] in ('\"', \"'\"):\n"
+            f"{indent}        settings_yml = settings_yml[1:-1].strip()\n"
             f"{indent}if settings_yml and Path(settings_yml).is_file():"
         )
 
-    if "settings_yml = settings_yml.strip().strip('\"\\'').strip()" not in content:
-        content, count2 = re.subn(target2_pattern, _replace_load_settings, content, count=1)
+    if required_anchors[2] not in content:
+        content, count2 = re.subn(old_block2_pattern, _replace_load_settings, content, count=1)
+        if count2 == 0:
+            content, count2 = re.subn(target2_pattern, _replace_load_settings, content, count=1)
         if count2 == 0:
             raise RuntimeError(f"Patch failed for {path}: Could not locate load_settings environment variable check.")
 
@@ -3889,10 +4360,17 @@ def patch_settings_loader(content: str, path: str) -> str:
 
 # --- Patch 18: autocomplete.py (request timeout & exception resilience) ---
 def patch_autocomplete_timeout(content: str, path: str) -> str:
-    """Ensure autocomplete requests use an explicit timeout and do not discard kwargs or crash on errors."""
+    """Ensure autocomplete requests use an explicit bounded timeout and do not discard kwargs or crash on errors."""
+    timeout_expr = (
+        '_rt = float(settings.get("outgoing", {}).get("request_timeout", 3.0) or 3.0)\n'
+        '        kwargs["timeout"] = max(0.1, min(_rt, 3.0)) if (_rt == _rt and 0.0 < _rt < float("inf")) else 3.0'
+    )
+    old_timeout_line = (
+        'kwargs["timeout"] = min(float(settings.get("outgoing", {}).get("request_timeout", 3.0) or 3.0), 3.0)'
+    )
     required_anchors = (
         "def update_kwargs(kwargs: dict[str, t.Any]) -> None:",
-        'min(float(settings.get("outgoing", {}).get("request_timeout", 3.0) or 3.0), 3.0)',
+        timeout_expr,
         "except (RequestException, SearxEngineResponseException, Exception):",
     )
     if all(anchor in content for anchor in required_anchors):
@@ -3914,7 +4392,7 @@ def patch_autocomplete_timeout(content: str, path: str) -> str:
     replacement1 = (
         "def update_kwargs(kwargs: dict[str, t.Any]) -> None:\n"
         '    if "timeout" not in kwargs:\n'
-        '        kwargs["timeout"] = min(float(settings.get("outgoing", {}).get("request_timeout", 3.0) or 3.0), 3.0)\n'
+        f"        {timeout_expr}\n"
         '    kwargs["raise_for_httperror"] = True\n\n\n'
         'def get(*args: t.Any, **kwargs: t.Any) -> "SXNG_Response":\n'
         "    update_kwargs(kwargs)\n"
@@ -3927,6 +4405,8 @@ def patch_autocomplete_timeout(content: str, path: str) -> str:
         content, c1 = re.subn(target1_pattern, replacement1, content, count=1)
         if c1 == 0:
             raise RuntimeError(f"Patch failed for {path}: Could not locate update_kwargs in autocomplete.py.")
+    elif old_timeout_line in content:
+        content = content.replace(old_timeout_line, timeout_expr, 1)
 
     # 2. Update search_autocomplete to catch Exception
     if "except (RequestException, SearxEngineResponseException, Exception):" not in content:
@@ -4652,16 +5132,227 @@ def patch_network_resilience(content: str, path: str) -> str:
 
         return out
 
+    def _ensure_v5_hardening(text: str) -> str:
+        out = text
+
+        # A) Bounded LRU client cache constants and helpers
+        if "_MAX_CACHED_CLIENTS" not in out:
+            out = out.replace(
+                "_PROXY_USE_SEQ = 0\n",
+                "_PROXY_USE_SEQ = 0\n_MAX_CACHED_CLIENTS = 64\n_CLIENT_EVICT_GRACE_SEC = 15.0\n",
+                1,
+            )
+
+        if "def _is_proxy_error(" not in out:
+            _proxy_err_fn = (
+                "\n\ndef _is_proxy_error(exc: BaseException) -> bool:\n"
+                '    """Return True when *exc* indicates a proxy/tunnel failure rather than an origin error."""\n'
+                "    _px_cls = globals().get('ProxyError')\n"
+                "    if _px_cls is not None and isinstance(exc, _px_cls):\n"
+                "        return True\n"
+                "    _name = type(exc).__name__.lower()\n"
+                "    if 'proxy' in _name or 'socks' in _name:\n"
+                "        return True\n"
+                "    _msg = str(exc).lower()\n"
+                "    if any(_tok in _msg for _tok in ('proxy', 'socks', 'tunnel', 'connect to proxy', '407 ')):\n"
+                "        return True\n"
+                "    return False\n"
+            )
+            _anchor_ra = "\ndef _parse_short_retry_after("
+            if _anchor_ra in out:
+                out = out.replace(_anchor_ra, _proxy_err_fn + "\n" + _anchor_ra, 1)
+
+        # B) Repo-root config/proxy_pool.txt takes precedence over os.getcwd(), utf-8-sig, UnicodeDecodeError
+        _old_cands = (
+            "    candidates = []\n"
+            '    _env_path = _sxng_net_os.environ.get("SEARXNG_PROXY_FILE", "").strip()\n'
+            "    if _env_path:\n"
+            "        candidates.append(_env_path)\n"
+            '    candidates.append(_sxng_net_os.path.join(_sxng_net_os.getcwd(), "config", "proxy_pool.txt"))\n'
+            "    try:\n"
+            "        _here = _sxng_net_os.path.dirname(_sxng_net_os.path.abspath(__file__))\n"
+            '        _root = _sxng_net_os.path.abspath(_sxng_net_os.path.join(_here, "..", "..", "..", "..", ".."))\n'
+            '        candidates.append(_sxng_net_os.path.join(_root, "config", "proxy_pool.txt"))\n'
+            "    except Exception:\n"
+            "        pass\n"
+        )
+        _new_cands = (
+            "    candidates = []\n"
+            '    _env_path = _sxng_net_os.environ.get("SEARXNG_PROXY_FILE", "").strip()\n'
+            "    if _env_path:\n"
+            "        candidates.append(_env_path)\n"
+            "    try:\n"
+            "        _here = _sxng_net_os.path.dirname(_sxng_net_os.path.abspath(__file__))\n"
+            '        _root = _sxng_net_os.path.abspath(_sxng_net_os.path.join(_here, "..", "..", "..", "..", ".."))\n'
+            '        candidates.append(_sxng_net_os.path.join(_root, "config", "proxy_pool.txt"))\n'
+            "    except Exception:\n"
+            "        pass\n"
+            '    candidates.append(_sxng_net_os.path.join(_sxng_net_os.getcwd(), "config", "proxy_pool.txt"))\n'
+        )
+        if _old_cands in out:
+            out = out.replace(_old_cands, _new_cands, 1)
+
+        out = out.replace(
+            '            with open(_cand, "r", encoding="utf-8") as _fh:\n                _raw = _fh.read()\n        except OSError:\n',
+            '            with open(_cand, "r", encoding="utf-8-sig") as _fh:\n                _raw = _fh.read()\n        except (OSError, UnicodeDecodeError):\n',
+        )
+
+        # C) Safe comment stripping that keeps '#' inside URL userinfo (e.g., user:123#456@proxy:8080)
+        if "def _strip_proxy_comment(" not in out:
+            _strip_fn = (
+                "def _strip_proxy_comment(raw_line: str) -> str:\n"
+                '    """Strip YAML/hash comments without truncating `#` inside URL `userinfo@`."""\n'
+                "    _n = len(raw_line)\n"
+                "    for _i, _ch in enumerate(raw_line):\n"
+                '        if _ch != "#":\n'
+                "            continue\n"
+                "        if _i == 0 or raw_line[_i - 1].isspace():\n"
+                "            return raw_line[:_i]\n"
+                "        _tail = raw_line[_i + 1 :]\n"
+                "        _tok_end = len(_tail)\n"
+                "        for _sep_ch in (' ', '\\t', '/', ',', ';'):\n"
+                "            _pos = _tail.find(_sep_ch)\n"
+                "            if _pos != -1 and _pos < _tok_end:\n"
+                "                _tok_end = _pos\n"
+                '        if "@" in _tail[:_tok_end]:\n'
+                "            continue\n"
+                "        return raw_line[:_i]\n"
+                "    return raw_line\n\n\n"
+            )
+            _pool_anchor = "def _get_proxy_pool() -> tuple[str, ...]:\n"
+            if _pool_anchor in out:
+                out = out.replace(_pool_anchor, _strip_fn + _pool_anchor, 1)
+        out = out.replace(
+            '        _clean = _raw_line.split("#", 1)[0]\n',
+            "        _clean = _strip_proxy_comment(_raw_line)\n",
+        )
+
+        # D) Bounded LRU eviction with deferred grace-window aclose() for rotated AsyncClients
+        if "'_retired_clients'" not in out:
+            out = out.replace(
+                "        '_last_request_at',\n    )",
+                "        '_last_request_at',\n        '_retired_clients',\n    )",
+                1,
+            )
+        if "self._retired_clients" not in out:
+            out = out.replace(
+                "        self._last_request_at = 0.0\n",
+                "        self._last_request_at = 0.0\n        self._retired_clients = []\n",
+                1,
+            )
+        _old_evict_block = (
+            "            if len(self._clients) > 64:\n"
+            "                for _ck in [k for k, v in list(self._clients.items()) if v.is_closed]:\n"
+            "                    self._clients.pop(_ck, None)\n"
+            "            self._clients[key] = client\n"
+            "        _cl = self._clients[key]\n"
+        )
+        _new_evict_block = (
+            "            _evict_now = _sxng_net_time.monotonic()\n"
+            "            _retired = getattr(self, '_retired_clients', None)\n"
+            "            if _retired is None:\n"
+            "                _retired = []\n"
+            "            _to_close_now = []\n"
+            "            while _retired and (_retired[0][0] <= _evict_now or len(_retired) > _MAX_CACHED_CLIENTS):\n"
+            "                _to_close_now.append(_retired.pop(0)[1])\n"
+            "            for _ck in [k for k, v in list(self._clients.items()) if v.is_closed]:\n"
+            "                self._clients.pop(_ck, None)\n"
+            "            while len(self._clients) >= _MAX_CACHED_CLIENTS:\n"
+            "                _oldest_k = next(iter(self._clients))\n"
+            "                _oldest_cl = self._clients.pop(_oldest_k)\n"
+            "                if not getattr(_oldest_cl, 'is_closed', False):\n"
+            "                    _retired.append((_evict_now + _CLIENT_EVICT_GRACE_SEC, _oldest_cl))\n"
+            "            while len(_retired) > _MAX_CACHED_CLIENTS:\n"
+            "                _to_close_now.append(_retired.pop(0)[1])\n"
+            "            self._clients[key] = client\n"
+            "            for _rcl in _to_close_now:\n"
+            "                try:\n"
+            "                    if not getattr(_rcl, 'is_closed', False):\n"
+            "                        await _rcl.aclose()\n"
+            "                except Exception:\n"
+            "                    pass\n"
+            "        else:\n"
+            "            _hit_cl = self._clients.pop(key)\n"
+            "            self._clients[key] = _hit_cl\n"
+            "            _evict_now = _sxng_net_time.monotonic()\n"
+            "            _retired = getattr(self, '_retired_clients', None)\n"
+            "            if _retired:\n"
+            "                _expired = []\n"
+            "                while _retired and _retired[0][0] <= _evict_now:\n"
+            "                    _expired.append(_retired.pop(0)[1])\n"
+            "                for _rcl in _expired:\n"
+            "                    try:\n"
+            "                        if not getattr(_rcl, 'is_closed', False):\n"
+            "                            await _rcl.aclose()\n"
+            "                    except Exception:\n"
+            "                        pass\n"
+            "        _cl = self._clients[key]\n"
+        )
+        if (
+            "_MAX_CACHED_CLIENTS" in out
+            and "len(self._clients) >= _MAX_CACHED_CLIENTS" not in out
+            and _old_evict_block in out
+        ):
+            out = out.replace(_old_evict_block, _new_evict_block, 1)
+
+        _old_aclose = "        await asyncio.gather(*[close_client(client) for client in self._clients.values()], return_exceptions=False)\n"
+        _new_aclose = (
+            "        _retired_all = list(getattr(self, '_retired_clients', None) or ())\n"
+            "        if getattr(self, '_retired_clients', None) is not None:\n"
+            "            self._retired_clients.clear()\n"
+            "        _all_cls = list(self._clients.values()) + [_c for _, _c in _retired_all]\n"
+            "        self._clients.clear()\n"
+            "        await asyncio.gather(*[close_client(client) for client in _all_cls], return_exceptions=False)\n"
+        )
+        if _old_aclose in out and "_retired_all" not in out:
+            out = out.replace(_old_aclose, _new_aclose, 1)
+
+        # E) Distinguish proxy errors from origin errors before penalizing proxy pool entries
+        _raw_pen = "                _penalize_proxy(getattr(client, '_sxng_proxy_url', None), base=15.0, cap=120.0)\n"
+        _guarded_pen = (
+            "                if _is_proxy_error(e):\n"
+            "                    _penalize_proxy(getattr(client, '_sxng_proxy_url', None), base=15.0, cap=120.0)\n"
+        )
+        if _raw_pen in out and _guarded_pen not in out:
+            out = out.replace(_raw_pen, _guarded_pen)
+
+        # F) Check remaining timeout budget (_to_ok) before retrying on 403/405
+        _old_403_ra = (
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        if _ra is None or _ra <= 2.5:\n"
+            "                            _did_429_retry = True\n"
+            "                            _alts = [p for p in _IMPERSONATE_POOL if p != (_cur_imp or DEFAULT_IMPERSONATE)]\n"
+            "                            kwargs_clients['impersonate'] = _sxng_net_random.choice(_alts)\n"
+            "                            self._logger.debug('Retrying %s after %s with profile %s',"
+        )
+        _new_403_ra = (
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        _req_to = kwargs.get('timeout')\n"
+            "                        _to_ok = True\n"
+            "                        if isinstance(_req_to, (int, float)) and not isinstance(_req_to, bool) and _req_to > 0:\n"
+            "                            _to_ok = (_req_to - (response.elapsed.total_seconds() if getattr(response, 'elapsed', None) is not None else 0.0)) > (float(_ra if _ra is not None else 0.4) + 0.8)\n"
+            "                        if _to_ok and (_ra is None or _ra <= 2.5):\n"
+            "                            _did_429_retry = True\n"
+            "                            _alts = [p for p in _IMPERSONATE_POOL if p != (_cur_imp or DEFAULT_IMPERSONATE)]\n"
+            "                            kwargs_clients['impersonate'] = _sxng_net_random.choice(_alts)\n"
+            "                            self._logger.debug('Retrying %s after %s with profile %s',"
+        )
+        if _old_403_ra in out:
+            out = out.replace(_old_403_ra, _new_403_ra, 1)
+
+        return out
+
     if marker_v5 in content:
-        return "ALREADY_APPLIED"
+        upgraded = _ensure_v5_hardening(content)
+        return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v4 in content:
-        upgraded = _upgrade_v5(content)
+        upgraded = _ensure_v5_hardening(_upgrade_v5(content))
         return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v3 in content:
-        upgraded = _upgrade_v5(_upgrade_v4(content))
+        upgraded = _ensure_v5_hardening(_upgrade_v5(_upgrade_v4(content)))
         return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v2 in content:
-        upgraded = _upgrade_v5(_upgrade_v4(_upgrade_v3(content)))
+        upgraded = _ensure_v5_hardening(_upgrade_v5(_upgrade_v4(_upgrade_v3(content))))
         return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v1 in content:
         content = content.replace(marker_v1, marker, 1)
@@ -4692,7 +5383,7 @@ def patch_network_resilience(content: str, path: str) -> str:
             "                        if _to_ok and (_ra is None or _ra <= 2.5):\n",
             1,
         )
-        return _upgrade_v5(_upgrade_v4(_upgrade_v3(content)))
+        return _ensure_v5_hardening(_upgrade_v5(_upgrade_v4(_upgrade_v3(content))))
 
     helper_block = f"""
 
@@ -4849,7 +5540,7 @@ def _is_hard_challenge_response(response: t.Any) -> bool:
     if old_call in updated:
         updated = updated.replace(old_call, new_call, 1)
 
-    updated = _upgrade_v5(_upgrade_v4(_upgrade_v3(updated)))
+    updated = _ensure_v5_hardening(_upgrade_v5(_upgrade_v4(_upgrade_v3(updated))))
     return "ALREADY_APPLIED" if updated == content else updated
 
 
@@ -4869,8 +5560,65 @@ def patch_results_relevance_boost(content: str, path: str) -> str:
     """Apply fast zero-dep query-relevance multiplier [0.82, 1.35] in ResultContainer.close()."""
     marker_v1 = "# --- SXNG Query Relevance Boost ---"
     marker = "# --- SXNG Query Relevance Boost v2 ---"
-    if marker in content:
+    if marker in content and "_SXNG_JP_STOP_PHRASES" in content and r"[a-z0-9_+#.-]{1,}" in content:
         return "ALREADY_APPLIED"
+    if marker in content and ("_SXNG_JP_STOP_PHRASES" not in content or r"[a-z0-9_+#.-]{1,}" not in content):
+        content = content.replace(
+            '_SXNG_WORD_RE = _sxng_rel_re.compile(r"[a-z0-9_+#.-]{2,}")',
+            '_SXNG_WORD_RE = _sxng_rel_re.compile(r"[a-z0-9_+#.-]{1,}")\n_SXNG_JP_STOP_PHRASES = ("について",)',
+            1,
+        )
+        content = content.replace(
+            "    for w in _SXNG_WORD_RE.findall(non_cjk):\n"
+            '        w = w.strip(".-_") or w\n'
+            "        if w and w not in _SXNG_STOP:\n"
+            "            toks.add(w)\n",
+            "    for w in _SXNG_WORD_RE.findall(non_cjk):\n"
+            '        w = w.strip(".-_") or w\n'
+            "        if not w or w in _SXNG_STOP:\n"
+            "            continue\n"
+            '        if len(w) == 1 and w not in ("c", "r", "d", "v", "q") and not w.isdigit():\n'
+            "            continue\n"
+            "        toks.add(w)\n",
+            1,
+        )
+        content = content.replace(
+            "    for block in _SXNG_CJK_RE.findall(norm):\n",
+            "    for _raw_block in _SXNG_CJK_RE.findall(norm):\n"
+            "        _sub_blocks = [_raw_block]\n"
+            "        for _phrase in _SXNG_JP_STOP_PHRASES:\n"
+            "            _next_blocks = []\n"
+            "            for _sb in _sub_blocks:\n"
+            "                _next_blocks.extend(_part for _part in _sb.split(_phrase) if _part)\n"
+            "            _sub_blocks = _next_blocks\n"
+            "        for block in _sub_blocks:\n",
+            1,
+        )
+        # Indent body of `for block in _sub_blocks:` once
+        content = content.replace(
+            "        for block in _sub_blocks:\n"
+            "        n = len(block)\n"
+            "        if n == 1:\n"
+            "            if block not in _SXNG_STOP:\n"
+            "                toks.add(block)\n"
+            "        else:\n"
+            "            for i in range(n - 1):\n"
+            "                bg = block[i : i + 2]\n"
+            "                if bg not in _SXNG_STOP:\n"
+            "                    toks.add(bg)\n",
+            "        for block in _sub_blocks:\n"
+            "            n = len(block)\n"
+            "            if n == 1:\n"
+            "                if block not in _SXNG_STOP:\n"
+            "                    toks.add(block)\n"
+            "            else:\n"
+            "                for i in range(n - 1):\n"
+            "                    bg = block[i : i + 2]\n"
+            "                    if bg not in _SXNG_STOP:\n"
+            "                        toks.add(bg)\n",
+            1,
+        )
+        return content
     if marker_v1 in content:
         content = content.replace(marker_v1, marker, 1)
         content = content.replace(
@@ -4901,10 +5649,11 @@ import unicodedata as _sxng_rel_ud
 _SXNG_STOP = frozenset({{
     "a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "by", "at",
     "is", "are", "was", "were", "be", "how", "what", "why", "when", "where", "which",
-    "の", "に", "は", "を", "が", "で", "て", "と", "も", "へ", "や", "から", "について",
+    "i", "の", "に", "は", "を", "が", "で", "て", "と", "も", "へ", "や", "から", "について",
 }})
 _SXNG_CJK_RE = _sxng_rel_re.compile(r"[\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uac00-\\ud7af]+")
-_SXNG_WORD_RE = _sxng_rel_re.compile(r"[a-z0-9_+#.-]{{2,}}")
+_SXNG_WORD_RE = _sxng_rel_re.compile(r"[a-z0-9_+#.-]{{1,}}")
+_SXNG_JP_STOP_PHRASES = ("について",)
 
 
 def _sxng_rel_tokens(text: str) -> set[str]:
@@ -4915,18 +5664,28 @@ def _sxng_rel_tokens(text: str) -> set[str]:
     non_cjk = _SXNG_CJK_RE.sub(" ", norm)
     for w in _SXNG_WORD_RE.findall(non_cjk):
         w = w.strip(".-_") or w
-        if w and w not in _SXNG_STOP:
-            toks.add(w)
-    for block in _SXNG_CJK_RE.findall(norm):
-        n = len(block)
-        if n == 1:
-            if block not in _SXNG_STOP:
-                toks.add(block)
-        else:
-            for i in range(n - 1):
-                bg = block[i : i + 2]
-                if bg not in _SXNG_STOP:
-                    toks.add(bg)
+        if not w or w in _SXNG_STOP:
+            continue
+        if len(w) == 1 and w not in ("c", "r", "d", "v", "q") and not w.isdigit():
+            continue
+        toks.add(w)
+    for _raw_block in _SXNG_CJK_RE.findall(norm):
+        _sub_blocks = [_raw_block]
+        for _phrase in _SXNG_JP_STOP_PHRASES:
+            _next_blocks = []
+            for _sb in _sub_blocks:
+                _next_blocks.extend(_part for _part in _sb.split(_phrase) if _part)
+            _sub_blocks = _next_blocks
+        for block in _sub_blocks:
+            n = len(block)
+            if n == 1:
+                if block not in _SXNG_STOP:
+                    toks.add(block)
+            else:
+                for i in range(n - 1):
+                    bg = block[i : i + 2]
+                    if bg not in _SXNG_STOP:
+                        toks.add(bg)
     return toks
 
 
@@ -5002,7 +5761,12 @@ def patch_brave_engine(content: str, path: str) -> str:
 def patch_mojeek_engine(content: str, path: str) -> str:
     """Fix missing logger import and classify IP-level 403 with a long cooldown."""
     marker = "# --- SXNG Mojeek anti-bot 403 handling ---"
-    if marker in content:
+    if (
+        marker in content
+        and "if resp.status_code >= 400:" in content
+        and "SearxEngineAccessDeniedException" in content
+        and re.search(r"(?m)^from searx\.exceptions import .*\bSearxEngineAccessDeniedException\b", content)
+    ):
         return "ALREADY_APPLIED"
     updated = content
     if "from searx import logger\n" not in updated:
@@ -5010,11 +5774,16 @@ def patch_mojeek_engine(content: str, path: str) -> str:
         if anchor not in updated:
             return content
         updated = updated.replace(anchor, "from searx import logger\n" + anchor, 1)
-    updated = updated.replace(
-        "from searx.exceptions import SearxEngineAPIException\n",
-        "from searx.exceptions import SearxEngineAPIException, SearxEngineAccessDeniedException\n",
-        1,
-    )
+    if not re.search(r"(?m)^from searx\.exceptions import .*\bSearxEngineAccessDeniedException\b", updated):
+        exc_re = re.compile(r"(?m)^(from searx\.exceptions import [^\r\n]+)$")
+        if exc_re.search(updated):
+            updated = exc_re.sub(r"\1, SearxEngineAccessDeniedException", updated, count=1)
+        else:
+            logger.warning("Could not import SearxEngineAccessDeniedException in %s", path)
+            return content
+    if marker in updated:
+        updated = updated.replace("    if resp.status_code >= 300:\n", "    if resp.status_code >= 400:\n", 1)
+        return updated if updated != content else "ALREADY_APPLIED"
     old_req = '    params["url"] = f"{base_url}/search?{urlencode(args)}"\n'
     new_req = '    params["raise_for_httperror"] = False\n' + old_req
     if old_req in updated and 'params["raise_for_httperror"] = False' not in updated:
@@ -5023,7 +5792,7 @@ def patch_mojeek_engine(content: str, path: str) -> str:
     new_resp = (
         'def response(resp: "SXNG_Response") -> EngineResults:\n'
         "    " + marker + "\n"
-        "    if resp.status_code >= 300:\n"
+        "    if resp.status_code >= 400:\n"
         '        if resp.status_code == 403 and "automated queries" in (resp.text or ""):\n'
         '            CACHE.set("chllg", None)\n'
         "            raise SearxEngineAccessDeniedException(suspended_time=3600)\n"
@@ -5121,7 +5890,7 @@ PATCH_SPECS = [
         patch_func=patch_webapp_scrape_route,
         severity=PatchSeverity.FEATURE,
         required_file=True,
-        expected_anchors=["def scrape()", "@app.route"],
+        expected_anchors=["@app.route('/search'", "def search"],
         diagnostic_hint="Injects /scrape SSRF-protected endpoint for AI coding agents into searx/webapp.py.",
     ),
     PatchSpec(
@@ -5132,8 +5901,8 @@ PATCH_SPECS = [
         severity=PatchSeverity.CRITICAL,
         required_file=True,
         expected_anchors=[
-            "# --- GenAI Next WebUI Integration ---",
-            "_webui_next.register_next_webui(app, sys.modules.get(__name__))",
+            "def run(",
+            "@app.route('/search'",
         ],
         diagnostic_hint="Registers /ai AI Studio and unified search endpoints in searx/webapp.py.",
     ),
@@ -5145,8 +5914,8 @@ PATCH_SPECS = [
         severity=PatchSeverity.FEATURE,
         required_file=True,
         expected_anchors=[
-            "_parse_retry_after_header",
-            "except SearxEngineCaptchaException",
+            "from .abstract import",
+            "SearxEngineCaptchaException",
         ],
         diagnostic_hint="Parses HTTP Retry-After header and logs engine suspension times.",
     ),
@@ -5157,7 +5926,7 @@ PATCH_SPECS = [
         patch_func=patch_raise_for_httperror,
         severity=PatchSeverity.FEATURE,
         required_file=True,
-        expected_anchors=["_exc.response = resp", "raise_for_block_page"],
+        expected_anchors=["def raise_for_httperror(", "if resp.status_code and resp.status_code >= 400:"],
         diagnostic_hint="Attaches response object to SearxEngine* exceptions so online.py can inspect Retry-After headers.",
     ),
     PatchSpec(
@@ -5197,7 +5966,7 @@ PATCH_SPECS = [
         patch_func=patch_simple_base_ai_webui,
         severity=PatchSeverity.FEATURE,
         required_file=False,
-        expected_anchors=['class="link_on_top_ai"'],
+        expected_anchors=["</body>"],
         diagnostic_hint="Injects AI Workspace navigation link and embed scripts into base.html.",
     ),
     PatchSpec(
@@ -5207,7 +5976,7 @@ PATCH_SPECS = [
         patch_func=patch_simple_index_ai_webui,
         severity=PatchSeverity.FEATURE,
         required_file=False,
-        expected_anchors=['class="sxng-ai-home-bar"'],
+        expected_anchors=["<h1>SearXNG</h1>"],
         diagnostic_hint="Injects AI Quick Actions bar into index.html.",
     ),
     PatchSpec(
@@ -5217,7 +5986,7 @@ PATCH_SPECS = [
         patch_func=patch_simple_results_ai_webui,
         severity=PatchSeverity.FEATURE,
         required_file=False,
-        expected_anchors=['id="sxng-ai-results-bar"'],
+        expected_anchors=['<div id="results" class="{{ only_template }}">'],
         diagnostic_hint="Injects AI Agent Toolkit bar into results.html.",
     ),
     PatchSpec(
@@ -5363,9 +6132,10 @@ PATCH_SPECS = [
         severity=PatchSeverity.CRITICAL,
         required_file=True,
         expected_anchors=[
-            "def update_kwargs(kwargs: dict[str, t.Any]) -> None:",
-            'min(float(settings.get("outgoing", {}).get("request_timeout", 3.0) or 3.0), 3.0)',
-            "except (RequestException, SearxEngineResponseException, Exception):",
+            "def update_kwargs(",
+            "def get(",
+            "def post(",
+            "SearxEngineResponseException",
         ],
         diagnostic_hint="Ensures autocompleter passes explicit timeout to get/post to prevent request thread hangs.",
     ),
@@ -5480,6 +6250,7 @@ def run_all_patches(
 ) -> list[PatchResult]:
     """Execute all patch specs in batch mode, capturing diagnostics for every failure."""
     results: list[PatchResult] = []
+    virtual_files: dict[str, str] | None = {} if dry_run else None
     for spec in specs:
         res = update_file(
             spec.target_path,
@@ -5492,6 +6263,7 @@ def run_all_patches(
             transaction=transaction,
             expected_anchors=spec.expected_anchors,
             diagnostic_hint=spec.diagnostic_hint,
+            virtual_files=virtual_files,
         )
         if isinstance(res, PatchResult):
             results.append(res)
@@ -5509,7 +6281,7 @@ def run_all_patches(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
+    parser = _PatchArgumentParser(
         description="Apply Windows compatibility and enhancement patches to SearXNG with enhanced error diagnostics."
     )
     parser.add_argument("--force", action="store_true", help="Ignore cache and re-apply all patches")
@@ -5543,8 +6315,12 @@ def main() -> int:
         norm_repo = os.path.realpath(REPO_ROOT)
         c_report = os.path.normcase(norm_report)
         c_repo = os.path.normcase(norm_repo)
-        if not (c_report.startswith(c_repo + os.sep) or c_report == c_repo):
-            raise ValueError("Report output must reside within repository directory.")
+        if not c_report.startswith(c_repo + os.sep):
+            msg = "Report output must reside within repository directory."
+            if args.json:
+                print(f"ERROR: {msg}", file=sys.stderr)
+                return EX_USAGE
+            parser.error(msg)
 
     if args.verbose:
         logger.setLevel(logging.DEBUG)
@@ -5583,6 +6359,7 @@ def main() -> int:
     results = run_all_patches(PATCH_SPECS, dry_run=args.check, transaction=transaction)
 
     # Process missing engines
+    disable_engines_failed = False
     engines_dir = os.path.join(SITE_PACKAGES, "searx", "engines")
     if os.path.exists(engines_dir) and not args.check:
         try:
@@ -5606,6 +6383,7 @@ def main() -> int:
                             transaction.record_original(cfg_file, pre_cfg)
                             logger.info(f"Marked missing engines inactive in {cfg_file}")
         except Exception as exc:  # noqa: BLE001
+            disable_engines_failed = True
             logger.warning(f"Could not check missing engines: {exc}")
 
     # Analyze results
@@ -5622,7 +6400,13 @@ def main() -> int:
     if (critical_failures or (args.strict and all_failures)) and args.rollback_on_failure and not args.check:
         logger.warning("Patch failure detected and --rollback-on-failure requested. Rolling back changes...")
         restored = transaction.rollback()
-        logger.info(f"Rolled back {len(restored)} files to clean state.")
+        if transaction.rollback_errors > 0:
+            logger.error(
+                f"Automatic rollback encountered {transaction.rollback_errors} error(s) "
+                f"(restored {len(restored)} file(s))."
+            )
+        else:
+            logger.info(f"Rolled back {len(restored)} files to clean state.")
 
     # Output formatting
     if args.json:
@@ -5639,14 +6423,15 @@ def main() -> int:
                 "failed_critical": len(critical_failures),
                 "failed_feature": len(feature_failures),
                 "failed_optional": len(optional_failures),
+                "disable_engines_failed": disable_engines_failed,
             },
         }
         print(json.dumps(report_data, indent=2))
     else:
         print(_format_summary_table(results))
 
-    # Print detailed diagnostics for failures
-    if all_failures:
+    # Print detailed diagnostics for failures (never corrupt --json stdout)
+    if all_failures and not args.json:
         print("\n" + "=" * 72)
         print("  PATCH FAILURE DIAGNOSTICS & TROUBLESHOOTING GUIDE")
         print("=" * 72)
@@ -5672,8 +6457,12 @@ def main() -> int:
         norm_repo = os.path.realpath(REPO_ROOT)
         c_report = os.path.normcase(norm_report)
         c_repo = os.path.normcase(norm_repo)
-        if not (c_report.startswith(c_repo + os.sep) or c_report == c_repo):
-            raise ValueError("Report output must reside within repository directory.")
+        if not c_report.startswith(c_repo + os.sep):
+            msg = "Report output must reside within repository directory."
+            if args.json:
+                print(f"ERROR: {msg}", file=sys.stderr)
+                return EX_USAGE
+            parser.error(msg)
         try:
             report_data = {
                 "timestamp": time.time(),
@@ -5689,8 +6478,11 @@ def main() -> int:
 
     # Determine exit code and cache update
     if not all_failures and not args.check:
-        logger.info("All patches processed successfully.")
-        save_patch_cache()
+        if disable_engines_failed:
+            logger.warning("Skipping patch cache update because missing-engine check failed.")
+        else:
+            logger.info("All patches processed successfully.")
+            save_patch_cache()
         return 0
 
     if critical_failures:

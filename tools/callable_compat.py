@@ -21,8 +21,15 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from typing import Any
 
+MAX_WORKERS_CAP = 64
 
-def supported_kwargs(func: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+
+def supported_kwargs(
+    func: Callable[..., Any],
+    kwargs: dict[str, Any],
+    *,
+    positional_count: int = 0,
+) -> dict[str, Any]:
     """Return the subset of ``kwargs`` that ``func`` accepts by keyword."""
     try:
         parameters = inspect.signature(func).parameters
@@ -31,20 +38,52 @@ def supported_kwargs(func: Callable[..., Any], kwargs: dict[str, Any]) -> dict[s
         # forward everything and let Python report a genuine binding error.
         return dict(kwargs)
 
+    positional_bound: set[str] = set()
+    if positional_count > 0:
+        consumed = 0
+        for name, param in parameters.items():
+            if param.kind is inspect.Parameter.VAR_POSITIONAL:
+                break
+            if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+                if consumed < positional_count:
+                    consumed += 1
+            elif param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD and consumed < positional_count:
+                positional_bound.add(name)
+                consumed += 1
+            if consumed >= positional_count:
+                break
+
     if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
-        return dict(kwargs)
+        return {key: value for key, value in kwargs.items() if key not in positional_bound}
 
     accepted = {
         name
         for name, param in parameters.items()
-        if param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD or param.kind is inspect.Parameter.KEYWORD_ONLY
+        if (param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD or param.kind is inspect.Parameter.KEYWORD_ONLY)
+        and name not in positional_bound
     }
     return {key: value for key, value in kwargs.items() if key in accepted}
 
 
 def call_with_supported_kwargs(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Call ``func`` once, passing only the keyword arguments it declares."""
-    return func(*args, **supported_kwargs(func, kwargs))
+    return func(*args, **supported_kwargs(func, kwargs, positional_count=len(args)))
+
+
+def _normalize_timeout(timeout: float | None, max_safe_wait: float) -> float | None:
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool):
+        return 0.0
+    try:
+        t_val = float(timeout)
+    except TypeError, ValueError, OverflowError:
+        return 0.0
+    if math.isnan(t_val):
+        return 0.0
+    if math.isinf(t_val):
+        return max_safe_wait if t_val > 0 else 0.0
+    return min(max(0.0, t_val), max_safe_wait)
 
 
 def run_daemon_tasks[K, V](
@@ -64,20 +103,15 @@ def run_daemon_tasks[K, V](
         try:
             parsed_workers = float(max_workers)
             if math.isfinite(parsed_workers):
-                eff_workers = max(1, int(parsed_workers))
+                eff_workers = min(MAX_WORKERS_CAP, max(1, int(parsed_workers)))
         except TypeError, ValueError, OverflowError:
             eff_workers = 1
-    wait_timeout: float | None = None
     max_safe_wait = min(threading.TIMEOUT_MAX, 86400.0)
-    if timeout is not None and not isinstance(timeout, bool):
-        try:
-            t_val = float(timeout)
-            if math.isfinite(t_val):
-                wait_timeout = min(max(0.0, t_val), max_safe_wait)
-        except TypeError, ValueError, OverflowError:
-            wait_timeout = None
-    deadline = None if wait_timeout is None else (time.monotonic() + wait_timeout)
+    wait_timeout = _normalize_timeout(timeout, max_safe_wait)
     local_cancel = cancel_event if cancel_event is not None else threading.Event()
+    if local_cancel.is_set() or wait_timeout == 0.0:
+        return [], [], [key for key, _ in tasks]
+    deadline = None if wait_timeout is None else (time.monotonic() + wait_timeout)
 
     work_queue: queue.SimpleQueue[tuple[Future[V], Callable[[], V]] | None] = queue.SimpleQueue()
     ordered_futures: list[tuple[K, Future[V]]] = []
@@ -148,12 +182,23 @@ def run_daemon_tasks[K, V](
                 continue
             try:
                 completed.append((key, fut.result()))
+            except concurrent.futures.CancelledError:
+                timed_out.append(key)
             except Exception as exc:  # noqa: BLE001
                 errors.append((key, exc))
             except BaseException as exc:  # noqa: BLE001
                 errors.append((key, RuntimeError(f"{type(exc).__name__}: {exc}")))
         elif fut in not_done:
-            fut.cancel()
-            timed_out.append(key)
+            if fut.cancel() or fut.cancelled():
+                timed_out.append(key)
+                continue
+            try:
+                completed.append((key, fut.result(timeout=0)))
+            except concurrent.futures.CancelledError, concurrent.futures.TimeoutError:
+                timed_out.append(key)
+            except Exception as exc:  # noqa: BLE001
+                errors.append((key, exc))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append((key, RuntimeError(f"{type(exc).__name__}: {exc}")))
 
     return completed, errors, timed_out

@@ -184,10 +184,104 @@ class QueryProcessor:
         "ホームページ",
     }
 
+    _OPERATOR_TOKEN_RE: ClassVar[re.Pattern[str]] = re.compile(r"(?i)(?:^|\s)[+-]?(?:site|filetype|inurl|intitle):\S*")
+    _NON_DOMAIN_EXTENSIONS: ClassVar[tuple[str, ...]] = (
+        ".py",
+        ".pyi",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".jsx",
+        ".ts",
+        ".mts",
+        ".cts",
+        ".tsx",
+        ".java",
+        ".kt",
+        ".kts",
+        ".scala",
+        ".groovy",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".hpp",
+        ".cs",
+        ".fs",
+        ".rs",
+        ".go",
+        ".rb",
+        ".php",
+        ".pl",
+        ".lua",
+        ".zig",
+        ".swift",
+        ".dart",
+        ".elm",
+        ".ex",
+        ".exs",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".sql",
+        ".graphql",
+        ".proto",
+        ".md",
+        ".rst",
+        ".txt",
+        ".csv",
+        ".tsv",
+        ".log",
+        ".json",
+        ".jsonc",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".xml",
+        ".env",
+        ".html",
+        ".htm",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".svg",
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".xls",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+        ".zip",
+        ".tar",
+        ".gz",
+    )
+
+    @classmethod
+    def _quote_unquoted_operators(cls, query: str) -> str:
+        """Wrap unquoted operator-like tokens in quotes so expansions cannot inject operators."""
+        segments = re.findall(r'"[^"]*"|\S+', query)
+        out: list[str] = []
+        for seg in segments:
+            if seg.startswith('"') and seg.endswith('"') and len(seg) >= 2:
+                out.append(seg)
+            elif cls._OPERATOR_TOKEN_RE.match(seg):
+                out.append(f'"{seg}"')
+            else:
+                out.append(seg)
+        return " ".join(out)
+
     @classmethod
     def detect_language(cls, text: str) -> str:
         """Lightweight language detection based on script character ranges."""
-        if not text:
+        if not isinstance(text, str) or not text:
             return "en"
         # Korean Hangul
         if re.search(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]", text):
@@ -203,6 +297,8 @@ class QueryProcessor:
     @classmethod
     def detect_freshness(cls, text: str) -> str | None:
         """Detect explicit freshness indicators such as recent years or relative time words."""
+        if not isinstance(text, str) or not text:
+            return None
         low = text.lower()
         # Any plausible 4-digit year 2000-2099; the retrieval service compares
         # it against published dates, so hardcoding 2024-2030 would silently
@@ -219,18 +315,18 @@ class QueryProcessor:
             if re.match(r"^\s*(?:bit|bits|px|kb|mb|gb|tb|hz|ms|game)\b", suffix):
                 continue
             return year_match.group(1)
-        if any(w in low for w in ("today", "今日", "latest", "最新", "速報")):
+        if re.search(r"\b(?:today|latest)\b", low) or any(w in low for w in ("今日", "最新", "速報")):
             return "week"
-        if any(w in low for w in ("this month", "今月")):
+        if re.search(r"\bthis\s+month\b", low) or "今月" in low:
             return "month"
-        if any(w in low for w in ("this year", "今年")):
+        if re.search(r"\bthis\s+year\b", low) or "今年" in low:
             return "year"
         return None
 
     @classmethod
     def classify_intent(cls, text: str) -> str:
         """Classify search intent into one of the 8 canonical categories."""
-        if not text:
+        if not isinstance(text, str) or not text:
             return "research"
         if len(text) > cls.MAX_QUERY_LENGTH:
             text = text[: cls.MAX_QUERY_LENGTH]
@@ -265,7 +361,7 @@ class QueryProcessor:
         stripped_low = low.strip()
         is_domain_like = bool(
             re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}", stripped_low)
-        ) and not stripped_low.endswith((".py", ".js", ".ts", ".rs", ".go", ".md", ".json", ".yml"))
+        ) and not stripped_low.endswith(cls._NON_DOMAIN_EXTENSIONS)
         if nav_matches or is_domain_like:
             # Do not let generic words like "docs", "login", or "portal" override explicit
             # howto, code error, or research queries.
@@ -310,7 +406,7 @@ class QueryProcessor:
     @classmethod
     def parse_and_normalize(cls, raw_query: str) -> ProcessedQuery:
         """Normalize query string while preserving operators, versions, and codes."""
-        orig = (raw_query or "").strip()
+        orig = raw_query.strip() if isinstance(raw_query, str) else ""
         if len(orig) > cls.MAX_QUERY_LENGTH:
             orig = orig[: cls.MAX_QUERY_LENGTH].strip()
         if not orig:
@@ -419,7 +515,13 @@ class QueryProcessor:
         if norm_mode == "fast":
             return []
 
-        base = processed.clean_no_quotes or processed.clean_text
+        # Preserve quoted operator literals like `"site:evil.com" python` so expansions
+        # cannot strip quotes and inject search operators downstream.
+        raw_no_quotes = processed.clean_no_quotes or processed.clean_text
+        if raw_no_quotes and cls._OPERATOR_TOKEN_RE.search(raw_no_quotes):
+            base = processed.clean_text or raw_no_quotes
+        else:
+            base = raw_no_quotes
         if not base or len(base) < 3:
             return []
 
@@ -507,11 +609,13 @@ class QueryProcessor:
         if distilled and distilled.lower() != low and len(distilled) >= 3:
             expansions.insert(0, distilled)
 
-        # Deduplicate preserving order and avoiding exact match with base
+        # Deduplicate preserving order, neutralize any unquoted operator tokens,
+        # and avoid exact match with base.
         deduped: list[str] = []
+        base_cmp = re.sub(r"\s+", " ", base).strip().lower()
         for q in expansions:
-            q_clean = re.sub(r"\s+", " ", q).strip()
-            if q_clean and q_clean.lower() != low and q_clean not in deduped:
+            q_clean = cls._quote_unquoted_operators(re.sub(r"\s+", " ", q).strip())
+            if q_clean and q_clean.lower() != low and q_clean.lower() != base_cmp and q_clean not in deduped:
                 deduped.append(q_clean)
 
         max_exp = 2 if norm_mode == "deep" else 1

@@ -27,6 +27,9 @@
   </header>
 
   <main class="workspace">
+    <h1 class="sr-only" id="studio-page-heading">SearXNG Next — AI Search &amp; Context Studio</h1>
+    <div id="search-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
     <!-- Common Search & Scrape Input Panel -->
     <section class="search-panel" id="input-panel">
       <form id="ws-form" role="search" autocomplete="off">
@@ -50,13 +53,13 @@
             <span class="kbd-hint">/ or Ctrl+K</span>
             <div id="suggest-box" class="suggest-box" role="listbox" aria-label="検索候補"></div>
           </div>
-          <button type="submit" class="btn btn-primary" id="run-btn" style="padding:0.72rem 1.25rem;font-size:0.9rem;">
+          <button type="submit" class="btn btn-primary run-btn" id="run-btn">
             検索実行
           </button>
         </div>
 
         <!-- Recent Searches List -->
-        <div id="recent-searches-wrap" class="recent-searches-wrap" style="display:none;"></div>
+        <div id="recent-searches-wrap" class="recent-searches-wrap" hidden></div>
 
         <!-- AI Deep Search Options -->
         <div class="options-row" id="search-options-row">
@@ -75,9 +78,9 @@
             <label for="opt-count">件数:</label>
             <select id="opt-count" class="opt-select">
               <option value="3">3件</option>
-              <option value="5" selected>5件</option>
+              <option value="5">5件</option>
               <option value="8">8件</option>
-              <option value="10">10件</option>
+              <option value="10" selected>10件</option>
               <option value="15">15件</option>
               <option value="20">20件</option>
             </select>
@@ -107,10 +110,10 @@
         </div>
 
         <!-- Classic Search Options (Category pills & Time range) -->
-        <div class="options-row" id="classic-options-row" style="display:none;">
-          <div class="opt-group" style="flex: 1; flex-wrap: wrap;">
-            <span style="font-weight:600;font-size:0.78rem;color:var(--text-muted);margin-right:0.2rem;">カテゴリー:</span>
-            <div class="preset-chips" id="classic-cat-chips" style="margin-left:0;">
+        <div class="options-row" id="classic-options-row" hidden>
+          <div class="opt-group opt-group-grow">
+            <span class="opt-cat-label">カテゴリー:</span>
+            <div class="preset-chips preset-chips-flush" id="classic-cat-chips" role="group" aria-label="カテゴリー">
               <button type="button" class="cat-btn active" data-cat="" aria-pressed="true">全般</button>
               <button type="button" class="cat-btn" data-cat="it" aria-pressed="false">IT・技術</button>
               <button type="button" class="cat-btn" data-cat="news" aria-pressed="false">ニュース</button>
@@ -144,7 +147,7 @@
             </select>
           </div>
 
-          <div class="opt-group" style="margin-left: auto;">
+          <div class="opt-group opt-group-end">
             <button type="button" class="btn btn-primary btn-sm" id="classic-deep-btn" title="Deep Searchモードに切り替えて、本文抽出とBM25スコアリングで深掘り検索を実行します">
               <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
               <span>Deep Searchで深掘り</span>
@@ -153,7 +156,7 @@
         </div>
 
         <!-- Scrape Mode Options (Auto-shown when URL is entered) -->
-        <div class="options-row" id="scrape-options-row" style="display:none;">
+        <div class="options-row" id="scrape-options-row" hidden>
           <div class="opt-group">
             <label for="opt-scrape-len">最大文字数:</label>
             <select id="opt-scrape-len" class="opt-select">
@@ -163,9 +166,9 @@
               <option value="30000">30,000 文字</option>
             </select>
           </div>
-          <div class="opt-group" style="flex:1;">
+          <div class="opt-group opt-group-grow">
             <label for="opt-scrape-query">BM25 抽出キーワード (任意):</label>
-            <input id="opt-scrape-query" type="text" class="opt-input" style="width:100%;max-width:24rem;" placeholder="ページ内からピンポイント抽出したい語句 (空欄なら全文のみ)">
+            <input id="opt-scrape-query" type="text" class="opt-input opt-scrape-input" placeholder="ページ内からピンポイント抽出したい語句 (空欄なら全文のみ)">
           </div>
           <span class="pill pill-emerald">URL自動検知 · DNS-Pinned &amp; SSRF Protected</span>
         </div>
@@ -195,9 +198,9 @@
 
     <!-- View 1: AI Deep Search (Split Grid View) -->
     <section class="split-grid" id="main-split-view" role="tabpanel" aria-labelledby="tab-deep">
-      <div class="results-list" id="results-container" aria-live="polite" aria-busy="false">
+      <div class="results-list" id="results-container" aria-busy="false">
         <div class="empty-state" id="initial-empty-state">
-          <h1>AI-First Unified Search &amp; Context Studio</h1>
+          <h2>AI-First Unified Search &amp; Context Studio</h2>
           <p>検索キーワードを入力すると Deep Search (並列本文抽出 + BM25パッセージ抽出) を実行し、URL を貼り付けると自動で単一ページ本文抽出に切り替わります。</p>
           <div class="sample-queries">
             <button type="button" class="chip sample-q" data-q="FastAPI lifespan context manager syntax">FastAPI lifespan context manager</button>
@@ -210,8 +213,8 @@
       <!-- Sticky Right Panel: AI Context Inspector -->
       <aside class="context-panel" id="context-panel">
         <div class="context-header">
-          <strong style="font-size:0.88rem;">LLM Context Inspector</strong>
-          <div style="display:flex;gap:0.35rem;">
+          <strong class="context-title">LLM Context Inspector</strong>
+          <div class="context-header-actions">
             <button type="button" class="btn btn-primary btn-sm" id="ctx-copy-btn">
               <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></svg>
               <span>コピー</span>
@@ -219,16 +222,16 @@
           </div>
         </div>
         <div class="context-tabs" role="tablist" aria-label="Context Output Format">
-          <button type="button" class="ctx-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="ctx-output-panel" data-ctx="markdown">Markdown</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="prompt">RAG Prompt</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-preview" data-ctx="preview">Preview</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="json">JSON</button>
-          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="curl">API / CLI</button>
+          <button type="button" class="ctx-tab active" role="tab" aria-selected="true" tabindex="0" aria-controls="ctx-output-panel" data-ctx="markdown" id="ctx-tab-markdown">Markdown</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="prompt" id="ctx-tab-prompt">RAG Prompt</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-preview" data-ctx="preview" id="ctx-tab-preview">Preview</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="json" id="ctx-tab-json">JSON</button>
+          <button type="button" class="ctx-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="ctx-output-panel" data-ctx="curl" id="ctx-tab-curl">API / CLI</button>
         </div>
-        <div id="ctx-output-panel" role="tabpanel" class="ctx-output-panel">
+        <div id="ctx-output-panel" role="tabpanel" aria-labelledby="ctx-tab-markdown" class="ctx-output-panel">
           <textarea id="ctx-output" class="context-textarea" readonly aria-label="Generated AI Context" placeholder="検索またはURL本文抽出を実行すると、ここにLLM貼り付け用の構造化Markdown・プロンプト・JSONが生成されます。"></textarea>
         </div>
-        <div id="ctx-preview" role="tabpanel" class="ctx-preview-container" aria-label="Markdown Preview"></div>
+        <div id="ctx-preview" role="tabpanel" aria-labelledby="ctx-tab-preview" class="ctx-preview-container" aria-label="Markdown Preview" hidden></div>
         <div class="token-progress-wrap">
           <span id="token-usage-label">0 / 3,000 tokens</span>
           <div class="token-bar-bg"><div class="token-bar-fill" id="token-bar-fill"></div></div>
@@ -237,10 +240,10 @@
     </section>
 
     <!-- View 2: Classic Lightweight Search View (Single Column) -->
-    <section id="classic-search-view" class="classic-view-wrap" role="tabpanel" aria-labelledby="tab-classic" style="display:none;">
-      <div id="classic-telemetry-pill" style="margin-bottom:0.75rem;font-size:0.8rem;color:var(--text-muted);display:none;"></div>
+    <section id="classic-search-view" class="classic-view-wrap" role="tabpanel" aria-labelledby="tab-classic" hidden>
+      <div id="classic-telemetry-pill" class="classic-telemetry-pill" hidden></div>
       <div id="classic-answers-container"></div>
-      <div id="classic-results-container" class="results-list" aria-live="polite" aria-busy="false">
+      <div id="classic-results-container" class="results-list" aria-busy="false">
         <div class="empty-state">
           <h2>Classic 軽量メタ検索モード</h2>
           <p>余分なAIパッキングを省き、複数の検索エンジンからスニペットを高速取得して一覧表示します。上部のカテゴリータブで絞り込みも可能です。</p>
@@ -250,20 +253,22 @@
           </div>
         </div>
       </div>
-      <div id="classic-pagination-bar" class="classic-pagination-row" style="display:none;">
+      <div id="classic-pagination-bar" class="classic-pagination-row" hidden>
         <button type="button" class="btn btn-sm" id="classic-prev-btn" aria-label="前のページ">&larr; 前のページ</button>
-        <span id="classic-page-indicator" class="pill">ページ 1 / 10</span>
+        <span id="classic-page-indicator" class="pill">ページ 1</span>
         <button type="button" class="btn btn-sm" id="classic-next-btn" aria-label="次のページ">次のページ &rarr;</button>
       </div>
     </section>
 
     <!-- View 3: Agent & MCP Hub View -->
-    <section id="agent-hub-view" role="tabpanel" aria-labelledby="tab-agent" style="display:none;">
-      <div class="hub-grid" id="hub-cards-container" aria-live="polite"></div>
+    <section id="agent-hub-view" role="tabpanel" aria-labelledby="tab-agent" hidden>
+      <h2 class="sr-only">Agent Hub</h2>
+      <div class="hub-grid" id="hub-cards-container"></div>
     </section>
 
     <!-- View 4: Settings Dashboard View -->
-    <section id="settings-view" class="settings-view-wrap" role="tabpanel" aria-labelledby="tab-settings" style="display:none;">
+    <section id="settings-view" class="settings-view-wrap" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <h2 class="sr-only">設定</h2>
       <!-- Stats Overview Cards -->
       <div class="stats-overview-grid" id="settings-stats-grid">
         <div class="stat-card">
@@ -272,7 +277,7 @@
         </div>
         <div class="stat-card">
           <span class="stat-card-label">一時停止 / レート制限中</span>
-          <span class="stat-card-value" id="stat-suspended-engines" style="color:var(--amber);">0</span>
+          <span class="stat-card-value stat-value-amber" id="stat-suspended-engines">0</span>
         </div>
         <div class="stat-card">
           <span class="stat-card-label">平均応答時間</span>
@@ -280,7 +285,7 @@
         </div>
         <div class="stat-card">
           <span class="stat-card-label">全体信頼性スコア</span>
-          <span class="stat-card-value" id="stat-avg-reliability" style="color:var(--emerald);">--%</span>
+          <span class="stat-card-value stat-value-emerald" id="stat-avg-reliability">--%</span>
         </div>
       </div>
 
@@ -304,20 +309,20 @@
           </div>
         </div>
 
-        <div class="engines-category-chips" id="settings-engine-cat-chips"></div>
+        <div class="engines-category-chips" id="settings-engine-cat-chips" role="group" aria-label="エンジンカテゴリー"></div>
         <div class="engines-grid" id="settings-engines-grid"></div>
       </div>
 
       <!-- Section: General Preferences -->
-      <div id="section-settings-general" role="tabpanel" aria-labelledby="subtab-general-btn" style="display:none;">
+      <div id="section-settings-general" role="tabpanel" aria-labelledby="subtab-general-btn" hidden>
         <div class="general-settings-card">
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-default-mode">デフォルト検索モード</label></h4>
+              <h3><label for="pref-default-mode">デフォルト検索モード</label></h3>
               <p>検索トップ画面にアクセスした際、または外部から検索時の初期モード</p>
             </div>
-            <div>
-              <select id="pref-default-mode" class="opt-select" style="min-width:14rem;" aria-label="デフォルト検索モード">
+            <div class="settings-control-wrap">
+              <select id="pref-default-mode" class="opt-select pref-select" aria-label="デフォルト検索モード">
                 <option value="deep" selected>AI Deep Search (並列抽出 + BM25)</option>
                 <option value="classic">Classic 検索 (軽量メタ検索)</option>
                 <option value="balanced">Retrieval (Balanced グラウンディング)</option>
@@ -327,11 +332,11 @@
 
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-safesearch">セーフサーチ (SafeSearch)</label></h4>
+              <h3><label for="pref-safesearch">セーフサーチ (SafeSearch)</label></h3>
               <p>成人向けコンテンツのフィルタリング設定</p>
             </div>
-            <div>
-              <select id="pref-safesearch" class="opt-select" style="min-width:14rem;" aria-label="セーフサーチ (SafeSearch)">
+            <div class="settings-control-wrap">
+              <select id="pref-safesearch" class="opt-select pref-select" aria-label="セーフサーチ (SafeSearch)">
                 <option value="0">無効 (Off)</option>
                 <option value="1" selected>標準 (Moderate)</option>
                 <option value="2">厳格 (Strict)</option>
@@ -341,11 +346,11 @@
 
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-autocomplete">サジェスト候補検索 (Autocomplete)</label></h4>
+              <h3><label for="pref-autocomplete">サジェスト候補検索 (Autocomplete)</label></h3>
               <p>検索窓入力時にリアルタイムで検索キーワード候補を取得するエンジン</p>
             </div>
-            <div>
-              <select id="pref-autocomplete" class="opt-select" style="min-width:14rem;" aria-label="サジェスト候補検索 (Autocomplete)">
+            <div class="settings-control-wrap">
+              <select id="pref-autocomplete" class="opt-select pref-select" aria-label="サジェスト候補検索 (Autocomplete)">
                 <option value="duckduckgo" selected>DuckDuckGo (推奨・プライバシー保護)</option>
                 <option value="google">Google (高精度・多言語)</option>
                 <option value="brave">Brave Search</option>
@@ -357,11 +362,11 @@
 
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-default-count">デフォルト取得件数</label></h4>
+              <h3><label for="pref-default-count">デフォルト取得件数</label></h3>
               <p>検索時に各エンジンから集約・選抜する結果件数の標準値</p>
             </div>
-            <div>
-              <select id="pref-default-count" class="opt-select" style="min-width:14rem;" aria-label="デフォルト取得件数">
+            <div class="settings-control-wrap">
+              <select id="pref-default-count" class="opt-select pref-select" aria-label="デフォルト取得件数">
                 <option value="5">5件</option>
                 <option value="10" selected>10件</option>
                 <option value="15">15件</option>
@@ -372,11 +377,11 @@
 
           <div class="settings-row">
             <div class="settings-label-wrap">
-              <h4><label for="pref-default-tokens">トークン予算上限</label></h4>
+              <h3><label for="pref-default-tokens">トークン予算上限</label></h3>
               <p>AI Deep Search時にLLMへ渡すMarkdownコンテキストの上限</p>
             </div>
-            <div>
-              <select id="pref-default-tokens" class="opt-select" style="min-width:14rem;" aria-label="トークン予算上限">
+            <div class="settings-control-wrap">
+              <select id="pref-default-tokens" class="opt-select pref-select" aria-label="トークン予算上限">
                 <option value="1500">1,500 tok</option>
                 <option value="3000" selected>3,000 tok</option>
                 <option value="6000">6,000 tok</option>
@@ -385,7 +390,7 @@
             </div>
           </div>
 
-          <div style="display:flex;justify-content:flex-end;gap:0.6rem;margin-top:0.5rem;">
+          <div class="settings-actions-row">
             <button type="button" class="btn" id="btn-reset-general-prefs">初期値に戻す</button>
             <button type="button" class="btn btn-primary" id="btn-save-general-prefs">一般設定を保存</button>
           </div>
@@ -395,8 +400,8 @@
   </main>
 
   <!-- Unsaved Changes Floating Bar -->
-  <div id="unsaved-bar" class="unsaved-bar" role="status" aria-live="polite">
-    <span class="unsaved-text">
+  <div id="unsaved-bar" class="unsaved-bar">
+    <span class="unsaved-text" role="status" aria-live="polite">
       <svg class="ui-icon icon-amber" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
       未保存の設定変更があります
     </span>
@@ -410,5 +415,6 @@
     SearXNG for Windows Next — AI-First Dedicated Studio &middot;
     <a href="/healthz">Health (/healthz)</a> &middot;
     <a href="/api/ai_info">AI Info (/api/ai_info)</a> &middot;
-    <a href="/api/settings/engines">Engines API</a>
+    <a href="/api/settings/engines">Engines API</a> &middot;
+    <button type="button" class="footer-link-btn" id="shortcuts-toggle-btn" aria-pressed="true" title="1文字ショートカット (j/k/c/s) の有効/無効">ショートカット: ON</button>
   </footer>

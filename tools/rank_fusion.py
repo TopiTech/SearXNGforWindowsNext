@@ -166,7 +166,7 @@ class ReciprocalRankFusion:
         norm_weights: dict[str, float] = {}
         if isinstance(engine_weights, dict):
             for wk, wv in engine_weights.items():
-                if isinstance(wv, bool) or wv is None:
+                if not isinstance(wk, str) or isinstance(wv, bool) or wv is None:
                     continue
                 try:
                     wf = float(wv)
@@ -198,8 +198,10 @@ class ReciprocalRankFusion:
                     eng_key = str(raw_eng).strip().lower()
                 elif isinstance(raw_engines_val, str):
                     eng_key = raw_engines_val.strip().lower()
-                elif isinstance(raw_engines_val, (list, tuple)):
-                    eng_key = "|".join(sorted(str(e).strip().lower() for e in raw_engines_val if e is not None))
+                elif isinstance(raw_engines_val, (list, tuple, set, frozenset)):
+                    eng_key = "|".join(
+                        sorted({str(e).strip().lower() for e in raw_engines_val if e is not None and str(e).strip()})
+                    )
                 else:
                     eng_key = ""
                 engine_groups.setdefault(eng_key, []).append(item)
@@ -232,38 +234,42 @@ class ReciprocalRankFusion:
                 primary_key = key_to_primary.get(canon_key) or key_to_primary.get(url_key) or d_key
                 raw_engines = item.get("engines")
                 item_engines: list[str] = []
-                if isinstance(raw_engines, (list, tuple, set)):
+                if isinstance(raw_engines, (list, tuple, set, frozenset)):
                     for e in raw_engines:
                         en = str(e).strip().lower() if e is not None else ""
                         if en and en not in item_engines:
                             item_engines.append(en)
                 elif isinstance(raw_engines, str) and raw_engines.strip():
                     item_engines = [raw_engines.strip().lower()]
-                if not item_engines:
-                    eng = str(item.get("engine") or item.get("source") or "").strip().lower()
-                    if eng:
-                        item_engines = [eng]
+                single_eng = str(item.get("engine") or item.get("source") or "").strip().lower()
+                if single_eng and single_eng not in item_engines:
+                    item_engines.append(single_eng)
 
                 item_matched_queries: set[str] = {q_text} if q_text else set()
                 raw_mq = item.get("matched_queries")
-                if isinstance(raw_mq, (list, tuple, set)):
+                if isinstance(raw_mq, (list, tuple, set, frozenset)):
                     for mq in raw_mq:
                         mq_s = str(mq or "").strip()
                         if mq_s:
                             item_matched_queries.add(mq_s)
 
-                weight_mult = 1.0
-                if norm_weights and item_engines:
-                    matched_weights = [norm_weights.get(e.lower(), 1.0) for e in item_engines if e]
-                    if matched_weights:
-                        weight_mult = max(0.3, min(1.5, max(matched_weights)))
+                # Track the best rank per (query, engine) so mixed engine="..." and
+                # engines=["...", "..."] rows never double-count the same engine's RRF term.
+                def _eng_weight(eng_name: str) -> float:
+                    if not norm_weights or not eng_name:
+                        return 1.0
+                    return max(0.3, min(1.5, norm_weights.get(eng_name, 1.0)))
 
-                rrf_term = weight_mult / (self.config.rrf_k + rank_idx)
+                contrib_engines = item_engines if item_engines else [""]
 
                 if primary_key not in doc_states:
+                    qe_ranks: dict[tuple[str, str], tuple[int, float]] = {
+                        (q_text, e): (rank_idx, _eng_weight(e)) for e in contrib_engines
+                    }
                     doc_states[primary_key] = {
                         "item": dict(item),
-                        "rrf_score": rrf_term,
+                        "qe_ranks": qe_ranks,
+                        "rrf_score": 0.0,
                         "engine_ranks": {e: rank_idx for e in item_engines},
                         "query_ranks": {q_text: rank_idx} if q_text else {},
                         "matched_queries": set(item_matched_queries),
@@ -279,11 +285,16 @@ class ReciprocalRankFusion:
                         key_to_primary.setdefault(url_key, primary_key)
                     if canon_key:
                         key_to_primary.setdefault(canon_key, primary_key)
-                    state["rrf_score"] += rrf_term
                     state["matched_queries"].update(item_matched_queries)
                     if q_text and (q_text not in state["query_ranks"] or rank_idx < state["query_ranks"][q_text]):
                         state["query_ranks"][q_text] = rank_idx
 
+                    qe_ranks = state["qe_ranks"]
+                    for e in contrib_engines:
+                        qe_key = (q_text, e)
+                        prev_qe = qe_ranks.get(qe_key)
+                        if prev_qe is None or rank_idx < prev_qe[0]:
+                            qe_ranks[qe_key] = (rank_idx, _eng_weight(e))
                     for e in item_engines:
                         state["engines"].add(e)
                         if e not in state["engine_ranks"] or rank_idx < state["engine_ranks"][e]:
@@ -315,6 +326,12 @@ class ReciprocalRankFusion:
 
         if not doc_states:
             return []
+
+        for state in doc_states.values():
+            qe_ranks = state["qe_ranks"]
+            state["rrf_score"] = sum(
+                weight_mult / (self.config.rrf_k + best_rank) for best_rank, weight_mult in qe_ranks.values()
+            )
 
         # Find max raw RRF score to normalize between 0.0 and 1.0
         max_raw_rrf = max(s["rrf_score"] for s in doc_states.values()) or 1.0

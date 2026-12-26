@@ -12,6 +12,7 @@ Covers:
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -122,7 +123,7 @@ class TestTier3CrossFeatureInteractions(unittest.TestCase):
                 self.assertTrue(host == "python.org" or host.endswith(".python.org"), f"Unexpected host: {host}")
 
     def test_interaction_secret_key_rotation_and_launcher_integrity(self) -> None:
-        """Verify secret key generation and reuse in an isolated temp config dir without touching real config/."""
+        """Verify secret key generation, reuse, rotation, invalid-key replacement, and SEARXNG_SECRET override."""
         from tests.e2e.client import PYTHON_EXE, TOOLS_DIR
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -130,7 +131,8 @@ class TestTier3CrossFeatureInteractions(unittest.TestCase):
                 "import importlib.util, os, sys; "
                 f"cfg = {tmpdir!r}; "
                 "ex = os.path.join(cfg, 'settings.yml.example'); "
-                "open(ex, 'w', encoding='utf-8').write('server:\\n  secret_key: \"ultrasecretkey\"\\n'); "
+                "f = open(ex, 'w', encoding='utf-8'); "
+                "f.write('server:\\n  secret_key: \"ultrasecretkey\"\\n'); f.close(); "
                 f"spec = importlib.util.spec_from_file_location('esk', {os.path.join(TOOLS_DIR, 'ensure-secret-key.py')!r}); "
                 "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
                 "mod.CONFIG_DIR = cfg; mod.SETTINGS_PATH = os.path.join(cfg, 'settings.yml'); "
@@ -141,6 +143,7 @@ class TestTier3CrossFeatureInteractions(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             match = re.search(r"set SEARXNG_SECRET=([0-9a-fA-F]{64})", proc.stdout)
             self.assertIsNotNone(match)
+            assert match is not None
             key1 = match.group(1)
 
             secret_key_file = os.path.join(tmpdir, "secret.key")
@@ -153,7 +156,31 @@ class TestTier3CrossFeatureInteractions(unittest.TestCase):
             self.assertEqual(proc2.returncode, 0, proc2.stderr)
             match2 = re.search(r"set SEARXNG_SECRET=([0-9a-fA-F]{64})", proc2.stdout)
             self.assertIsNotNone(match2)
+            assert match2 is not None
             self.assertEqual(match2.group(1), key1)
+
+            # Removing secret.key must rotate to a new distinct 64-hex key
+            os.remove(secret_key_file)
+            proc3 = E2ECLIRunner.run_cmd([PYTHON_EXE, "-c", code])
+            self.assertEqual(proc3.returncode, 0, proc3.stderr)
+            match3 = re.search(r"set SEARXNG_SECRET=([0-9a-fA-F]{64})", proc3.stdout)
+            self.assertIsNotNone(match3)
+            assert match3 is not None
+            key3 = match3.group(1)
+            self.assertNotEqual(key3, key1)
+
+            # Invalid secret.key must rotate cleanly to a valid 64-hex key
+            with open(secret_key_file, "w", encoding="utf-8") as f:
+                f.write("short-invalid\n")
+            override_env = {"SEARXNG_SECRET": "b" * 64}
+            proc4 = E2ECLIRunner.run_cmd([PYTHON_EXE, "-c", code], env=override_env)
+            self.assertEqual(proc4.returncode, 0, proc4.stderr)
+            match4 = re.search(r"set SEARXNG_SECRET=([0-9a-fA-F]{64})", proc4.stdout)
+            self.assertIsNotNone(match4)
+            assert match4 is not None
+            key4 = match4.group(1)
+            self.assertNotEqual(key4, key3)
+            self.assertNotEqual(key4, override_env["SEARXNG_SECRET"])
 
         # Verify tracked settings.yml.example remains untouched with placeholder
         example_path = os.path.join(REPO_ROOT, "config", "settings.yml.example")
@@ -163,10 +190,18 @@ class TestTier3CrossFeatureInteractions(unittest.TestCase):
             self.assertIn("ultrasecretkey", content, "settings.yml.example was modified!")
 
     def test_interaction_patch_subsystem_report_and_check(self) -> None:
-        """Verify apply-patches.py --check --report writes valid diagnostic report."""
-        with tempfile.NamedTemporaryFile(dir=REPO_ROOT, prefix=".tmp_report_", suffix=".json", delete=False) as tmp:
-            tmp_report = tmp.name
+        """Verify apply-patches.py --check --report writes valid diagnostic report and cleans up."""
+        fd, tmp_report = tempfile.mkstemp(dir=REPO_ROOT, prefix=".tmp_report_", suffix=".json")
+        os.close(fd)
 
+        def _cleanup_report() -> None:
+            if os.path.exists(tmp_report):
+                try:
+                    os.remove(tmp_report)
+                except OSError:
+                    pass
+
+        atexit.register(_cleanup_report)
         try:
             proc = E2ECLIRunner.run_apply_patches(["--check", "--report", tmp_report])
             self.assertEqual(proc.returncode, 0, f"apply-patches failed: {proc.stderr}")
@@ -177,21 +212,22 @@ class TestTier3CrossFeatureInteractions(unittest.TestCase):
             self.assertIn("results", report_data)
             self.assertIn("upstream_info", report_data)
         finally:
-            if os.path.exists(tmp_report):
-                try:
-                    os.remove(tmp_report)
-                except OSError:
-                    pass
+            _cleanup_report()
+            atexit.unregister(_cleanup_report)
 
     def test_interaction_webui_route_aliases(self) -> None:
-        """Verify both /ai and /next routes serve the AI WebUI."""
+        """Verify both /ai and /next routes serve the AI WebUI with studio markers."""
         resp_ai = self.client.get("/ai")
         self.assertEqual(resp_ai.status_code, 200)
         self.assertIn("text/html", resp_ai.header("content-type"))
+        self.assertIn("SearXNG Next", resp_ai.text)
+        self.assertIn('id="q"', resp_ai.text)
 
         resp_next = self.client.get("/next")
         self.assertEqual(resp_next.status_code, 200)
         self.assertIn("text/html", resp_next.header("content-type"))
+        self.assertIn("SearXNG Next", resp_next.text)
+        self.assertIn('id="q"', resp_next.text)
 
     def test_interaction_unified_search_post_redirect(self) -> None:
         """Verify HTTP POST to root / returns 308 (or 302) redirect preserving query parameters."""

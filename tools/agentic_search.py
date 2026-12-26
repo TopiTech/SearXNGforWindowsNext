@@ -12,21 +12,19 @@ Features:
 
 from __future__ import annotations
 
-import concurrent.futures
+import json
 import math
 import re
-import threading
 import time
 import unicodedata
 import urllib.parse
 from collections.abc import Callable
-from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 import retrieval_models
 import retrieval_service
-from callable_compat import call_with_supported_kwargs
+from callable_compat import call_with_supported_kwargs, run_daemon_tasks
 from lexical_rerank import MultilingualTokenizer
 from passage_chunker import SecurityScanner
 from retrieval_models import sanitize_error_text
@@ -317,7 +315,6 @@ class QueryOptimizer:
         "npm",
         "pip",
         "cargo",
-        "go",
         "python",
         "typescript",
         "javascript",
@@ -337,6 +334,14 @@ class QueryOptimizer:
         "hook",
         "component",
         "lifespan",
+        "エラー",
+        "例外",
+        "バグ",
+        "関数",
+        "実装",
+        "コード",
+        "コンパイル",
+        "型エラー",
     }
 
     ACADEMIC_KEYWORDS: ClassVar[set[str]] = {
@@ -356,6 +361,12 @@ class QueryOptimizer:
         "model",
         "parameters",
         "citation",
+        "論文",
+        "研究",
+        "手法",
+        "データセット",
+        "サーベイ",
+        "ベンチマーク",
     }
 
     NEWS_KEYWORDS: ClassVar[set[str]] = {
@@ -372,7 +383,22 @@ class QueryOptimizer:
         "today",
         "yesterday",
         "launch",
+        "ニュース",
+        "発表",
+        "リリース",
+        "脆弱性",
+        "最新",
+        "速報",
+        "公開",
     }
+
+    _ASCII_TOKEN_RE: ClassVar[re.Pattern[str]] = re.compile(r"(?<![a-z0-9_])[a-z0-9_+#.-]+(?![a-z0-9_])")
+    _GO_TECH_RE: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?<![a-z0-9_])(?:"
+        r"golang|goroutine|go\s+(?:lang|language|mod|module|func|channel|slice|struct|interface|code|error|sdk|api|cli|server|runtime|test|build|programming|tutorial|1\.\d+)"
+        r"|go言語"
+        r")(?![a-z0-9_])"
+    )
 
     @classmethod
     def parse_query(cls, query: str) -> tuple[str, list[str], list[str]]:
@@ -392,13 +418,28 @@ class QueryOptimizer:
             lower = token.lower()
             if (lower.startswith("site:") and len(token) > 5) or (lower.startswith("+site:") and len(token) > 6):
                 domain_part = token[6:] if lower.startswith("+site:") else token[5:]
-                for domain in parse_domain_list(domain_part):
-                    if domain not in include_domains:
-                        include_domains.append(domain)
+                parsed_domains = parse_domain_list(domain_part)
+                if not parsed_domains:
+                    # Do not silently swallow invalid site: tokens (e.g. site:http://).
+                    remaining_tokens.append(token)
+                else:
+                    for domain in parsed_domains:
+                        if domain not in include_domains:
+                            include_domains.append(domain)
             elif lower.startswith("-site:") and len(token) > 6:
-                for domain in parse_domain_list(token[6:]):
-                    if domain not in exclude_domains:
-                        exclude_domains.append(domain)
+                parsed_domains = parse_domain_list(token[6:])
+                if not parsed_domains:
+                    remaining_tokens.append(token)
+                else:
+                    for domain in parsed_domains:
+                        if domain not in exclude_domains:
+                            exclude_domains.append(domain)
+            elif lower.startswith("filetype:") and len(token) > 9:
+                ft_raw = token[9:].strip().strip(".,;'\"").lower()
+                if re.fullmatch(r"[a-z0-9]{1,10}", ft_raw):
+                    remaining_tokens.append(f"filetype:{ft_raw}")
+                else:
+                    remaining_tokens.append(token)
             else:
                 remaining_tokens.append(token)
 
@@ -409,18 +450,30 @@ class QueryOptimizer:
     def classify_intent(cls, query: str) -> str:
         """Classify search intent into 'code', 'academic', 'news', or 'general'."""
         lower = query.lower() if isinstance(query, str) else ""
-        words = set(re.findall(r"\b[a-z0-9_+#.-]+\b", lower))
+        words = set(cls._ASCII_TOKEN_RE.findall(lower))
 
-        code_matches = len(words & cls.CODE_KEYWORDS)
-        academic_matches = sum(1 for kw in cls.ACADEMIC_KEYWORDS if (kw in words if " " not in kw else kw in lower))
-        news_matches = len(words & cls.NEWS_KEYWORDS)
+        def _kw_count(kw_set: set[str]) -> int:
+            total = 0
+            for kw in kw_set:
+                if kw.isascii():
+                    if (kw in words) if " " not in kw else (kw in lower):
+                        total += 1
+                elif kw in lower:
+                    total += 1
+            return total
+
+        code_matches = _kw_count(cls.CODE_KEYWORDS)
+        if cls._GO_TECH_RE.search(lower):
+            code_matches += 1
+        academic_matches = _kw_count(cls.ACADEMIC_KEYWORDS)
+        news_matches = _kw_count(cls.NEWS_KEYWORDS)
 
         # Check for stacktrace or code patterns
         if (
             "traceback" in lower
             or "error:" in lower
             or "exception" in lower
-            or bool(re.search(r"\bline\s+\d+\b", lower))
+            or bool(re.search(r"(?<![a-z0-9_])line\s+\d+(?![a-z0-9_])", lower))
         ):
             return "code"
 
@@ -885,8 +938,6 @@ class SpeculativeFetcher:
             except ValueError, TypeError, OverflowError:
                 pass
         eff_resolve_dns = self.resolve_dns if resolve_dns is None else resolve_dns
-        sem = threading.Semaphore(self.max_workers)
-        cancel_event = threading.Event()
         deadline = time.monotonic() + eff_timeout
 
         def _do_scrape(target_url: str, remaining_timeout: float) -> dict[str, Any]:
@@ -915,77 +966,42 @@ class SpeculativeFetcher:
             except Exception as e:  # noqa: BLE001 - one failed page must not abort the batch
                 return {"is_scraped": False, "full_content": "", "scrape_error": sanitize_error_text(e)}
 
-        # Daemon threads are essential here: futures that exceed the wall-clock
-        # budget are abandoned, but their underlying scrapes keep running. With the
-        # standard ThreadPoolExecutor (non-daemon workers) the interpreter's atexit
-        # join would block process exit - e.g. a CLI deep search could hang for the
-        # full per-page scrape timeout (10-15s) after results were already printed.
-        # Daemon workers let the process exit immediately; the stale scrape simply
-        # dies with it. Each scrape runs on a dedicated daemon thread whose outcome
-        # is marshalled back through a plain Future, keeping concurrent.futures.wait
-        # semantics (and the public behaviour of this method) unchanged.
-        def _daemonized_run(fut: Future, target_url: str) -> None:
-            if cancel_event.is_set() or fut.cancelled():
-                return
-            with sem:
-                if cancel_event.is_set() or fut.cancelled():
-                    return
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    try:
-                        fut.set_result({"is_scraped": False, "full_content": "", "scrape_error": "Scrape timed out"})
-                    except concurrent.futures.InvalidStateError, RuntimeError:
-                        pass
-                    return
-                try:
-                    res = _do_scrape(target_url, remaining)
-                    if not fut.cancelled():
-                        try:
-                            fut.set_result(res)
-                        except concurrent.futures.InvalidStateError, RuntimeError:
-                            pass
-                except Exception as exc:  # noqa: BLE001 - isolate worker exceptions
-                    if not fut.cancelled():
-                        try:
-                            fut.set_exception(exc)
-                        except concurrent.futures.InvalidStateError, RuntimeError:
-                            pass
-
-        future_to_item: dict[Future, SearchResultItem] = {}
+        tasks: list[tuple[SearchResultItem, Callable[[], dict[str, Any]]]] = []
         for it in to_fetch:
             if not is_safe_retrieval_url(it.url, resolve_dns=False):
                 it.is_scraped = False
                 it.full_content = ""
                 it.scrape_error = "Blocked unsafe or non-HTTP retrieval URL"
                 continue
-            fut: Future = Future()
-            worker = threading.Thread(
-                target=_daemonized_run,
-                args=(fut, it.url),
-                name=f"sxng-speculative-{it.url[:40]}",
-                daemon=True,
-            )
-            worker.start()
-            future_to_item[fut] = it
-        done, not_done = concurrent.futures.wait(
-            future_to_item.keys(),
-            timeout=max(0.0, deadline - time.monotonic()),
+
+            def _make_task(target_url: str) -> Callable[[], dict[str, Any]]:
+                def _run() -> dict[str, Any]:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return {"is_scraped": False, "full_content": "", "scrape_error": "Scrape timed out"}
+                    return _do_scrape(target_url, rem)
+
+                return _run
+
+            tasks.append((it, _make_task(it.url)))
+
+        if not tasks:
+            return items
+
+        completed, errors, timed_out = run_daemon_tasks(
+            tasks,
+            max_workers=self.max_workers,
+            timeout=eff_timeout,
+            thread_prefix="sxng-speculative",
         )
-        if not_done:
-            cancel_event.set()
-        for fut in done:
-            item = future_to_item[fut]
-            try:
-                outcome = fut.result()
-                item.is_scraped = bool(outcome.get("is_scraped", False))
-                item.full_content = str(outcome.get("full_content") or "")
-                item.scrape_error = str(outcome.get("scrape_error") or "")
-            except Exception as exc:  # noqa: BLE001
-                item.is_scraped = False
-                item.scrape_error = sanitize_error_text(exc)
-        for fut in not_done:
-            fut.cancel()
-            item = future_to_item[fut]
+        for item, outcome in completed:
+            item.is_scraped = bool(outcome.get("is_scraped", False))
+            item.full_content = str(outcome.get("full_content") or "")
+            item.scrape_error = str(outcome.get("scrape_error") or "")
+        for item, exc in errors:
+            item.is_scraped = False
+            item.scrape_error = sanitize_error_text(exc)
+        for item in timed_out:
             item.is_scraped = False
             item.scrape_error = "Scrape timed out"
 
@@ -1010,12 +1026,45 @@ class TokenBudgeter:
         return int(cjk_chars / 1.5 + other_chars / 4.0)
 
     @staticmethod
+    def _fence_state(text: str) -> tuple[str, int]:
+        """Return ``(fence_char, fence_len)`` if a Markdown code fence is currently open in *text*."""
+        fence_char = ""
+        fence_len = 0
+        for line in text.replace("\r\n", "\n").split("\n"):
+            stripped = line.strip()
+            if not fence_char:
+                m_open = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+                if m_open:
+                    delim = m_open.group(1)
+                    rest = m_open.group(2)
+                    if not (rest.strip() and rest.rstrip().endswith(delim) and len(rest.strip()) > len(delim)):
+                        fence_char = delim[0]
+                        fence_len = len(delim)
+            elif re.fullmatch(rf"{re.escape(fence_char)}{{{fence_len},}}\s*", stripped):
+                fence_char = ""
+                fence_len = 0
+        return fence_char, fence_len
+
+    @classmethod
+    def _ensure_closed_fence(cls, snippet: str) -> str:
+        """Close any unclosed ``` or ~~~ fence cleanly."""
+        fence_char, fence_len = cls._fence_state(snippet)
+        if fence_char:
+            return f"{snippet.rstrip()}\n{fence_char * fence_len}"
+        return snippet
+
+    @staticmethod
+    def _format_md_link(title: str, url: str) -> str:
+        safe_title, safe_url = retrieval_models.escape_markdown_link(title, url)
+        return f"[{safe_title}]({safe_url})" if safe_url else safe_title
+
+    @staticmethod
     def build_rag_prompt(query: str, markdown_context: str) -> str:
         """Wrap packed search or scrape markdown into a ready-to-paste, injection-delimited LLM RAG prompt."""
         q = (query or "").strip() if isinstance(query, str) else ""
         md = (markdown_context or "").strip() if isinstance(markdown_context, str) else ""
-        safe_q = re.sub(r"<(/?)\s*(user_query|sources)(\s[^>]*)?>", r"<\1\2_escaped>", q, flags=re.IGNORECASE)
-        safe_md = re.sub(r"<(/?)\s*(sources|user_query)(\s[^>]*)?>", r"<\1\2_escaped>", md, flags=re.IGNORECASE)
+        safe_q = re.sub(r"<\s*(/?)\s*(sources|user_query)(?:[\s/][^>]*)?>", r"<\1\2_escaped>", q, flags=re.IGNORECASE)
+        safe_md = re.sub(r"<\s*(/?)\s*(sources|user_query)(?:[\s/][^>]*)?>", r"<\1\2_escaped>", md, flags=re.IGNORECASE)
         return (
             "以下のWeb検索結果および抽出された本文ハイライト（引用番号 [1]〜）を根拠として、"
             "質問に対して正確・体系的に回答してください。\n"
@@ -1040,8 +1089,8 @@ class TokenBudgeter:
         clean_url = (url or "").strip()
         dom = extract_domain(clean_url)
         orig_len = original_length or len(content or "")
-        safe_dom, safe_clean_url = retrieval_models.escape_markdown_link(dom or clean_url, clean_url)
-        md_lines = [f"## 抽出本文: [{safe_dom}]({safe_clean_url})\n"]
+        heading_link = cls._format_md_link(dom or clean_url, clean_url)
+        md_lines = [f"## 抽出本文: {heading_link}\n"]
         if not content or not content.strip():
             md_lines.append("抽出可能な本文が見つかりませんでした。")
             return "\n".join(md_lines).strip()
@@ -1054,8 +1103,8 @@ class TokenBudgeter:
             q_label = f" (`{query}`)" if query else ""
             md_lines.append(f"### 🎯 BM25 ハイライト{q_label}\n")
             for idx, h in enumerate(highlights, 1):
-                if h.startswith("```"):
-                    safe_h = h if (len(h) > 3 and h.rstrip().endswith("```")) else f"{h.rstrip()}\n```"
+                if h.lstrip().startswith(("```", "~~~")):
+                    safe_h = cls._ensure_closed_fence(h)
                     md_lines.append(f"**[{idx}]**\n{safe_h}\n")
                 else:
                     quoted = "\n".join(f"> {line}" for line in h.split("\n"))
@@ -1076,6 +1125,7 @@ class TokenBudgeter:
         header_label: str = "Deep Search Results",
     ) -> str:
         """Pack search highlights and sources into concise, high-density Markdown."""
+        safe_max_tokens = max(0, max_tokens)
         lines: list[str] = [f"## {header_label}: `{query}` (Intent: `{intent}`)\n"]
 
         if direct_answers:
@@ -1097,27 +1147,27 @@ class TokenBudgeter:
         # Reserve estimated token budget for the citations list so packing respects max_tokens.
         reserved_lines = []
         for i, it in enumerate(items, 1):
-            safe_title, safe_url = retrieval_models.escape_markdown_link((it.title or "Untitled")[:60], it.url)
-            reserved_lines.append(f"- [{i}] [{safe_title}]({safe_url}) *(omitted due to token budget)*")
+            link = cls._format_md_link((it.title or "Untitled")[:60], it.url)
+            reserved_lines.append(f"- [{i}] {link} *(omitted due to token budget)*")
         footer_reserve = cls.estimate_tokens(footer_header + "\n" + "\n".join(reserved_lines))
-        effective_budget = max(80, max_tokens - min(footer_reserve, max_tokens // 3))
+        effective_budget = max(min(80, safe_max_tokens), safe_max_tokens - min(footer_reserve, safe_max_tokens // 3))
         current_tokens = cls.estimate_tokens("".join(lines))
         sources_summary: list[str] = []
 
         for i, item in enumerate(items, 1):
             title = item.title or "Untitled"
             url = item.url
-            safe_title, safe_url = retrieval_models.escape_markdown_link(title, url)
+            link = cls._format_md_link(title, url)
             source_tag = f" `[{item.source}]`" if item.source else ""
             score_str = f" `[relevance: {item.score:.2f}]`" if item.score > 0 else ""
 
-            item_header = f"### [{i}] [{safe_title}]({safe_url}){source_tag}{score_str}\n"
+            item_header = f"### [{i}] {link}{source_tag}{score_str}\n"
 
             body_chunks: list[str] = []
             if item.highlights:
                 for h in item.highlights:
-                    if h.startswith("```"):
-                        safe_h = h if (len(h) > 3 and h.rstrip().endswith("```")) else f"{h.rstrip()}\n```"
+                    if h.lstrip().startswith(("```", "~~~")):
+                        safe_h = cls._ensure_closed_fence(h)
                         body_chunks.append(f"{safe_h}\n")
                     else:
                         quoted = "\n".join(f"> {line}" for line in h.split("\n"))
@@ -1132,38 +1182,72 @@ class TokenBudgeter:
             if current_tokens + item_tokens <= effective_budget:
                 lines.append(rendered_item)
                 current_tokens += item_tokens
-                sources_summary.append(f"- [{i}] [{safe_title}]({safe_url}) ({item.domain})")
+                sources_summary.append(f"- [{i}] {link} ({item.domain})")
             elif i == 1:
-                # Truncate item 1's body cleanly to stay within max_tokens rather than blowing budget.
-                rem_toks = max(20, effective_budget - current_tokens - cls.estimate_tokens(item_header))
+                # Truncate item 1's body cleanly against the exact joined string so max_tokens is never exceeded.
+                prefix_joined = "\n".join(lines)
+                prefix_with_hdr = (prefix_joined + "\n" + item_header) if prefix_joined else item_header
+                rem_toks = max(0, effective_budget - cls.estimate_tokens(prefix_with_hdr))
                 body_txt = "\n".join(body_chunks)
-                lo, hi = 0, len(body_txt)
-                while lo < hi:
-                    mid = (lo + hi + 1) // 2
-                    if cls.estimate_tokens(body_txt[:mid]) <= rem_toks:
-                        lo = mid
-                    else:
-                        hi = mid - 1
-                trimmed_body = body_txt[:lo].rstrip()
-                lines.append(
-                    item_header + (trimmed_body + ("..." if lo < len(body_txt) else "") + "\n" if trimmed_body else "")
-                )
+                if rem_toks > 0 and body_txt:
+
+                    def _fits(candidate: str, _prefix: str = prefix_with_hdr) -> bool:
+                        full = _prefix + (candidate + "\n" if candidate else "")
+                        return cls.estimate_tokens(full.strip()) <= effective_budget
+
+                    lo, hi = 0, len(body_txt)
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        if _fits(body_txt[:mid]):
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    trimmed_body = body_txt[:lo].rstrip()
+                    if lo < len(body_txt):
+                        open_fc, _open_fl = cls._fence_state(trimmed_body)
+                        if open_fc:
+                            lo2, hi2 = 0, len(trimmed_body)
+                            while lo2 < hi2:
+                                mid2 = (lo2 + hi2 + 1) // 2
+                                cand = cls._ensure_closed_fence(trimmed_body[:mid2].rstrip())
+                                if _fits(cand):
+                                    lo2 = mid2
+                                else:
+                                    hi2 = mid2 - 1
+                            cand_closed = cls._ensure_closed_fence(trimmed_body[:lo2].rstrip())
+                            trimmed_body = cand_closed if _fits(cand_closed) else ""
+                        else:
+                            cand_ell = trimmed_body + "..."
+                            if not _fits(cand_ell):
+                                lo3, hi3 = 0, len(trimmed_body)
+                                while lo3 < hi3:
+                                    mid3 = (lo3 + hi3 + 1) // 2
+                                    if _fits(trimmed_body[:mid3].rstrip() + "..."):
+                                        lo3 = mid3
+                                    else:
+                                        hi3 = mid3 - 1
+                                trimmed_body = (trimmed_body[:lo3].rstrip() + "...") if lo3 > 0 else ""
+                            else:
+                                trimmed_body = cand_ell
+                    lines.append(item_header + (trimmed_body + "\n" if trimmed_body else ""))
+                else:
+                    lines.append(item_header)
                 current_tokens = effective_budget
-                sources_summary.append(f"- [{i}] [{safe_title}]({safe_url}) ({item.domain})")
+                sources_summary.append(f"- [{i}] {link} ({item.domain})")
             else:
-                sources_summary.append(f"- [{i}] [{safe_title}]({safe_url}) *(omitted due to token budget)*")
+                sources_summary.append(f"- [{i}] {link} *(omitted due to token budget)*")
 
         # Append citation lines strictly within remaining max_tokens budget.
         total_used = cls.estimate_tokens("\n".join(lines).strip())
         footer_hdr_toks = cls.estimate_tokens(footer_header)
-        if total_used + footer_hdr_toks <= max_tokens:
+        if total_used + footer_hdr_toks <= safe_max_tokens:
             lines.append(footer_header)
             total_used += footer_hdr_toks
             omitted_cites = 0
             for idx_s, sline in enumerate(sources_summary):
                 line_toks = cls.estimate_tokens("\n" + sline)
                 reserve_ellipsis = 16 if idx_s < len(sources_summary) - 1 else 0
-                if total_used + line_toks + reserve_ellipsis <= max_tokens:
+                if total_used + line_toks + reserve_ellipsis <= safe_max_tokens:
                     lines.append(sline)
                     total_used += line_toks
                 else:
@@ -1553,8 +1637,25 @@ def execute_unified_search(
             target_engs = ""
         fetch_count = max(max_res * 3, 15)
 
+    # Forward small explicit site:/-site: filter lists to search_func so upstream search
+    # targets those domains directly instead of starving inside the global top-50.
+    dispatch_query = clean_q
+    if final_inc or final_exc:
+        filter_ops: list[str] = []
+        if len(final_inc) + len(final_exc) <= 4:
+            for d in final_inc:
+                op = f"site:{d}"
+                if op.lower() not in dispatch_query.lower():
+                    filter_ops.append(op)
+            for d in final_exc:
+                op = f"-site:{d}"
+                if op.lower() not in dispatch_query.lower():
+                    filter_ops.append(op)
+        if filter_ops:
+            dispatch_query = f"{dispatch_query} {' '.join(filter_ops)}"
+
     search_kwargs: dict[str, Any] = {
-        "query": clean_q,
+        "query": dispatch_query,
         "count": fetch_count,
         "categories": target_cats,
         "engines": target_engs,
@@ -1606,7 +1707,17 @@ def execute_unified_search(
             if not SecurityScanner.scan_for_injection(a_s):
                 direct_answers.append(a_s)
     infoboxes_val = search_res.get("infoboxes", [])
-    infoboxes: list[Any] = infoboxes_val if isinstance(infoboxes_val, list) else []
+    infoboxes: list[Any] = []
+    if isinstance(infoboxes_val, list):
+        for ib in infoboxes_val:
+            ib_json = json.dumps(ib, ensure_ascii=False, default=str)
+            ib_flagged = False
+            for off in range(0, len(ib_json), 100_000):
+                if SecurityScanner.scan_for_injection(ib_json[off : off + 101_000]):
+                    ib_flagged = True
+                    break
+            if not ib_flagged:
+                infoboxes.append(ib)
 
     header_label = (
         "Classic Search Results"

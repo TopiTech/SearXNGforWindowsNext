@@ -69,7 +69,8 @@ class TestSecretKeyAdversarial(unittest.TestCase):
         with open(test_file, "w", encoding="utf-8") as f:
             f.write("a" * 64 + "\n")
 
-        self.esk.set_file_permissions(test_file)
+        ok = self.esk.set_file_permissions(test_file)
+        self.assertTrue(ok, "set_file_permissions should return True on success")
 
         if sys.platform == "win32":
             res = subprocess.run(["icacls", test_file], capture_output=True, text=True, timeout=30, check=True)
@@ -85,16 +86,30 @@ class TestSecretKeyAdversarial(unittest.TestCase):
                 self.assertNotIn("(I)", line, f"Found inherited permission in icacls output: {line}")
 
     def test_acl_missing_username_fallback(self):
-        """Verify behavior when USERNAME is unset: should not crash."""
+        """Verify behavior when USERNAME/USER/LOGNAME are unset: fails closed without crashing."""
         test_file = os.path.join(self.temp_dir.name, "secret_no_user.key")
         with open(test_file, "w", encoding="utf-8") as f:
             f.write("b" * 64 + "\n")
 
-        with patch.dict(os.environ, {}, clear=True):
+        preserved_env: dict[str, str] = {}
+        if sys.platform == "win32":
+            for key in ("SYSTEMROOT", "SystemRoot", "PATH", "Path", "COMSPEC"):
+                val = os.environ.get(key)
+                if val:
+                    preserved_env[key] = val
+
+        with (
+            patch.dict(os.environ, preserved_env, clear=True),
+            patch("getpass.getuser", return_value=""),
+        ):
             try:
-                self.esk.set_file_permissions(test_file)
+                ok = self.esk.set_file_permissions(test_file)
             except (OSError, KeyError, subprocess.SubprocessError) as exc:
                 self.fail(f"set_file_permissions crashed when USERNAME was missing: {exc}")
+            if sys.platform == "win32":
+                self.assertFalse(ok, "set_file_permissions must fail closed when Windows principal cannot be resolved")
+            else:
+                self.assertTrue(ok)
 
     def test_mkstemp_concurrency_threads(self):
         """Simulate 30 concurrent threads calling _write_key on the same file path."""
@@ -169,6 +184,13 @@ class TestSecretKeyAdversarial(unittest.TestCase):
             self.assertTrue(outputs[i].startswith("set SEARXNG_SECRET="))
             key_val = outputs[i].replace("set SEARXNG_SECRET=", "")
             self.assertEqual(len(key_val), 64)
+
+        # All concurrent processes must converge on the exact same secret key stored in secret.key
+        self.assertEqual(len(set(outputs)), 1, f"Processes emitted conflicting keys: {set(outputs)}")
+        emitted_key = outputs[0].replace("set SEARXNG_SECRET=", "")
+        secret_file = os.path.join(fake_config, "secret.key")
+        self.assertTrue(os.path.exists(secret_file), "secret.key was not created")
+        self.assertEqual(Path(secret_file).read_text(encoding="utf-8").strip(), emitted_key)
 
         # Check secret.key exists and has no orphans
         orphaned = [f for f in os.listdir(fake_config) if f.startswith(".tmp_key_") or f.endswith(".tmp")]
@@ -432,13 +454,21 @@ class TestScrapeKeepaliveAdversarial(unittest.TestCase):
         )
 
     def test_webui_next_keepalive_setting(self):
-        """Check if tools/webui_next.py fetch_url has max_keepalive_connections=0 or 20."""
+        """Verify ALL Limits(...) sites in tools/webui_next.py set max_keepalive_connections=0."""
         webui_path = os.path.join(TOOLS_DIR, "webui_next.py")
         content = Path(webui_path).read_text(encoding="utf-8")
-        match = re.search(r"scrape_limits\s*=\s*httpx_mod\.Limits\((.*?)\)", content)
-        self.assertIsNotNone(match, "Could not locate scrape_limits = httpx_mod.Limits(...) in tools/webui_next.py")
-        limits_str = match.group(1)
-        self.assertIn("max_keepalive_connections=0", limits_str, f"tools/webui_next.py still has '{limits_str}'")
+        matches = re.findall(r"Limits\(([^)]*)\)", content)
+        self.assertGreaterEqual(
+            len(matches),
+            2,
+            f"Expected at least 2 Limits(...) sites in tools/webui_next.py, found {len(matches)}",
+        )
+        for idx, limits_str in enumerate(matches):
+            self.assertIn(
+                "max_keepalive_connections=0",
+                limits_str,
+                f"tools/webui_next.py Limits(...) site #{idx + 1} has '{limits_str}'",
+            )
 
 
 if __name__ == "__main__":

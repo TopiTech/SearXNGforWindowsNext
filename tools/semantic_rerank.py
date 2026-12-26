@@ -24,6 +24,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,16 +37,11 @@ from searxng_client import _is_link_local_or_metadata_host, _safe_urlopen
 logger = logging.getLogger(__name__)
 
 _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
-_WORD_OR_SUB_RE = re.compile(r"[a-z0-9_+#.-]{2,}", re.IGNORECASE)
+_WORD_OR_SUB_RE = re.compile(r"[\w+#.-]{2,}", re.UNICODE)
 
 
-def _embedding_row_index(row: object) -> int:
-    """Sort key for OpenAI-style embedding rows (non-dict rows sort first)."""
-    if isinstance(row, dict):
-        idx = row.get("index", 0)
-        if isinstance(idx, int) and not isinstance(idx, bool):
-            return idx
-    return 0
+def _strip_header_value(raw: str) -> str:
+    return (raw or "").replace("\r", "").replace("\n", "").strip()
 
 
 def _env_truthy(name: str, default: bool = False) -> bool:
@@ -66,9 +62,9 @@ def _subword_features(text: str) -> dict[str, float]:
     for tok in MultilingualTokenizer.tokenize(norm):
         feats[f"w:{tok}"] = feats.get(f"w:{tok}", 0.0) + 1.0
 
-    # Latin subword 4-grams capture morphological roots (e.g., async/asyncio, authenticate/authentication)
+    # Unicode subword 4-grams capture morphological roots (e.g., async/asyncio, authenticate/authentication)
     non_cjk = _CJK_CHAR_RE.sub(" ", norm)
-    words = _WORD_OR_SUB_RE.findall(non_cjk)
+    words = [w for w in _WORD_OR_SUB_RE.findall(non_cjk) if any(ch.isalnum() for ch in w)]
     for w in words:
         if len(w) >= 5:
             padded = f"<{w}>"
@@ -175,9 +171,9 @@ def semantic_config_from_env() -> SemanticConfig:
         enable_fastembed=_env_truthy("SEARXNG_ENABLE_EMBEDDINGS", False),
         embed_model=(os.environ.get("SEARXNG_EMBED_MODEL") or "intfloat/multilingual-e5-small").strip(),
         embed_base_url=(os.environ.get("SEARXNG_EMBED_BASE_URL") or "").strip().rstrip("/"),
-        embed_api_key=(os.environ.get("SEARXNG_EMBED_API_KEY") or "").strip(),
+        embed_api_key=_strip_header_value(os.environ.get("SEARXNG_EMBED_API_KEY") or ""),
         rerank_base_url=(os.environ.get("SEARXNG_RERANK_BASE_URL") or "").strip().rstrip("/"),
-        rerank_api_key=(os.environ.get("SEARXNG_RERANK_API_KEY") or "").strip(),
+        rerank_api_key=_strip_header_value(os.environ.get("SEARXNG_RERANK_API_KEY") or ""),
         rerank_model=(os.environ.get("SEARXNG_RERANK_MODEL") or "").strip(),
     )
 
@@ -212,13 +208,26 @@ class SemanticReranker:
     def _append_api_path(base_url: str, path_suffix: str, existing_suffixes: tuple[str, ...]) -> str | None:
         if not isinstance(base_url, str) or not base_url:
             return None
-        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
+        if "\\" in base_url or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
             return None
         try:
             parts = urllib.parse.urlsplit(base_url)
         except ValueError:
             return None
-        if parts.scheme.lower() not in ("http", "https") or not parts.netloc or parts.username or parts.password:
+        if (
+            parts.scheme.lower() not in ("http", "https")
+            or not parts.netloc
+            or parts.username
+            or parts.password
+            or "@" in parts.netloc
+            or parts.fragment
+        ):
+            return None
+        try:
+            port = parts.port
+        except ValueError:
+            return None
+        if port is not None and not (1 <= port <= 65535):
             return None
         host = (parts.hostname or "").strip().strip("[]").lower()
         if not host or _is_link_local_or_metadata_host(host):
@@ -298,16 +307,18 @@ class SemanticReranker:
         url = self._append_api_path(base, "/embeddings", ("/embeddings", "/embed"))
         if not url:
             return None
-        body = json.dumps({"input": texts, "model": self.config.embed_model}).encode("utf-8")
+        body = json.dumps({"input": [t[:4000] for t in texts], "model": self.config.embed_model}).encode("utf-8")
         headers = {"Content-Type": "application/json"}
-        if self.config.embed_api_key:
-            headers["Authorization"] = f"Bearer {self.config.embed_api_key}"
+        clean_key = _strip_header_value(self.config.embed_api_key)
+        if clean_key:
+            headers["Authorization"] = f"Bearer {clean_key}"
 
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
             with _safe_urlopen(req, timeout=self._effective_timeout(), allow_redirects=False) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
-        except OSError, http.client.HTTPException, json.JSONDecodeError, ValueError:
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError) as exc:
+            logger.debug("HTTP embeddings request failed (%s).", type(exc).__name__)
             return None
 
         # The response body is untrusted: a provider error object can carry
@@ -357,18 +368,24 @@ class SemanticReranker:
         url = self._append_api_path(base, "/rerank", ("/rerank",))
         if not url:
             return None
-        payload: dict[str, Any] = {"query": query, "documents": texts, "top_n": len(texts)}
+        payload: dict[str, Any] = {
+            "query": query[:2000],
+            "documents": [t[:4000] for t in texts],
+            "top_n": len(texts),
+        }
         if self.config.rerank_model:
             payload["model"] = self.config.rerank_model
         headers = {"Content-Type": "application/json"}
-        if self.config.rerank_api_key:
-            headers["Authorization"] = f"Bearer {self.config.rerank_api_key}"
+        clean_key = _strip_header_value(self.config.rerank_api_key)
+        if clean_key:
+            headers["Authorization"] = f"Bearer {clean_key}"
 
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         try:
             with _safe_urlopen(req, timeout=self._effective_timeout(), allow_redirects=False) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
-        except OSError, http.client.HTTPException, json.JSONDecodeError, ValueError:
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError) as exc:
+            logger.debug("HTTP rerank request failed (%s).", type(exc).__name__)
             return None
 
         results = data.get("results") if isinstance(data, dict) else None
@@ -402,12 +419,15 @@ class SemanticReranker:
 
     def score_texts(self, query: str, texts: list[str], *, skip_cross_encoder: bool = False) -> list[float]:
         """Compute normalized [0.0, 1.0] hybrid semantic relevance scores for ``texts``."""
-        if not texts or not query.strip():
+        if not texts or not isinstance(query, str) or not query.strip():
             return [0.0] * len(texts)
 
+        safe_query = query[:2000]
+        capped_texts = [t[:8000] for t in texts]
+
         # 1. Always-available built-in IDF-weighted subword cosine + span proximity
-        q_raw = _subword_features(query)
-        t_raws = [_subword_features(t) for t in texts]
+        q_raw = _subword_features(safe_query)
+        t_raws = [_subword_features(t) for t in capped_texts]
         num_texts = len(t_raws)
         idf_map: dict[str, float] = {}
         if num_texts >= 2:
@@ -421,10 +441,10 @@ class SemanticReranker:
         default_idf = math.log(1.0 + (num_texts + 1.0) / 2.0) if num_texts >= 2 else 1.0
         q_vec = {k: v * idf_map.get(k, default_idf) for k, v in q_raw.items()}
         builtin_scores: list[float] = []
-        for t, t_raw in zip(texts, t_raws, strict=True):
+        for t, t_raw in zip(capped_texts, t_raws, strict=True):
             t_vec = {k: v * idf_map.get(k, default_idf) for k, v in t_raw.items()}
             cos = _cosine_sparse(q_vec, t_vec)
-            prox = compute_span_proximity(query, t)
+            prox = compute_span_proximity(safe_query, t)
             builtin_scores.append(min(1.0, 0.65 * cos + 0.35 * prox))
 
         # 2. Optional neural dense embedding similarity (fastembed or HTTP)
@@ -433,11 +453,11 @@ class SemanticReranker:
         if embedder is not None:
             try:
                 is_e5 = "e5" in self.config.embed_model.lower()
-                q_str = f"query: {query}" if is_e5 else query
-                d_strs = [f"passage: {t[:1200]}" if is_e5 else t[:1200] for t in texts]
+                q_str = f"query: {safe_query}" if is_e5 else safe_query
+                d_strs = [f"passage: {t[:1200]}" if is_e5 else t[:1200] for t in capped_texts]
                 with self._infer_lock:
                     raw_vecs = list(embedder.embed([q_str] + d_strs))
-                parsed_vecs = self._coerce_embedding_rows(raw_vecs, len(texts) + 1)
+                parsed_vecs = self._coerce_embedding_rows(raw_vecs, len(capped_texts) + 1)
                 if parsed_vecs is not None:
                     q_emb = parsed_vecs[0]
                     neural_scores = [self._dense_cosine(q_emb, dv) for dv in parsed_vecs[1:]]
@@ -445,8 +465,8 @@ class SemanticReranker:
                 logger.debug("fastembed inference failed: %s", exc)
 
         if neural_scores is None and self.config.embed_base_url:
-            vecs = self._http_embeddings([query] + [t[:1200] for t in texts])
-            if vecs and len(vecs) == len(texts) + 1:
+            vecs = self._http_embeddings([safe_query] + [t[:1200] for t in capped_texts])
+            if vecs and len(vecs) == len(capped_texts) + 1:
                 q_emb = vecs[0]
                 neural_scores = [self._dense_cosine(q_emb, dv) for dv in vecs[1:]]
 
@@ -454,10 +474,10 @@ class SemanticReranker:
         rerank_scores: list[float | None] | None = None
         from_http_rerank = False
         if self.config.rerank_base_url:
-            rerank_scores = self._http_rerank(query, [t[:1500] for t in texts])
+            rerank_scores = self._http_rerank(safe_query, [t[:1500] for t in capped_texts])
             from_http_rerank = rerank_scores is not None
         if rerank_scores is None and not skip_cross_encoder and self.cross_encoder.is_available():
-            ce_out = self.cross_encoder.score_texts(query, [t[:1500] for t in texts])
+            ce_out = self.cross_encoder.score_texts(safe_query, [t[:1500] for t in capped_texts])
             if ce_out is not None:
                 rerank_scores = list(ce_out)
 
@@ -543,28 +563,31 @@ def apply_mmr_diversity(
 
     selected_indices: list[int] = []
     remaining = list(range(len(items)))
+    max_sim = [0.0] * len(items)
 
     while remaining and len(selected_indices) < limit:
         best_idx = remaining[0]
         best_mmr = -1e9
         for idx in remaining:
             rel = norm_scores[idx]
-            if not selected_indices:
-                div_penalty = 0.0
-            else:
-                div_penalty = max(_cosine_sparse(vecs[idx], vecs[s_idx]) for s_idx in selected_indices)
+            div_penalty = max_sim[idx] if selected_indices else 0.0
             mmr = lam * rel - (1.0 - lam) * div_penalty
             if mmr > best_mmr:
                 best_mmr = mmr
                 best_idx = idx
         selected_indices.append(best_idx)
         remaining.remove(best_idx)
+        if len(selected_indices) < limit:
+            best_vec = vecs[best_idx]
+            for idx in remaining:
+                sim = _cosine_sparse(vecs[idx], best_vec)
+                max_sim[idx] = max(max_sim[idx], sim)
 
     return [items[i] for i in selected_indices]
 
 
 _SHARED_RERANKER_LOCK = threading.Lock()
-_SHARED_RERANKER_CACHE: dict[tuple[SemanticConfig, CrossEncoderConfig], SemanticReranker] = {}
+_SHARED_RERANKER_CACHE: OrderedDict[tuple[SemanticConfig, CrossEncoderConfig], SemanticReranker] = OrderedDict()
 
 
 def get_shared_semantic_reranker() -> SemanticReranker:
@@ -574,9 +597,11 @@ def get_shared_semantic_reranker() -> SemanticReranker:
     key = (sem_cfg, ce_cfg)
     with _SHARED_RERANKER_LOCK:
         inst = _SHARED_RERANKER_CACHE.get(key)
-        if inst is None:
-            if len(_SHARED_RERANKER_CACHE) >= 8:
-                _SHARED_RERANKER_CACHE.clear()
-            inst = SemanticReranker(config=sem_cfg, cross_encoder=CrossEncoderReranker(ce_cfg))
-            _SHARED_RERANKER_CACHE[key] = inst
+        if inst is not None:
+            _SHARED_RERANKER_CACHE.move_to_end(key)
+            return inst
+        while len(_SHARED_RERANKER_CACHE) >= 8:
+            _SHARED_RERANKER_CACHE.popitem(last=False)
+        inst = SemanticReranker(config=sem_cfg, cross_encoder=CrossEncoderReranker(ce_cfg))
+        _SHARED_RERANKER_CACHE[key] = inst
         return inst

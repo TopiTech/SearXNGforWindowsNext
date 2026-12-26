@@ -117,14 +117,22 @@ _NON_BRAND_SUFFIX_WORDS: frozenset[str] = frozenset(
 )
 
 
+_EDITORIAL_PREFIX_RE = re.compile(
+    r"^[\[【]\s*(?:最新|更新|速報|解説|徹底解説|完全解説|入門|保存版|まとめ|特集|動画|公式|注目|新着|重要|お知らせ|"
+    r"new|updated?|breaking|hot|video|official|exclusive|sponsored|pr|ad|notice|info|tip|tips)\s*[\]】]\s*",
+    re.IGNORECASE,
+)
+
+
 def normalize_title(title: str) -> str:
     """Normalize title for comparison: NFKC, lowercase, strip site suffixes like ' - Example'."""
     if not title:
         return ""
     norm = unicodedata.normalize("NFKC", title).strip().lower()
     base = norm
-    # Remove bracketed editorial prefixes like 【最新】, [更新], etc.
-    norm = re.sub(r"^[\[【][^\]】]+[\]】]\s*", "", norm)
+    # Remove only known editorial prefixes like 【最新】 or [更新], preserving
+    # distinguishing topic/framework tags such as [React] vs [Vue].
+    norm = _EDITORIAL_PREFIX_RE.sub("", norm)
     # Remove common site name suffixes often appended by CMS: "Title - SiteName", "Title | SiteName",
     # but keep descriptive subtitles like "Python 3.12 - Release Notes" / "Security Fixes".
     m_suf = re.search(r"\s+([-–—|:])\s+([^-–—|:]+)$", norm)
@@ -330,6 +338,7 @@ class ResultDeduplicator:
         snip_bg_index: dict[str, list[int]] = {}
         cluster_tit_bg_len: list[int] = []
         cluster_snip_bg_len: list[int] = []
+        cluster_snip_bgs: list[set[str]] = []
         cluster_idx_map: dict[int, int] = {}
         fuzzy_cap = max(1, self.config.max_fuzzy_input_chars)
 
@@ -339,13 +348,21 @@ class ResultDeduplicator:
             return {text[i : i + 2] for i in range(len(text) - 1)}
 
         def _index_cluster_snippet(idx: int, norm_snip_text: str) -> None:
-            s_bgs = (
+            old_bgs = cluster_snip_bgs[idx]
+            new_bgs = (
                 _bigrams(norm_snip_text[: min(300, fuzzy_cap)])
                 if len(norm_snip_text) >= self.config.min_snippet_length_for_fuzzy
                 else set()
             )
-            cluster_snip_bg_len[idx] = len(s_bgs)
-            for bg in s_bgs:
+            for stale_bg in old_bgs - new_bgs:
+                postings = snip_bg_index.get(stale_bg)
+                if postings and idx in postings:
+                    postings.remove(idx)
+                    if not postings:
+                        del snip_bg_index[stale_bg]
+            cluster_snip_bgs[idx] = new_bgs
+            cluster_snip_bg_len[idx] = len(new_bgs)
+            for bg in new_bgs - old_bgs:
                 postings = snip_bg_index.setdefault(bg, [])
                 if len(postings) < 256 and idx not in postings:
                     postings.append(idx)
@@ -365,6 +382,7 @@ class ResultDeduplicator:
                 if len(postings) < 256:
                     postings.append(idx)
             cluster_snip_bg_len.append(0)
+            cluster_snip_bgs.append(set())
             _index_cluster_snippet(idx, c.norm_snippet)
 
         for item in items:
@@ -385,16 +403,20 @@ class ResultDeduplicator:
 
             raw_snippet = str(item.get("content") or item.get("snippet") or "").strip()
             norm_snip = unicodedata.normalize("NFKC", raw_snippet).strip().lower()
-            dom1 = str(item.get("domain") or "").strip().lower().removeprefix("www.") or extract_domain(url)
+            dom1 = str(item.get("domain") or "").strip().lower().rstrip(".").removeprefix("www.") or extract_domain(
+                url
+            ).lower().rstrip(".").removeprefix("www.")
 
             item_engines: list[str] = []
             eng = item.get("engine") or item.get("source")
             if eng:
-                item_engines.append(str(eng).strip())
+                eng_norm = str(eng).strip().lower()
+                if eng_norm:
+                    item_engines.append(eng_norm)
             engs = item.get("engines")
-            if isinstance(engs, (list, tuple, set)):
+            if isinstance(engs, (list, tuple, set, frozenset)):
                 for e in engs:
-                    e_str = str(e).strip() if e is not None else ""
+                    e_str = str(e).strip().lower() if e is not None else ""
                     if e_str and e_str not in item_engines:
                         item_engines.append(e_str)
 
@@ -563,6 +585,8 @@ class ResultDeduplicator:
                                 break
 
             if matched_cluster:
+                if match_reason and not matched_cluster.dedup_reason:
+                    matched_cluster.dedup_reason = match_reason
                 # Merge into existing cluster
                 p_item = matched_cluster.primary_item
                 p_url = str(p_item.get("url") or "").strip()
@@ -624,9 +648,9 @@ class ResultDeduplicator:
         for cluster in clusters:
             out_item = cluster.primary_item
             out_item["duplicate_urls"] = cluster.duplicate_urls
-            clean_engines = sorted({e for e in cluster.engines if e})
+            clean_engines = sorted({e.lower() for e in cluster.engines if e})
             if not clean_engines:
-                src = str(out_item.get("source") or "").strip()
+                src = str(out_item.get("source") or "").strip().lower()
                 clean_engines = [src] if src else []
             out_item["engines"] = clean_engines
             out_item["matched_queries"] = sorted(set(cluster.matched_queries))
@@ -646,11 +670,18 @@ def deduplicate_results(
 
 
 def _engine_name_list(value: Any) -> list[str]:
-    """Normalize an ``engines`` field (list/tuple/set/str/None) to a list of names."""
+    """Normalize an ``engines`` field (list/tuple/set/str/None) to lowercase names."""
     if isinstance(value, str):
-        return [value.strip()] if value.strip() else []
+        norm = value.strip().lower()
+        return [norm] if norm else []
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [str(e).strip() for e in value if e is not None and str(e).strip()]
+        out: list[str] = []
+        for e in value:
+            if e is not None:
+                norm = str(e).strip().lower()
+                if norm:
+                    out.append(norm)
+        return out
     return []
 
 
@@ -666,7 +697,7 @@ def deduplicate_scraped_mirrors(
     appends collapsed mirror URLs to ``duplicate_urls`` without dropping unique sources.
     """
     if len(items) <= 1:
-        return items
+        return [dict(item) for item in items]
 
     from content_extractor import compute_simhash, hamming_distance
 
@@ -699,15 +730,25 @@ def deduplicate_scraped_mirrors(
         else:
             dup_url = str(item_copy.get("url") or "").strip()
             p_url = str(matched_primary.get("url") or "").strip()
+            p_key = (get_dedup_key(p_url) or p_url) if p_url else ""
             raw_p_dups = matched_primary.get("duplicate_urls")
             dups = list(raw_p_dups) if isinstance(raw_p_dups, (list, tuple, set)) else []
-            if dup_url and dup_url != p_url and dup_url not in dups:
-                dups.append(dup_url)
+            seen_dup_keys = {get_dedup_key(str(d).strip()) or str(d).strip() for d in dups if d}
+            if dup_url:
+                dup_key = get_dedup_key(dup_url) or dup_url
+                if dup_key != p_key and dup_key not in seen_dup_keys:
+                    dups.append(dup_url)
+                    seen_dup_keys.add(dup_key)
             raw_item_dups = item_copy.get("duplicate_urls")
             if isinstance(raw_item_dups, (list, tuple, set)):
                 for extra_dup in raw_item_dups:
-                    if extra_dup and extra_dup != p_url and extra_dup not in dups:
-                        dups.append(extra_dup)
+                    extra_s = str(extra_dup or "").strip()
+                    if not extra_s:
+                        continue
+                    extra_key = get_dedup_key(extra_s) or extra_s
+                    if extra_key != p_key and extra_key not in seen_dup_keys:
+                        dups.append(extra_s)
+                        seen_dup_keys.add(extra_key)
             matched_primary["duplicate_urls"] = dups
 
             merged_engines = sorted(

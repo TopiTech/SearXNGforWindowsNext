@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ipaddress
 import json
 import math
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -35,7 +37,7 @@ if TOOLS_DIR not in sys.path:
 
 from lexical_rerank import MultilingualTokenizer
 from llm_layer import LLMConfig, OptionalLLMLayer
-from retrieval_models import RetrievalResponse, RetrievalResultItem
+from retrieval_models import RetrievalResponse, RetrievalResultItem, sanitize_error_text
 from retrieval_service import RetrievalService
 from url_normalizer import extract_domain, normalize_url
 
@@ -96,7 +98,7 @@ def compute_citation_support(
     """Measure fraction of cited claims whose content is lexically grounded in valid cited sources."""
     if not answer_text or not cited_ids:
         return 0.0
-    cite_re = re.compile(r"\[([A-Za-z0-9_,-]+(?:\s*,\s*[A-Za-z0-9_-]+)*)\]")
+    cite_re = re.compile(r"\[((?:[A-Za-z]+_\d+|[1-9]\d{0,2})(?:\s*,\s*(?:[A-Za-z]+_\d+|[1-9]\d{0,2}))*)\]")
     segments = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+|\n+", answer_text) if s.strip()]
     claim_scores: list[float] = []
     for seg in segments:
@@ -252,11 +254,29 @@ def _compute_groundedness_metrics(
 class OfflineRetrievalEvaluator:
     """Executes deterministic offline benchmark using frozen fixtures."""
 
-    def __init__(self, fixtures_path: str, expected_path: str) -> None:
-        with open(fixtures_path, encoding="utf-8") as f:
-            self.fixtures: dict[str, Any] = json.load(f)
-        with open(expected_path, encoding="utf-8") as f:
-            self.expected: dict[str, Any] = json.load(f)
+    def __init__(
+        self,
+        fixtures_path: str = "",
+        expected_path: str = "",
+        *,
+        fixtures: dict[str, Any] | None = None,
+        expected: dict[str, Any] | None = None,
+    ) -> None:
+        if fixtures is not None:
+            self.fixtures: dict[str, Any] = fixtures
+        elif fixtures_path:
+            with open(fixtures_path, encoding="utf-8") as f:
+                self.fixtures = json.load(f)
+        else:
+            self.fixtures = {}
+
+        if expected is not None:
+            self.expected: dict[str, Any] = expected
+        elif expected_path:
+            with open(expected_path, encoding="utf-8") as f:
+                self.expected = json.load(f)
+        else:
+            self.expected = {}
 
     def run_evaluation(
         self,
@@ -362,11 +382,23 @@ class OfflineRetrievalEvaluator:
             mrr = 1.0 / mrr_rank if mrr_rank > 0 else 0.0
             ndcg_10 = calculate_ndcg(relevance_list, 10, ideal_scores=fixture_ideal_scores or None)
 
-            raw_len = len(raw_search_results)
-            raw_dups = max(0, raw_len - len(seen_fixture_urls))
-            returned_norms = {normalize_url(r.url) for r in resp.results if r.url}
-            remaining_dups = max(0, len(resp.results) - len(returned_norms))
-            dedup_rate = max(0.0, (raw_dups - remaining_dups) / raw_dups) if raw_dups > 0 else 0.0
+            raw_counts: dict[str, int] = {}
+            for raw_item in raw_search_results:
+                if not isinstance(raw_item, dict):
+                    continue
+                u_norm = normalize_url(str(raw_item.get("url") or ""))
+                if u_norm:
+                    raw_counts[u_norm] = raw_counts.get(u_norm, 0) + 1
+            returned_counts: dict[str, int] = {}
+            for r in resp.results:
+                u_norm = normalize_url(r.url) if r.url else ""
+                if u_norm:
+                    returned_counts[u_norm] = returned_counts.get(u_norm, 0) + 1
+            eligible_dups = sum(max(0, raw_counts.get(u, 0) - 1) for u in returned_counts)
+            remaining_dups = sum(max(0, c - 1) for c in returned_counts.values())
+            dedup_rate = (
+                max(0.0, min(1.0, (eligible_dups - remaining_dups) / eligible_dups)) if eligible_dups > 0 else 0.0
+            )
 
             has_evidence_count = sum(1.0 for r in resp.results if len(r.evidence) > 0)
             evidence_rate = has_evidence_count / max(len(resp.results), 1)
@@ -407,8 +439,47 @@ class OfflineRetrievalEvaluator:
         return results
 
 
+_ROUTING_SYNONYMS: dict[str, str] = {
+    "read": "extract",
+    "reads": "extract",
+    "reading": "extract",
+    "content": "extract",
+    "contents": "extract",
+    "compare": "search",
+    "comparing": "search",
+    "comparison": "search",
+    "vs": "search",
+    "versus": "search",
+    "benchmark": "search",
+    "benchmarks": "search",
+    "discover": "find",
+    "discovering": "find",
+    "website": "page",
+    "websites": "page",
+    "pages": "page",
+    "urls": "url",
+}
+
+
+def _normalize_routing_tokens(text: str) -> set[str]:
+    """Tokenize with light suffix stemming and domain synonym normalization for MCP routing."""
+    out: set[str] = set()
+    for raw in MultilingualTokenizer.tokenize(text):
+        tok = raw.lower()
+        if len(tok) < 2:
+            continue
+        out.add(_ROUTING_SYNONYMS.get(tok, tok))
+        if tok.isascii() and tok.isalpha() and len(tok) > 4:
+            for suffix in ("ing", "ed", "es", "s"):
+                if tok.endswith(suffix) and len(tok) - len(suffix) >= 3:
+                    stem = tok[: -len(suffix)]
+                    out.add(_ROUTING_SYNONYMS.get(stem, stem))
+                    break
+    return out
+
+
 def evaluate_mcp_tool_routing() -> dict[str, Any]:
-    """Score MCP tool descriptions via lexical similarity against routing scenarios (manifest heuristic)."""
+    """Score MCP tool descriptions via weighted lexical similarity against routing scenarios."""
     import mcp_server
 
     scenarios: list[tuple[str, str]] = [
@@ -422,25 +493,38 @@ def evaluate_mcp_tool_routing() -> dict[str, Any]:
         ("Discover competitors similar to https://exa.ai", "find_similar"),
     ]
     tool_defs = mcp_server.CONSOLIDATED_TOOLS_DEFINITIONS
-    tool_tokens: dict[str, set[str]] = {}
+    tool_features: dict[str, tuple[set[str], set[str], set[str]]] = {}
     for t in tool_defs:
         name = str(t.get("name") or "")
         desc = str(t.get("description") or "")
-        text = f"{name.replace('_', ' ')} {desc}"
-        tool_tokens[name] = {tok.lower() for tok in MultilingualTokenizer.tokenize(text) if len(tok) >= 2}
-    tool_names = set(tool_tokens.keys())
+        split_parts = re.split(r"WHEN\s+NOT\s+TO\s+USE\s*:", desc, maxsplit=1, flags=re.IGNORECASE)
+        pos_desc = split_parts[0]
+        neg_desc = split_parts[1] if len(split_parts) > 1 else ""
+        name_tokens = _normalize_routing_tokens(name.replace("_", " "))
+        pos_tokens = _normalize_routing_tokens(pos_desc)
+        neg_tokens = _normalize_routing_tokens(neg_desc) - name_tokens - pos_tokens
+        tool_features[name] = (name_tokens, pos_tokens, neg_tokens)
+    tool_names = set(tool_features.keys())
     missing_tools = sorted({expected for _, expected in scenarios} - tool_names)
     correct = 0
+    misrouted: list[dict[str, Any]] = []
     for prompt, expected_tool in scenarios:
-        p_tokens = {tok.lower() for tok in MultilingualTokenizer.tokenize(prompt) if len(tok) >= 2}
-        # Pick tool whose actual name+description has highest token overlap with scenario prompt
+        p_tokens = _normalize_routing_tokens(prompt)
         scored = sorted(
-            ((len(p_tokens & toks), tname) for tname, toks in tool_tokens.items()),
+            (
+                (
+                    3.0 * len(p_tokens & name_toks) + 1.0 * len(p_tokens & pos_toks) - 0.5 * len(p_tokens & neg_toks),
+                    tname,
+                )
+                for tname, (name_toks, pos_toks, neg_toks) in tool_features.items()
+            ),
             key=lambda pair: (-pair[0], pair[1]),
         )
         chosen = scored[0][1] if scored and scored[0][0] > 0 else ""
         if chosen == expected_tool and expected_tool in tool_names:
             correct += 1
+        else:
+            misrouted.append({"prompt": prompt, "expected": expected_tool, "chosen": chosen})
 
     return {
         "evaluation_kind": "description_lexical_overlap_heuristic",
@@ -448,22 +532,60 @@ def evaluate_mcp_tool_routing() -> dict[str, Any]:
         "scenarios": len(scenarios),
         "correct": correct,
         "missing_tools": missing_tools,
+        "misrouted": misrouted,
         "accuracy": round(correct / len(scenarios), 4),
     }
+
+
+def _validate_http_url(url: str) -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported URL scheme or missing host: {url!r}")
+    return parsed
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    clean = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not clean:
+        return False
+    if clean in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
 
 
 def _live_compare(
     queries: list[dict[str, str]], *, base_url: str, compare_tavily: bool, compare_exa: bool, limit: int = 10
 ) -> dict[str, Any]:
     """Run live comparison against local SearXNG and optionally Tavily / Exa APIs."""
+    _validate_http_url(base_url)
     sample = queries[:limit]
-    report: dict[str, Any] = {"queries_tested": len(sample), "local": [], "tavily": [], "exa": [], "errors": []}
+    report: dict[str, Any] = {
+        "queries_tested": len(sample),
+        "local": [],
+        "tavily": [],
+        "exa": [],
+        "errors": [],
+        "warnings": [],
+    }
+    max_response_bytes = 2_000_000
 
     def _post_json(url: str, body: dict[str, Any], headers: dict[str, str]) -> tuple[dict[str, Any], float]:
+        parsed = _validate_http_url(url)
         t0 = time.perf_counter()
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=20.0) as resp:
-            data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
+        if _is_loopback_host(parsed.hostname):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            ctx = opener.open(req, timeout=20.0)
+        else:
+            ctx = urllib.request.urlopen(req, timeout=20.0)
+        with ctx as resp:
+            raw_bytes = resp.read(max_response_bytes + 1)
+            if len(raw_bytes) > max_response_bytes:
+                raise ValueError(f"Response exceeded {max_response_bytes} bytes truncation limit")
+            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         return data, round((time.perf_counter() - t0) * 1000.0, 2)
 
     local_api_key = (os.environ.get("SEARXNG_API_KEY") or "").strip()
@@ -473,6 +595,14 @@ def _live_compare(
 
     tavily_key = (os.environ.get("TAVILY_API_KEY") or "").strip()
     exa_key = (os.environ.get("EXA_API_KEY") or "").strip()
+    if compare_tavily and not tavily_key:
+        msg = "TAVILY_API_KEY is not set; skipping Tavily live comparison."
+        print(f"WARNING: {msg}", file=sys.stderr)
+        report["warnings"].append(msg)
+    if compare_exa and not exa_key:
+        msg = "EXA_API_KEY is not set; skipping Exa live comparison."
+        print(f"WARNING: {msg}", file=sys.stderr)
+        report["warnings"].append(msg)
 
     for q_entry in sample:
         q = q_entry["query"]
@@ -486,7 +616,9 @@ def _live_compare(
                 {"id": q_entry["id"], "latency_ms": loc_ms, "count": len(loc_data.get("results") or [])}
             )
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
-            report["errors"].append({"target": "local", "id": q_entry["id"], "error": type(exc).__name__})
+            report["errors"].append(
+                {"target": "local", "id": q_entry["id"], "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}"}
+            )
 
         if compare_tavily and tavily_key:
             try:
@@ -499,7 +631,13 @@ def _live_compare(
                     {"id": q_entry["id"], "latency_ms": tav_ms, "count": len(tav_data.get("results") or [])}
                 )
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
-                report["errors"].append({"target": "tavily", "id": q_entry["id"], "error": type(exc).__name__})
+                report["errors"].append(
+                    {
+                        "target": "tavily",
+                        "id": q_entry["id"],
+                        "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}",
+                    }
+                )
 
         if compare_exa and exa_key:
             try:
@@ -512,9 +650,47 @@ def _live_compare(
                     {"id": q_entry["id"], "latency_ms": exa_ms, "count": len(exa_data.get("results") or [])}
                 )
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
-                report["errors"].append({"target": "exa", "id": q_entry["id"], "error": type(exc).__name__})
+                report["errors"].append(
+                    {"target": "exa", "id": q_entry["id"], "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}"}
+                )
 
     return report
+
+
+def _parse_unit_float(raw: str) -> float:
+    """Parse a CLI threshold float and verify it lies within [0.0, 1.0]."""
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected float in [0.0, 1.0], got {raw!r}") from exc
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+        raise argparse.ArgumentTypeError(f"Threshold must be finite and within [0.0, 1.0], got {raw!r}")
+    return value
+
+
+def _atomic_write_json(path: str, payload: dict[str, Any]) -> None:
+    """Atomically write JSON report using mkstemp + fsync + os.replace."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_report_", suffix=".json", dir=parent or None)
+    fd_closed = False
+    try:
+        with open(fd, "w", encoding="utf-8", newline="\n") as rf:
+            fd_closed = True
+            json.dump(payload, rf, indent=2, ensure_ascii=False)
+            rf.flush()
+            with contextlib.suppress(AttributeError, OSError):
+                os.fsync(rf.fileno())
+        os.replace(tmp_path, abs_path)
+    finally:
+        if not fd_closed:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if os.path.exists(tmp_path):
+            with contextlib.suppress(OSError):
+                os.remove(tmp_path)
 
 
 def percentile(data: list[float], pct: float) -> float:
@@ -582,12 +758,26 @@ def main() -> int:
     parser.add_argument("--base-url", default="http://127.0.0.1:8888")
     parser.add_argument("--save-report", default="", help="Optional path to save JSON report")
     parser.add_argument("--baseline", default="", help="Optional baseline JSON report path for regression check")
-    parser.add_argument("--min-ndcg", type=float, default=0.0, help="CI gate: fail if nDCG@10 drops below threshold")
     parser.add_argument(
-        "--min-precision", type=float, default=0.0, help="CI gate: fail if Precision@5 drops below threshold"
+        "--min-ndcg", type=_parse_unit_float, default=0.0, help="CI gate: fail if nDCG@10 drops below threshold"
     )
     parser.add_argument(
-        "--min-answerability", type=float, default=0.0, help="CI gate: fail if Answerability drops below threshold"
+        "--min-precision",
+        type=_parse_unit_float,
+        default=0.0,
+        help="CI gate: fail if Precision@5 drops below threshold",
+    )
+    parser.add_argument(
+        "--min-answerability",
+        type=_parse_unit_float,
+        default=0.0,
+        help="CI gate: fail if Answerability drops below threshold",
+    )
+    parser.add_argument(
+        "--min-mcp-accuracy",
+        type=_parse_unit_float,
+        default=None,
+        help="CI gate: fail if MCP tool routing accuracy drops below threshold (0.0-1.0)",
     )
     args = parser.parse_args()
 
@@ -599,14 +789,25 @@ def main() -> int:
     if not queries:
         print(f"No benchmark queries found for suite {args.suite!r} in {EVAL_DIR}", file=sys.stderr)
         return 1
-    evaluator = OfflineRetrievalEvaluator.__new__(OfflineRetrievalEvaluator)
-    evaluator.fixtures = fixtures
-    evaluator.expected = expected
+    evaluator = OfflineRetrievalEvaluator(fixtures=fixtures, expected=expected)
 
     modes_to_test = ["fast", "balanced", "deep"] if args.mode == "all" else [args.mode]
     llm_judge = OptionalLLMLayer() if args.llm_judge else None
 
     if args.tune_weights:
+        ignored_flags: list[str] = []
+        if args.live or args.compare_tavily or args.compare_exa:
+            ignored_flags.append("--live/--compare-*")
+        if args.baseline:
+            ignored_flags.append("--baseline")
+        if args.eval_mcp_routing or args.min_mcp_accuracy is not None:
+            ignored_flags.append("--eval-mcp-routing/--min-mcp-accuracy")
+        if ignored_flags:
+            print(
+                f"WARNING: --tune-weights ignores {', '.join(ignored_flags)}.",
+                file=sys.stderr,
+            )
+
         candidates = [
             {"fusion": 0.40, "lexical": 0.35, "semantic": 0.00, "source_quality": 0.15, "freshness": 0.10},
             {"fusion": 0.34, "lexical": 0.30, "semantic": 0.16, "source_quality": 0.12, "freshness": 0.08},
@@ -627,13 +828,25 @@ def main() -> int:
                     "answerability": round(ans, 4),
                 }
             )
+        tuning_payload = {"weight_tuning": tuning_out}
+        if args.save_report:
+            _atomic_write_json(args.save_report, tuning_payload)
         if args.json:
-            print(json.dumps({"weight_tuning": tuning_out}, indent=2))
+            print(json.dumps(tuning_payload, indent=2))
         else:
             for row in tuning_out:
                 print(
                     f"Weights {row['weights']} -> P@5={row['precision_at_5']:.4f}, nDCG@10={row['ndcg_at_10']:.4f}, Answerability={row['answerability']:.4f}"
                 )
+        meets_gate = any(
+            (args.min_ndcg <= 0 or row["ndcg_at_10"] >= args.min_ndcg)
+            and (args.min_precision <= 0 or row["precision_at_5"] >= args.min_precision)
+            and (args.min_answerability <= 0 or row["answerability"] >= args.min_answerability)
+            for row in tuning_out
+        )
+        if not meets_gate:
+            print("REGRESSION: No weight candidate met the requested --min-* gates.", file=sys.stderr)
+            return 1
         return 0
 
     summary_data: dict[str, Any] = {}
@@ -708,23 +921,23 @@ def main() -> int:
             print(f"  * Mean Payload Chars:       {int(mean_chars):,} chars")
             print(f"  * Partial Failure Rate:     {partial_rate * 100.0:.1f}%")
 
-    if args.eval_mcp_routing:
+    if args.eval_mcp_routing or args.min_mcp_accuracy is not None:
         summary_data["mcp_routing"] = evaluate_mcp_tool_routing()
 
     if args.live or args.compare_tavily or args.compare_exa:
-        summary_data["live_comparison"] = _live_compare(
-            queries,
-            base_url=args.base_url,
-            compare_tavily=args.compare_tavily,
-            compare_exa=args.compare_exa,
-        )
+        try:
+            summary_data["live_comparison"] = _live_compare(
+                queries,
+                base_url=args.base_url,
+                compare_tavily=args.compare_tavily,
+                compare_exa=args.compare_exa,
+            )
+        except ValueError as exc:
+            print(f"LIVE COMPARE ERROR: {exc}", file=sys.stderr)
+            return 1
 
     if args.save_report:
-        report_parent = os.path.dirname(os.path.abspath(args.save_report))
-        if report_parent:
-            os.makedirs(report_parent, exist_ok=True)
-        with open(args.save_report, "w", encoding="utf-8", newline="\n") as rf:
-            json.dump(summary_data, rf, indent=2, ensure_ascii=False)
+        _atomic_write_json(args.save_report, summary_data)
 
     if not args.json:
         print("\n" + "=" * 80)
@@ -744,6 +957,19 @@ def main() -> int:
             print(f" MCP Tool Routing Accuracy: {mr['correct']}/{mr['scenarios']} ({mr['accuracy'] * 100:.1f}%)")
             if mr.get("missing_tools"):
                 print(f" MCP routing references missing tools: {', '.join(mr['missing_tools'])}")
+            for miss in mr.get("misrouted") or []:
+                print(f"   MISROUTED: {miss['prompt']!r} -> got {miss['chosen']!r}, expected {miss['expected']!r}")
+        if "live_comparison" in summary_data:
+            lc = summary_data["live_comparison"]
+            print(
+                f" Live Comparison (tested={lc['queries_tested']}): "
+                f"local={len(lc['local'])}, tavily={len(lc['tavily'])}, "
+                f"exa={len(lc['exa'])}, errors={len(lc['errors'])}"
+            )
+            for warn in lc.get("warnings") or []:
+                print(f"   WARN: {warn}")
+            for err in lc.get("errors") or []:
+                print(f"   ERROR [{err['target']}:{err['id']}]: {err['error']}")
         print("=" * 80)
     else:
         print(json.dumps(summary_data, indent=2, ensure_ascii=False))
@@ -762,32 +988,66 @@ def main() -> int:
             print(f"REGRESSION: {m} Answerability {d['answerability']} < {args.min_answerability}", file=sys.stderr)
             exit_code = 1
 
+    if "mcp_routing" in summary_data:
+        mr = summary_data["mcp_routing"]
+        if mr.get("missing_tools"):
+            print(f"REGRESSION: MCP routing missing tools: {', '.join(mr['missing_tools'])}", file=sys.stderr)
+            exit_code = 1
+        if args.min_mcp_accuracy is not None and mr["accuracy"] < args.min_mcp_accuracy:
+            print(
+                f"REGRESSION: MCP tool routing accuracy {mr['accuracy']:.4f} < {args.min_mcp_accuracy:.4f}",
+                file=sys.stderr,
+            )
+            exit_code = 1
+
     if args.baseline:
         if not os.path.exists(args.baseline):
             print(f"BASELINE ERROR: baseline file not found: {args.baseline}", file=sys.stderr)
             exit_code = 1
         else:
-            with open(args.baseline, encoding="utf-8") as bf:
-                base_data = json.load(bf)
-            for m in modes_to_test:
-                if m not in base_data:
-                    print(f"BASELINE ERROR: required mode {m!r} missing from {args.baseline}", file=sys.stderr)
-                    exit_code = 1
-                    continue
-                for metric_key, tolerance in (
-                    ("ndcg_at_10", 0.02),
-                    ("precision_at_5", 0.02),
-                    ("recall_at_10", 0.02),
-                    ("answerability", 0.02),
-                ):
-                    base_val = float(base_data[m].get(metric_key, 0.0))
-                    curr_val = float(summary_data[m].get(metric_key, 0.0))
-                    if curr_val + tolerance < base_val:
+            try:
+                with open(args.baseline, encoding="utf-8") as bf:
+                    base_data = json.load(bf)
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+                print(f"BASELINE ERROR: failed to parse {args.baseline}: {exc}", file=sys.stderr)
+                base_data = None
+                exit_code = 1
+            if base_data is not None and not isinstance(base_data, dict):
+                print(f"BASELINE ERROR: expected JSON object in {args.baseline}", file=sys.stderr)
+                base_data = None
+                exit_code = 1
+            if isinstance(base_data, dict):
+                for m in modes_to_test:
+                    mode_entry = base_data.get(m)
+                    if not isinstance(mode_entry, dict):
                         print(
-                            f"BASELINE REGRESSION: {m} {metric_key} {curr_val:.4f} < {base_val:.4f} (tol {tolerance})",
+                            f"BASELINE ERROR: required mode {m!r} missing or invalid in {args.baseline}",
                             file=sys.stderr,
                         )
                         exit_code = 1
+                        continue
+                    for metric_key, tolerance in (
+                        ("ndcg_at_10", 0.02),
+                        ("precision_at_5", 0.02),
+                        ("recall_at_10", 0.02),
+                        ("answerability", 0.02),
+                    ):
+                        try:
+                            base_val = float(mode_entry.get(metric_key, 0.0))
+                            curr_val = float(summary_data[m].get(metric_key, 0.0))
+                        except (TypeError, ValueError) as exc:
+                            print(
+                                f"BASELINE ERROR: invalid metric {m}.{metric_key} in {args.baseline}: {exc}",
+                                file=sys.stderr,
+                            )
+                            exit_code = 1
+                            continue
+                        if curr_val + tolerance < base_val:
+                            print(
+                                f"BASELINE REGRESSION: {m} {metric_key} {curr_val:.4f} < {base_val:.4f} (tol {tolerance})",
+                                file=sys.stderr,
+                            )
+                            exit_code = 1
 
     return exit_code
 

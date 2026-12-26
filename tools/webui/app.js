@@ -31,23 +31,28 @@
       var state = {
         mode: 'deep',
         ctxTab: 'markdown',
-        lastData: null,
         markdown: '',
         prompt: '',
         jsonStr: '',
         curlStr: '',
         maxTokens: 3000,
         classicCategory: '',
-        classicTimeRange: '',
         classicPage: 1,
         classicCount: 10,
         settingsEngines: [],
-        settingsCategories: [],
         settingsCurrentCat: '',
         settingsSearch: '',
         togglesModified: false,
         selectedCardIndex: -1
       };
+      var shortcutsEnabled = true;
+
+      function announceStatus(msg) {
+        var el = document.getElementById('search-status-announcer');
+        if (!el) return;
+        el.textContent = '';
+        if (msg) el.textContent = String(msg);
+      }
 
       // AbortController for cancelable requests
       var currentAbortController = null;
@@ -88,7 +93,6 @@
       }
 
       function clearContextState() {
-        state.lastData = null;
         state.markdown = '';
         state.prompt = '';
         state.jsonStr = '';
@@ -153,7 +157,7 @@
             escapeHtml(ch) + '</text></svg>';
           fav.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
         }
-        fav.onerror = function () { this.style.display = 'none'; };
+        fav.onerror = function () { this.hidden = true; };
         return fav;
       }
 
@@ -182,7 +186,16 @@
             }
           }
           if (!r.ok) {
-            var msg = (parsed && parsed.error) ? parsed.error : ('HTTP ' + r.status);
+            var rawErr = (parsed && parsed.error !== undefined && parsed.error !== null) ? parsed.error : null;
+            var msg = '';
+            if (typeof rawErr === 'string') {
+              msg = rawErr;
+            } else if (rawErr && typeof rawErr === 'object') {
+              msg = (typeof rawErr.message === 'string' && rawErr.message) ? rawErr.message : JSON.stringify(rawErr);
+            } else if (rawErr !== null) {
+              msg = String(rawErr);
+            }
+            if (!msg) msg = 'HTTP ' + r.status;
             var err = new Error(msg);
             err.status = r.status;
             err.payload = parsed;
@@ -236,7 +249,7 @@
         if (!toast) return;
         if (toastTimer) clearTimeout(toastTimer);
         toast.innerHTML = (isError ? icon('alert') : icon('check')) + '<span>' + escapeHtml(msg) + '</span>';
-        toast.style.background = isError ? 'var(--danger)' : 'var(--accent)';
+        toast.classList.toggle('is-error', Boolean(isError));
         toast.classList.add('show');
         toastTimer = setTimeout(function () {
           toast.classList.remove('show');
@@ -276,12 +289,12 @@
             var online = r.ok;
             dot.setAttribute('aria-label', online ? 'Server Online' : 'Server Error');
             dot.setAttribute('title', online ? 'Server Online' : 'Server Error');
-            if (!online) dot.style.background = 'var(--danger)';
+            dot.classList.toggle('is-error', !online);
           })
           .catch(function () {
             dot.setAttribute('aria-label', 'Server Offline');
             dot.setAttribute('title', 'Server Offline');
-            dot.style.background = 'var(--danger)';
+            dot.classList.add('is-error');
           });
       })();
 
@@ -305,7 +318,7 @@
         var orig = btn.dataset.origHtml;
         var done = function () {
           if (btn._copyTimer) clearTimeout(btn._copyTimer);
-          btn.innerHTML = icon('check') + '<span>' + (label || 'コピー完了') + '</span>';
+          btn.innerHTML = icon('check') + '<span>' + escapeHtml(label || 'コピー完了') + '</span>';
           btn._copyTimer = setTimeout(function () {
             btn.innerHTML = orig;
             btn._copyTimer = null;
@@ -320,24 +333,25 @@
           }, 2000);
         };
         var fallbackCopy = function () {
+          var prevFocus = document.activeElement;
           var ta = document.createElement('textarea');
           ta.value = text;
           ta.setAttribute('readonly', '');
-          ta.style.position = 'fixed';
-          ta.style.top = '0';
-          ta.style.left = '0';
-          ta.style.opacity = '0';
-          ta.style.pointerEvents = 'none';
+          ta.className = 'copy-offscreen';
           document.body.appendChild(ta);
-          ta.focus();
-          ta.select();
           var ok = false;
           try {
+            ta.focus();
+            ta.select();
             ok = document.execCommand('copy');
           } catch (e) {
             ok = false;
+          } finally {
+            document.body.removeChild(ta);
+            if (prevFocus && typeof prevFocus.focus === 'function') {
+              try { prevFocus.focus({ preventScroll: true }); } catch (e) {}
+            }
           }
-          document.body.removeChild(ta);
           if (ok) {
             done();
           } else {
@@ -406,9 +420,9 @@
         var prefMode = safeGetStorage('sxng_pref_mode', 'deep') || 'deep';
         var defaultTabMode = (prefMode === 'classic') ? 'classic' : 'deep';
         var defaultDepth = (prefMode === 'balanced') ? 'balanced' : 'advanced';
-        var defaultCount = safeGetStorage('sxng_pref_count', '5') || '5';
+        var defaultCount = safeGetStorage('sxng_pref_count', '10') || '10';
         var defaultTok = safeGetStorage('sxng_pref_tokens', '3000') || '3000';
-        var defaultClassicCount = safeGetStorage('sxng_pref_count', '10') || '10';
+        var defaultClassicCount = defaultCount;
         if (state.mode && state.mode !== defaultTabMode) params.set('mode', state.mode);
         if (state.mode === 'deep') {
           var depth = document.getElementById('opt-depth').value;
@@ -448,6 +462,7 @@
       window.addEventListener('popstate', function () {
         var p = new URLSearchParams(window.location.search);
         var q = p.get('q') || p.get('url') || '';
+        var qTrim = q.trim();
         var rawMode = (p.get('mode') || '').trim().toLowerCase();
         var savedPrefMode = safeGetStorage('sxng_pref_mode', null);
         var m = rawMode || (savedPrefMode && ['deep', 'classic', 'balanced'].indexOf(savedPrefMode) !== -1 ? savedPrefMode : 'deep');
@@ -464,15 +479,16 @@
 
         document.getElementById('q').value = q;
         setSelectValue('opt-depth', depth, 'advanced');
-        setSelectValue('opt-count', popCount, '5');
+        setSelectValue('opt-count', popCount, '10');
         setSelectValue('classic-count', popCount, '10');
         setSelectValue('opt-tokens', popTok, '3000');
+        var popTokEl = document.getElementById('opt-tokens');
+        state.maxTokens = popTokEl ? (parseInt(popTokEl.value, 10) || 3000) : 3000;
         if (document.getElementById('opt-site')) {
           document.getElementById('opt-site').value = site;
         }
         setSelectValue('classic-time-range', tr, '');
         state.classicCategory = cat;
-        state.classicTimeRange = tr;
         state.classicPage = pg;
 
         document.querySelectorAll('#classic-cat-chips .cat-btn').forEach(function (b) {
@@ -483,16 +499,15 @@
 
         suppressUrlSync = true;
         try {
-          if (q && isUrlText(q)) {
-            if (m !== 'deep') setMode('deep', true);
-            else setMode(m, true);
-            runScrapeMode(q);
-          } else {
-            setMode(m, true);
-            if (q && (m === 'classic' || m === 'deep')) {
-              if (m === 'classic') runClassicSearch(q, pg);
-              else runUnifiedSearch(q);
-            } else if (!q) {
+          setMode(m, true);
+          if (m === 'deep' || m === 'classic') {
+            if (qTrim && isUrlText(qTrim)) {
+              if (m !== 'deep') setMode('deep', true);
+              runScrapeMode(qTrim);
+            } else if (qTrim) {
+              if (m === 'classic') runClassicSearch(qTrim, pg);
+              else runUnifiedSearch(qTrim);
+            } else {
               cancelPendingRequest();
               activeRequestContainer = null;
               var rList = document.getElementById('results-container');
@@ -506,17 +521,12 @@
               var tBar = document.getElementById('telemetry-bar');
               if (tBar) tBar.classList.remove('visible');
               var cMeta = document.getElementById('classic-telemetry-pill');
-              if (cMeta) cMeta.style.display = 'none';
+              if (cMeta) cMeta.hidden = true;
               var cAns = document.getElementById('classic-answers-container');
               if (cAns) cAns.innerHTML = '';
               var cPag = document.getElementById('classic-pagination-bar');
-              if (cPag) cPag.style.display = 'none';
-              state.markdown = '';
-              state.prompt = '';
-              state.jsonStr = '';
-              state.curlStr = '';
-              state.lastData = null;
-              updateContextView();
+              if (cPag) cPag.hidden = true;
+              clearContextState();
               bindSampleQueryChips();
             }
           }
@@ -552,11 +562,11 @@
         if (!wrap) return;
         var hist = getQueryHistory();
         if (!hist.length) {
-          wrap.style.display = 'none';
+          wrap.hidden = true;
           wrap.innerHTML = '';
           return;
         }
-        wrap.style.display = 'flex';
+        wrap.hidden = false;
         wrap.innerHTML = '<span class="recent-label">' + icon('clock') + ' 最近の検索:</span>';
         hist.forEach(function (term) {
           var chip = document.createElement('button');
@@ -588,6 +598,8 @@
       var suggestDebounceTimer = null;
       var suggestAbortController = null;
       var activeSuggestIndex = -1;
+      var preSuggestQuery = '';
+      var isImeComposing = false;
 
       function closeSuggest() {
         if (suggestDebounceTimer) {
@@ -601,6 +613,7 @@
         suggestBox.classList.remove('show');
         suggestBox.innerHTML = '';
         activeSuggestIndex = -1;
+        preSuggestQuery = '';
         var qEl = document.getElementById('q');
         if (qEl) {
           qEl.setAttribute('aria-expanded', 'false');
@@ -708,6 +721,7 @@
               div.setAttribute('aria-selected', 'false');
               div.innerHTML = icon('search') + '<span>' + escapeHtml(item) + '</span>';
               div.addEventListener('mousedown', function (e) {
+                if (e.button !== 0) return;
                 e.preventDefault();
                 document.getElementById('q').value = item;
                 closeSuggest();
@@ -724,13 +738,33 @@
           });
       }
 
-      document.getElementById('q').addEventListener('input', function () {
+      function scheduleSuggestFetch(val) {
+        clearTimeout(suggestDebounceTimer);
+        if (isImeComposing) return;
+        suggestDebounceTimer = setTimeout(function () {
+          if (!isImeComposing) fetchSuggestions(val);
+        }, 180);
+      }
+
+      document.getElementById('q').addEventListener('compositionstart', function () {
+        isImeComposing = true;
+        clearTimeout(suggestDebounceTimer);
+      });
+      document.getElementById('q').addEventListener('compositionend', function () {
+        isImeComposing = false;
         var val = this.value.trim();
         syncInputOptionsVisibility();
-        clearTimeout(suggestDebounceTimer);
-        suggestDebounceTimer = setTimeout(function () {
-          fetchSuggestions(val);
-        }, 180);
+        scheduleSuggestFetch(val);
+      });
+      document.getElementById('q').addEventListener('input', function (e) {
+        preSuggestQuery = '';
+        var val = this.value.trim();
+        syncInputOptionsVisibility();
+        if (e && e.isComposing) return;
+        scheduleSuggestFetch(val);
+      });
+      document.getElementById('q').addEventListener('blur', function () {
+        closeSuggest();
       });
 
       document.getElementById('q').addEventListener('keydown', function (e) {
@@ -738,32 +772,35 @@
         var items = suggestBox.querySelectorAll('.suggest-item');
         if (!items.length || !suggestBox.classList.contains('show')) return;
 
+        function applySuggestIndex(nextIdx) {
+          if (activeSuggestIndex === -1) {
+            preSuggestQuery = document.getElementById('q').value;
+          }
+          activeSuggestIndex = nextIdx;
+          items.forEach(function (el, i) {
+            el.classList.toggle('active', i === activeSuggestIndex);
+            el.setAttribute('aria-selected', i === activeSuggestIndex ? 'true' : 'false');
+          });
+          if (items[activeSuggestIndex] && items[activeSuggestIndex].scrollIntoView) {
+            items[activeSuggestIndex].scrollIntoView({ block: 'nearest' });
+          }
+          var selSpan = items[activeSuggestIndex].querySelector('span');
+          if (selSpan) document.getElementById('q').value = selSpan.textContent;
+          setActiveSuggestAria();
+        }
+
         if (e.key === 'ArrowDown') {
           e.preventDefault();
-          activeSuggestIndex = (activeSuggestIndex + 1) % items.length;
-          items.forEach(function (el, i) {
-            el.classList.toggle('active', i === activeSuggestIndex);
-            el.setAttribute('aria-selected', i === activeSuggestIndex ? 'true' : 'false');
-          });
-          if (items[activeSuggestIndex] && items[activeSuggestIndex].scrollIntoView) {
-            items[activeSuggestIndex].scrollIntoView({ block: 'nearest' });
-          }
-          var selText = items[activeSuggestIndex].querySelector('span').textContent;
-          document.getElementById('q').value = selText;
-          setActiveSuggestAria();
+          applySuggestIndex((activeSuggestIndex + 1) % items.length);
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
-          activeSuggestIndex = activeSuggestIndex <= 0 ? (items.length - 1) : (activeSuggestIndex - 1);
-          items.forEach(function (el, i) {
-            el.classList.toggle('active', i === activeSuggestIndex);
-            el.setAttribute('aria-selected', i === activeSuggestIndex ? 'true' : 'false');
-          });
-          if (items[activeSuggestIndex] && items[activeSuggestIndex].scrollIntoView) {
-            items[activeSuggestIndex].scrollIntoView({ block: 'nearest' });
-          }
-          var selText2 = items[activeSuggestIndex].querySelector('span').textContent;
-          document.getElementById('q').value = selText2;
-          setActiveSuggestAria();
+          applySuggestIndex(activeSuggestIndex <= 0 ? (items.length - 1) : (activeSuggestIndex - 1));
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          applySuggestIndex(0);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          applySuggestIndex(items.length - 1);
         } else if (e.key === 'Enter') {
           if (activeSuggestIndex >= 0 && items[activeSuggestIndex]) {
             e.preventDefault();
@@ -774,7 +811,12 @@
           }
         } else if (e.key === 'Escape') {
           e.stopPropagation();
+          var restoreQ = (activeSuggestIndex >= 0) ? preSuggestQuery : null;
           closeSuggest();
+          if (restoreQ !== null) {
+            document.getElementById('q').value = restoreQ;
+            syncInputOptionsVisibility();
+          }
         }
       });
 
@@ -797,19 +839,19 @@
         var isUrl = isUrlText(qVal);
 
         if (isUrl) {
-          searchOpts.style.display = 'none';
-          classicOpts.style.display = 'none';
-          scrapeOpts.style.display = 'flex';
+          searchOpts.hidden = true;
+          classicOpts.hidden = true;
+          scrapeOpts.hidden = false;
           runBtn.innerHTML = icon('fileText') + '<span>URL 本文抽出</span>';
         } else if (state.mode === 'classic') {
-          searchOpts.style.display = 'none';
-          classicOpts.style.display = 'flex';
-          scrapeOpts.style.display = 'none';
+          searchOpts.hidden = true;
+          classicOpts.hidden = false;
+          scrapeOpts.hidden = true;
           runBtn.innerHTML = icon('search') + '<span>検索</span>';
         } else {
-          searchOpts.style.display = 'flex';
-          classicOpts.style.display = 'none';
-          scrapeOpts.style.display = 'none';
+          searchOpts.hidden = false;
+          classicOpts.hidden = true;
+          scrapeOpts.hidden = true;
           var depthVal = document.getElementById('opt-depth').value;
           runBtn.innerHTML = (depthVal === 'fast')
             ? (icon('zap') + '<span>Fast Search</span>')
@@ -823,6 +865,17 @@
         var skipHistory = arguments[1];
         var prevMode = state.mode;
         closeSuggest();
+        if (mode !== prevMode) {
+          cancelPingRequests();
+          if (settingsLoadController) {
+            try { settingsLoadController.abort(); } catch (e) {}
+            settingsLoadController = null;
+          }
+          if (agentHubLoadController) {
+            try { agentHubLoadController.abort(); } catch (e) {}
+            agentHubLoadController = null;
+          }
+        }
         if (mode !== prevMode && (!skipHistory || mode === 'agent' || mode === 'settings')) {
           activeRequestContainer = null;
           cancelPendingRequest();
@@ -842,11 +895,11 @@
         var agentHub = document.getElementById('agent-hub-view');
         var settingsView = document.getElementById('settings-view');
 
-        inputPanel.style.display = (mode === 'agent' || mode === 'settings') ? 'none' : 'block';
-        mainSplit.style.display = (mode === 'deep') ? 'grid' : 'none';
-        classicView.style.display = (mode === 'classic') ? 'block' : 'none';
-        agentHub.style.display = (mode === 'agent') ? 'block' : 'none';
-        settingsView.style.display = (mode === 'settings') ? 'block' : 'none';
+        inputPanel.hidden = (mode === 'agent' || mode === 'settings');
+        mainSplit.hidden = (mode !== 'deep');
+        classicView.hidden = (mode !== 'classic');
+        agentHub.hidden = (mode !== 'agent');
+        settingsView.hidden = (mode !== 'settings');
 
         if (mode === 'agent') {
           loadAgentHub();
@@ -874,6 +927,17 @@
         syncInputOptionsVisibility();
         updateUrlState(true);
       });
+      addListener('opt-count', 'change', function () {
+        updateUrlState(true);
+      });
+      addListener('opt-tokens', 'change', function () {
+        state.maxTokens = parseInt(this.value, 10) || 3000;
+        updateContextView();
+        updateUrlState(true);
+      });
+      addListener('opt-site', 'change', function () {
+        updateUrlState(true);
+      });
 
       var navTabs = Array.prototype.slice.call(document.querySelectorAll('.nav-tab'));
       navTabs.forEach(function (btn, idx) {
@@ -881,9 +945,13 @@
           setMode(btn.dataset.mode);
         });
         btn.addEventListener('keydown', function (e) {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          var nextIdx = -1;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % navTabs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx + navTabs.length - 1) % navTabs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = navTabs.length - 1;
+          if (nextIdx >= 0) {
             e.preventDefault();
-            var nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : navTabs.length - 1)) % navTabs.length;
             navTabs[nextIdx].focus();
             setMode(navTabs[nextIdx].dataset.mode);
           }
@@ -925,16 +993,46 @@
        * Lightweight Vanilla Markdown Preview Renderer
        * ------------------------------------------------------------- */
       function renderSimpleMarkdown(md) {
-        if (!md) return '<p style="color:var(--text-muted);">(コンテキストが空です)</p>';
-        var text = escapeHtml(String(md).replace(/[\u0001\u0002]/g, '')).replace(/\r\n/g, '\n');
+        if (!md) return '<p class="text-muted">(コンテキストが空です)</p>';
+        var text = escapeHtml(String(md).replace(/[\u0001\u0002]/g, '')).replace(/\r\n?/g, '\n');
 
-        // 1. Extract fenced code blocks with unique non-printable tokens
+        // 1. Extract fenced code blocks in a single linear pass (handles unclosed fences cleanly)
         var codeBlocks = [];
-        text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, function (_, lang, code) {
-          var token = '\u0001@@CODE_BLOCK_' + codeBlocks.length + '@@\u0001';
-          codeBlocks.push('<pre><code class="lang-' + lang + '">' + code + '</code></pre>');
-          return '\n\n' + token + '\n\n';
-        });
+        var srcLines = text.split('\n');
+        var outLines = [];
+        var inFence = false;
+        var fenceLang = '';
+        var fenceBuf = [];
+        for (var li = 0; li < srcLines.length; li++) {
+          var line = srcLines[li];
+          if (!inFence) {
+            var openMatch = /^```([a-zA-Z0-9_-]*)[ \t]*$/.exec(line);
+            if (openMatch) {
+              inFence = true;
+              fenceLang = openMatch[1] || '';
+              fenceBuf = [];
+              continue;
+            }
+            outLines.push(line);
+          } else {
+            if (/^```[ \t]*$/.test(line)) {
+              var token = '\u0001@@CODE_BLOCK_' + codeBlocks.length + '@@\u0001';
+              codeBlocks.push('<pre><code class="lang-' + fenceLang + '">' + fenceBuf.join('\n') + '</code></pre>');
+              outLines.push('', token, '');
+              inFence = false;
+              fenceLang = '';
+              fenceBuf = [];
+            } else {
+              fenceBuf.push(line);
+            }
+          }
+        }
+        if (inFence) {
+          var openToken = '\u0001@@CODE_BLOCK_' + codeBlocks.length + '@@\u0001';
+          codeBlocks.push('<pre><code class="lang-' + fenceLang + '">' + fenceBuf.join('\n') + '</code></pre>');
+          outLines.push('', openToken, '');
+        }
+        text = outLines.join('\n');
 
         // 2. Extract inline code with unique non-printable tokens
         var inlineCodes = [];
@@ -971,17 +1069,11 @@
             continue;
           }
 
-          // Check if block is heading
-          if (/^### (.*$)/.test(block)) {
-            htmlBlocks.push(block.replace(/^### (.*$)/, '<h3>$1</h3>'));
-            continue;
-          }
-          if (/^## (.*$)/.test(block)) {
-            htmlBlocks.push(block.replace(/^## (.*$)/, '<h2>$1</h2>'));
-            continue;
-          }
-          if (/^# (.*$)/.test(block)) {
-            htmlBlocks.push(block.replace(/^# (.*$)/, '<h1>$1</h1>'));
+          // Check if block is heading (h1-h6)
+          var headingMatch = /^(#{1,6}) (.*)$/.exec(block);
+          if (headingMatch) {
+            var hLevel = headingMatch[1].length;
+            htmlBlocks.push('<h' + hLevel + '>' + headingMatch[2] + '</h' + hLevel + '>');
             continue;
           }
 
@@ -1054,20 +1146,14 @@
         var prev = document.getElementById('ctx-preview');
 
         if (state.ctxTab === 'preview') {
-          ta.style.display = 'none';
-          if (taPanel) {
-            taPanel.style.display = 'none';
-            taPanel.hidden = true;
-          }
-          prev.style.display = 'block';
+          ta.hidden = true;
+          if (taPanel) taPanel.hidden = true;
+          prev.hidden = false;
           prev.innerHTML = renderSimpleMarkdown(state.markdown || state.prompt || '');
         } else {
-          prev.style.display = 'none';
-          if (taPanel) {
-            taPanel.style.display = 'flex';
-            taPanel.hidden = false;
-          }
-          ta.style.display = 'block';
+          prev.hidden = true;
+          if (taPanel) taPanel.hidden = false;
+          ta.hidden = false;
           if (state.ctxTab === 'markdown') ta.value = state.markdown || '';
           else if (state.ctxTab === 'prompt') ta.value = state.prompt || '';
           else if (state.ctxTab === 'json') ta.value = state.jsonStr || '';
@@ -1084,11 +1170,15 @@
       var ctxTabs = Array.prototype.slice.call(document.querySelectorAll('.ctx-tab'));
       function selectCtxTab(ctxName) {
         state.ctxTab = ctxName;
+        var taPanel = document.getElementById('ctx-output-panel');
         ctxTabs.forEach(function (t) {
           var isSelected = (t.dataset.ctx === state.ctxTab);
           t.classList.toggle('active', isSelected);
           t.setAttribute('aria-selected', isSelected ? 'true' : 'false');
           t.setAttribute('tabindex', isSelected ? '0' : '-1');
+          if (isSelected && ctxName !== 'preview' && taPanel && t.id) {
+            taPanel.setAttribute('aria-labelledby', t.id);
+          }
         });
         updateContextView();
       }
@@ -1097,9 +1187,13 @@
           selectCtxTab(tab.dataset.ctx);
         });
         tab.addEventListener('keydown', function (e) {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          var nextIdx = -1;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % ctxTabs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx + ctxTabs.length - 1) % ctxTabs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = ctxTabs.length - 1;
+          if (nextIdx >= 0) {
             e.preventDefault();
-            var nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : ctxTabs.length - 1)) % ctxTabs.length;
             ctxTabs[nextIdx].focus();
             selectCtxTab(ctxTabs[nextIdx].dataset.ctx);
           }
@@ -1151,18 +1245,20 @@
       }
 
       function renderHighlights(container, highlights, fallbackContent) {
-        var list = (highlights && highlights.length) ? highlights : (fallbackContent ? [fallbackContent] : []);
+        var list = (Array.isArray(highlights) && highlights.length) ? highlights : (fallbackContent ? [fallbackContent] : []);
         list.forEach(function (h) {
-          if (!h) return;
-          if (h.indexOf('```') === 0) {
+          if (h == null) return;
+          var hStr = typeof h === 'string' ? h : (typeof h === 'object' ? (h.text || h.quote || '') : String(h));
+          if (!hStr) return;
+          if (hStr.indexOf('```') === 0) {
             var pre = document.createElement('pre');
             pre.className = 'highlight-code';
-            pre.textContent = h.replace(/^```[a-zA-Z0-9_-]*\n?/, '').replace(/```$/, '');
+            pre.textContent = hStr.replace(/^```[a-zA-Z0-9_-]*\n?/, '').replace(/```$/, '');
             container.appendChild(pre);
           } else {
             var div = document.createElement('div');
             div.className = 'highlight-block';
-            div.textContent = h;
+            div.textContent = hStr;
             container.appendChild(div);
           }
         });
@@ -1193,9 +1289,7 @@
           top.className = 'card-top';
 
           var leftMeta = document.createElement('div');
-          leftMeta.style.display = 'flex';
-          leftMeta.style.alignItems = 'center';
-          leftMeta.style.gap = '0.5rem';
+          leftMeta.className = 'card-left-meta';
 
           var rankSpan = document.createElement('span');
           rankSpan.className = 'card-rank';
@@ -1276,15 +1370,15 @@
               return;
             }
             if (existing && existing.dataset.failed !== '1') {
-              var isHidden = existing.style.display === 'none';
-              existing.style.display = isHidden ? 'block' : 'none';
+              var isHidden = existing.hidden;
+              existing.hidden = !isHidden;
               scrapeBtn.setAttribute('aria-expanded', isHidden ? 'true' : 'false');
               return;
             }
             var drawer = existing || document.createElement('div');
             drawer.className = 'inline-scrape-drawer';
             drawer.id = drawerId;
-            drawer.style.display = 'block';
+            drawer.hidden = false;
             drawer.dataset.loading = '1';
             delete drawer.dataset.failed;
             drawer.innerHTML = '<span class="ui-spinner"></span> URLから本文を抽出中...';
@@ -1352,7 +1446,9 @@
       }
 
       function normalizeSearchResponse(res, fallbackDepth, query) {
-        var rawItems = Array.isArray(res && res.results) ? res.results : [];
+        var rawItems = Array.isArray(res && res.results)
+          ? res.results.filter(function (it) { return it && typeof it === 'object'; })
+          : [];
         var normalizedItems = rawItems.map(function (it) {
           var copy = {};
           for (var k in it) {
@@ -1449,11 +1545,12 @@
             if (res.error && (!res.results || !res.results.length)) {
               clearContextState();
               if (telBar) telBar.classList.remove('visible');
-              container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              announceStatus('検索エラー: ' + String(res.error));
+              if (state.mode === 'deep') updateUrlState(urlSyncReplace);
               return;
             }
             var norm = normalizeSearchResponse(res, depth, query);
-            state.lastData = res;
             state.markdown = norm.markdown;
             state.prompt = norm.prompt;
             state.jsonStr = JSON.stringify(res, null, 2);
@@ -1462,7 +1559,7 @@
             var badges = document.getElementById('telemetry-badges');
             if (telBar && state.mode === 'deep') telBar.classList.add('visible');
             if (badges) {
-              var partialBadge = norm.partial ? '<span class="pill" style="color:var(--amber);">部分結果</span>' : '';
+              var partialBadge = norm.partial ? '<span class="pill pill-amber">部分結果</span>' : '';
               var warnBadge = (norm.warnings && norm.warnings.length)
                 ? '<span class="pill pill-amber" title="' + escapeHtml(norm.warnings.join(' / ')) + '">警告 ' + norm.warnings.length + '件</span>'
                 : '';
@@ -1479,6 +1576,7 @@
             if (!norm.items.length && norm.warnings && norm.warnings.length) {
               container.innerHTML = '<div class="empty-state"><h2>検索結果なし</h2><p>' + escapeHtml(norm.warnings.join(' / ')) + '</p></div>';
             }
+            announceStatus('検索完了: ' + norm.resultsCount + '件');
             updateContextView();
             if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           })
@@ -1501,7 +1599,9 @@
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
             var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            announceStatus(errInfo.heading + ': ' + errInfo.message);
+            if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           });
       }
 
@@ -1511,7 +1611,7 @@
       function updateClassicPagination(page, items) {
         var pagBar = document.getElementById('classic-pagination-bar');
         if (!pagBar) return;
-        pagBar.style.display = 'flex';
+        pagBar.hidden = false;
         var cCountEl = document.getElementById('classic-count');
         var pageSize = cCountEl ? (parseInt(cCountEl.value, 10) || 10) : 10;
         var hasItems = Boolean(items && items.length > 0);
@@ -1541,7 +1641,7 @@
           } else {
             container.innerHTML = '<div class="empty-state"><h2>検索結果が見つかりませんでした</h2><p>キーワードを変更するか、カテゴリーフィルターを切り替えてみてください。</p></div>';
             var pagBar = document.getElementById('classic-pagination-bar');
-            if (pagBar) pagBar.style.display = 'none';
+            if (pagBar) pagBar.hidden = true;
           }
           return;
         }
@@ -1579,7 +1679,7 @@
                   this.dataset.retried = '1';
                   this.src = safeFullSrc;
                 } else {
-                  this.style.display = 'none';
+                  this.hidden = true;
                   if (!thumbWrap.querySelector('.image-card-placeholder')) {
                     var ph = document.createElement('div');
                     ph.className = 'image-card-placeholder';
@@ -1692,7 +1792,7 @@
               img.loading = 'lazy';
               img.referrerPolicy = 'no-referrer';
               img.onerror = function () {
-                this.style.display = 'none';
+                this.hidden = true;
                 if (!thumbWrap.querySelector('.video-thumb-placeholder')) {
                   var ph = document.createElement('div');
                   ph.className = 'video-thumb-placeholder';
@@ -1739,8 +1839,7 @@
             urlSpan.appendChild(dName);
 
             var badgeGroup = document.createElement('div');
-            badgeGroup.style.display = 'flex';
-            badgeGroup.style.gap = '0.35rem';
+            badgeGroup.className = 'card-badge-group';
 
             var engName = item.engine || item.source;
             if (engName) {
@@ -1828,8 +1927,7 @@
           urlSpan.appendChild(dName);
 
           var badgeGroup = document.createElement('div');
-          badgeGroup.style.display = 'flex';
-          badgeGroup.style.gap = '0.35rem';
+          badgeGroup.className = 'card-badge-group';
 
           var engName = item.engine || item.source;
           if (engName) {
@@ -1873,15 +1971,15 @@
               return;
             }
             if (ex && ex.dataset.failed !== '1') {
-              var isHidden = ex.style.display === 'none';
-              ex.style.display = isHidden ? 'block' : 'none';
+              var isHidden = ex.hidden;
+              ex.hidden = !isHidden;
               scrapeBtn.setAttribute('aria-expanded', isHidden ? 'true' : 'false');
               return;
             }
             var d = ex || document.createElement('div');
             d.className = 'inline-scrape-drawer';
             d.id = drawerId;
-            d.style.display = 'block';
+            d.hidden = false;
             d.dataset.loading = '1';
             delete d.dataset.failed;
             d.innerHTML = '<span class="ui-spinner"></span> URL本文を抽出中...';
@@ -1954,9 +2052,9 @@
         var telPill = document.getElementById('classic-telemetry-pill');
         var ansContainer = document.getElementById('classic-answers-container');
         var pagBar = document.getElementById('classic-pagination-bar');
-        if (telPill) telPill.style.display = 'none';
+        if (telPill) telPill.hidden = true;
         if (ansContainer) ansContainer.innerHTML = '';
-        if (pagBar) pagBar.style.display = 'none';
+        if (pagBar) pagBar.hidden = true;
         activeRequestContainer = container;
         renderSkeletonCards(container, parseInt(count, 10) || 5);
 
@@ -1975,19 +2073,21 @@
 
         fetchJson('/deep_search?' + params.toString(), { signal: signal })
           .then(function (res) {
-            if (signal.aborted) return;
+            if (signal.aborted || reqId !== activeRequestId) return;
             container.setAttribute('aria-busy', 'false');
             var ansContainer = document.getElementById('classic-answers-container');
             var pagBar = document.getElementById('classic-pagination-bar');
             if (res.error && (!res.results || !res.results.length)) {
-              if (telPill) telPill.style.display = 'none';
+              if (telPill) telPill.hidden = true;
               if (ansContainer) ansContainer.innerHTML = '';
-              if (pagBar) pagBar.style.display = 'none';
-              container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              if (pagBar) pagBar.hidden = true;
+              container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              announceStatus('検索エラー: ' + String(res.error));
+              if (state.mode === 'classic') updateUrlState(urlSyncReplace);
               return;
             }
             if (telPill) {
-              telPill.style.display = 'block';
+              telPill.hidden = false;
               telPill.innerHTML = '取得: ' + escapeHtml(res.results_count || 0) + '件 (' + escapeHtml(res.elapsed_ms || 0) + ' ms)' +
                 (cat ? ' &middot; カテゴリー: ' + escapeHtml(cat) : '') +
                 (tr ? ' &middot; 期間: ' + escapeHtml(tr) : '');
@@ -2015,10 +2115,11 @@
             }
 
             renderClassicSearchResults(res.results || [], query, page);
-            updateUrlState(urlSyncReplace);
+            announceStatus('Classic 検索完了: ' + (res.results_count || 0) + '件');
+            if (state.mode === 'classic') updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
-            if (signal.aborted) {
+            if (signal.aborted || reqId !== activeRequestId) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (container.querySelector('.skeleton-card') && initialClassicEmptyHtml) {
@@ -2029,13 +2130,15 @@
               return;
             }
             container.setAttribute('aria-busy', 'false');
-            if (telPill) telPill.style.display = 'none';
+            if (telPill) telPill.hidden = true;
             var ansContainer = document.getElementById('classic-answers-container');
             if (ansContainer) ansContainer.innerHTML = '';
             var pagBar = document.getElementById('classic-pagination-bar');
-            if (pagBar) pagBar.style.display = 'none';
+            if (pagBar) pagBar.hidden = true;
             var errInfo = formatFetchErrorInfo(err, 'エラー', '通信エラー');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            announceStatus(errInfo.heading + ': ' + errInfo.message);
+            if (state.mode === 'classic') updateUrlState(urlSyncReplace);
           });
       }
 
@@ -2106,16 +2209,17 @@
 
         fetchJson(api, { signal: signal })
           .then(function (res) {
-            if (signal.aborted) return;
+            if (signal.aborted || reqId !== activeRequestId) return;
             container.setAttribute('aria-busy', 'false');
             var telBar = document.getElementById('telemetry-bar');
             if (res.error) {
               clearContextState();
               if (telBar) telBar.classList.remove('visible');
-              container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' 抽出エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' 抽出エラー</h2><p>' + escapeHtml(res.error) + '</p></div>';
+              announceStatus('抽出エラー: ' + String(res.error));
+              if (state.mode === 'deep') updateUrlState(urlSyncReplace);
               return;
             }
-            state.lastData = res;
             state.markdown = res.markdown || res.content || '';
             state.prompt = res.rag_prompt || ('以下のWebページ抽出本文を根拠として要点を解説してください。\n\nURL: ' + targetUrl + '\n\n' + state.markdown);
             state.jsonStr = JSON.stringify(res, null, 2);
@@ -2145,9 +2249,7 @@
 
             if (res.highlights && res.highlights.length) {
               var hlHeader = document.createElement('div');
-              hlHeader.style.fontWeight = '700';
-              hlHeader.style.fontSize = '0.84rem';
-              hlHeader.style.margin = '0.5rem 0 0.3rem';
+              hlHeader.className = 'hl-section-title';
               hlHeader.textContent = 'BM25 関連ハイライト (' + (res.query || '') + ')';
               card.appendChild(hlHeader);
               renderHighlights(card, res.highlights, '');
@@ -2155,15 +2257,15 @@
 
             var pre = document.createElement('div');
             pre.className = 'scrape-result-content';
-            pre.style.maxHeight = '34rem';
             pre.textContent = res.content || '';
             card.appendChild(pre);
             container.appendChild(card);
+            announceStatus('URL 本文抽出完了: ' + (res.char_count || 0) + ' 文字');
             updateContextView();
             if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           })
           .catch(function (err) {
-            if (signal.aborted) {
+            if (signal.aborted || reqId !== activeRequestId) {
               if (activeRequestContainer !== container) {
                 container.setAttribute('aria-busy', 'false');
                 if (initialResultsEmptyHtml) {
@@ -2179,11 +2281,11 @@
             clearContextState();
             var telBar = document.getElementById('telemetry-bar');
             if (telBar) telBar.classList.remove('visible');
-            var oldBar = document.querySelector('.telemetry-bar:not(#telemetry-bar)');
-            if (oldBar) oldBar.remove();
             container.setAttribute('aria-busy', 'false');
             var errInfo = formatFetchErrorInfo(err, '抽出エラー', '通信エラー');
-            container.innerHTML = '<div class="empty-state"><h2 style="color:var(--danger);">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            container.innerHTML = '<div class="empty-state"><h2 class="text-danger">' + icon('alert') + ' ' + errInfo.heading + '</h2><p>' + escapeHtml(errInfo.message) + '</p></div>';
+            announceStatus(errInfo.heading + ': ' + errInfo.message);
+            if (state.mode === 'deep') updateUrlState(urlSyncReplace);
           });
       }
 
@@ -2191,21 +2293,50 @@
        * Settings Dashboard Implementation
        * ------------------------------------------------------------- */
       function setUnsavedChanges(modified) {
-        state.togglesModified = modified;
+        state.togglesModified = Boolean(modified);
         var bar = document.getElementById('unsaved-bar');
         if (bar) {
-          bar.classList.toggle('show', modified);
+          bar.classList.toggle('show', state.togglesModified);
         }
+        document.body.classList.toggle('has-unsaved', state.togglesModified);
+      }
+
+      function syncEngineDirtyState() {
+        var isDirty = state.settingsEngines.some(function (e) {
+          if (!e || typeof e !== 'object') return false;
+          var origEn = (e._origEnabled !== undefined) ? !!e._origEnabled : !!e.default_enabled;
+          return !!e.enabled !== origEn;
+        });
+        setUnsavedChanges(isDirty);
+      }
+
+      function effectiveEngineStatus(e) {
+        if (!e.enabled) return 'disabled';
+        if (e._origStatus === 'suspended' && (e.suspend_remaining_sec || 0) > 0) return 'suspended';
+        return 'online';
       }
 
       var engineSettingsGeneration = 0;
+      var engineMutationInFlight = false;
+      var engineSearchDebounceTimer = null;
+      var generalPrefsGen = 0;
+
       function setEngineMutationControlsDisabled(disabled) {
+        engineMutationInFlight = Boolean(disabled);
         document.querySelectorAll(
-          '#settings-view input[type="checkbox"], #btn-enable-all-cat, #btn-disable-all-cat, ' +
-          '#btn-reset-engines-def, #btn-save-settings-engines, #btn-save-unsaved, #btn-discard-unsaved'
+          '#settings-view input[type="checkbox"], #engine-search-input, #settings-engine-cat-chips button, ' +
+          '#btn-enable-all-cat, #btn-disable-all-cat, #btn-reset-engines-def, ' +
+          '#btn-save-settings-engines, #btn-save-unsaved, #btn-discard-unsaved, .engine-item-card button'
         ).forEach(function (el) {
-          el.disabled = disabled;
+          el.disabled = engineMutationInFlight;
         });
+      }
+
+      function setGeneralPrefsControlsDisabled(disabled) {
+        var savePrefsBtn = document.getElementById('btn-save-general-prefs');
+        var resetPrefsBtn = document.getElementById('btn-reset-general-prefs');
+        if (savePrefsBtn) savePrefsBtn.disabled = Boolean(disabled);
+        if (resetPrefsBtn) resetPrefsBtn.disabled = Boolean(disabled);
       }
 
       window.addEventListener('beforeunload', function (e) {
@@ -2217,10 +2348,11 @@
       });
 
       addListener('btn-discard-unsaved', 'click', function () {
+        if (engineMutationInFlight) return;
         engineSettingsGeneration += 1;
         var capturedGen = engineSettingsGeneration;
         setEngineMutationControlsDisabled(true);
-        Promise.resolve(loadSettingsDashboard(true))
+        Promise.resolve(loadSettingsDashboard(true, capturedGen))
           .then(function (ok) {
             if (engineSettingsGeneration !== capturedGen) return;
             if (ok !== false) {
@@ -2238,9 +2370,6 @@
       addListener('btn-save-unsaved', 'click', function () {
         var saveEngBtn = document.getElementById('btn-save-settings-engines');
         if (saveEngBtn) saveEngBtn.click();
-        // NOTE: togglesModified is cleared by the save handler's .then() on
-        // success. Clearing it here would disable the beforeunload warning
-        // even when the POST fails and the changes are actually lost.
       });
 
       function renderSettingsEngineCards() {
@@ -2251,22 +2380,35 @@
         var cat = state.settingsCurrentCat || '';
 
         var list = state.settingsEngines.filter(function (e) {
-          if (cat && (!e.categories || e.categories.indexOf(cat) === -1)) return false;
+          if (!e || typeof e !== 'object') return false;
+          var engName = (e.name != null ? String(e.name) : '').toLowerCase();
+          var engCats = Array.isArray(e.categories)
+            ? e.categories.filter(function (c) { return typeof c === 'string'; })
+            : [];
+          var engBang = (e.shortcut != null ? String(e.shortcut) : '').toLowerCase();
+          if (cat && engCats.indexOf(cat) === -1) return false;
           if (filter) {
-            var matchName = e.name.toLowerCase().indexOf(filter) !== -1;
-            var matchCat = (e.categories || []).some(function (c) { return c.toLowerCase().indexOf(filter) !== -1; });
-            var matchBang = (e.shortcut || '').toLowerCase().indexOf(filter) !== -1;
+            var matchName = engName.indexOf(filter) !== -1;
+            var matchCat = engCats.some(function (c) { return c.toLowerCase().indexOf(filter) !== -1; });
+            var matchBang = engBang.indexOf(filter) !== -1;
             if (!matchName && !matchCat && !matchBang) return false;
           }
           return true;
         });
 
         if (!list.length) {
-          grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;color:var(--text-muted);">該当する検索エンジンがありません</div>';
+          grid.innerHTML = '<div class="grid-msg text-muted">該当する検索エンジンがありません</div>';
           return;
         }
 
+        var frag = document.createDocumentFragment();
         list.forEach(function (e) {
+          var engName = e.name != null ? String(e.name) : '';
+          var engCats = Array.isArray(e.categories)
+            ? e.categories.filter(function (x) { return typeof x === 'string' && x; })
+            : [];
+          var engShortcut = e.shortcut != null ? String(e.shortcut) : '';
+
           var c = document.createElement('div');
           c.className = 'engine-item-card';
 
@@ -2277,32 +2419,30 @@
           title.className = 'engine-item-title';
 
           var dot = document.createElement('span');
-          dot.style.width = '8px';
-          dot.style.height = '8px';
-          dot.style.borderRadius = '50%';
-          dot.style.display = 'inline-block';
-          if (e.status === 'suspended') {
-            dot.style.background = 'var(--amber)';
-            dot.title = '一時停止 / レート制限中 (' + (e.suspend_remaining_sec || 0) + 's 残り)';
-          } else if (e.enabled) {
-            dot.style.background = 'var(--emerald)';
-            dot.title = '稼働中';
-          } else {
-            dot.style.background = 'var(--text-muted)';
-            dot.title = '無効';
+          function applyDotVisual() {
+            dot.className = 'engine-status-dot ' + (
+              e.status === 'suspended' ? 'dot-suspended' : (e.enabled ? 'dot-online' : 'dot-disabled')
+            );
+            if (e.status === 'suspended') {
+              dot.title = '一時停止 / レート制限中 (' + (e.suspend_remaining_sec || 0) + 's 残り)';
+            } else if (e.enabled) {
+              dot.title = '稼働中';
+            } else {
+              dot.title = '無効';
+            }
           }
+          applyDotVisual();
 
           var nameSpan = document.createElement('span');
-          nameSpan.textContent = e.name;
+          nameSpan.textContent = engName;
 
           title.appendChild(dot);
           title.appendChild(nameSpan);
 
-          if (e.shortcut) {
+          if (engShortcut) {
             var bang = document.createElement('span');
-            bang.className = 'pill';
-            bang.style.fontSize = '0.7rem';
-            bang.textContent = '!' + e.shortcut;
+            bang.className = 'pill pill-bang';
+            bang.textContent = '!' + engShortcut;
             title.appendChild(bang);
           }
 
@@ -2312,14 +2452,18 @@
           var chk = document.createElement('input');
           chk.type = 'checkbox';
           chk.checked = !!e.enabled;
-          chk.setAttribute('aria-label', (e.name || '検索エンジン') + ' の有効化/無効化');
+          chk.disabled = engineMutationInFlight;
+          chk.setAttribute('aria-label', (engName || '検索エンジン') + ' の有効化/無効化');
           chk.addEventListener('change', function () {
+            if (engineMutationInFlight) {
+              chk.checked = !!e.enabled;
+              return;
+            }
             engineSettingsGeneration += 1;
             e.enabled = chk.checked;
-            e.status = e.enabled ? 'online' : 'disabled';
-            dot.style.background = e.enabled ? 'var(--emerald)' : 'var(--text-muted)';
-            dot.title = e.enabled ? '稼働中' : '無効';
-            setUnsavedChanges(true);
+            e.status = effectiveEngineStatus(e);
+            applyDotVisual();
+            syncEngineDirtyState();
             updateOverviewStats();
           });
           var sld = document.createElement('span');
@@ -2335,7 +2479,7 @@
           var meta = document.createElement('div');
           meta.className = 'engine-item-meta';
 
-          (e.categories || []).forEach(function (catName) {
+          engCats.forEach(function (catName) {
             var cp = document.createElement('span');
             cp.className = 'pill';
             cp.textContent = catName;
@@ -2344,10 +2488,10 @@
 
           var latPill = document.createElement('span');
           latPill.className = 'pill';
-          latPill.textContent = (typeof e.latency_ms === 'number' && e.latency_ms > 0) ? (e.latency_ms + ' ms') : '-- ms';
+          latPill.textContent = (typeof e.latency_ms === 'number' && isFinite(e.latency_ms) && e.latency_ms > 0) ? (e.latency_ms + ' ms') : '-- ms';
           meta.appendChild(latPill);
 
-          if (typeof e.reliability === 'number') {
+          if (typeof e.reliability === 'number' && isFinite(e.reliability)) {
             var relPill = document.createElement('span');
             relPill.className = 'pill ' + (e.reliability >= 90 ? 'pill-emerald' : 'pill-amber');
             relPill.textContent = '信頼性 ' + e.reliability + '%';
@@ -2357,34 +2501,35 @@
           // Individual Engine Test (Ping) button
           var testBtn = document.createElement('button');
           testBtn.type = 'button';
-          testBtn.className = 'btn btn-sm';
-          testBtn.style.marginLeft = 'auto';
+          testBtn.className = 'btn btn-sm btn-push-end';
+          testBtn.disabled = engineMutationInFlight;
           testBtn.textContent = 'テスト';
           testBtn.addEventListener('click', function () {
+            if (engineMutationInFlight) return;
             testBtn.disabled = true;
             testBtn.innerHTML = '<span class="ui-spinner"></span>';
             var t0 = performance.now();
             var pingCtrl = new AbortController();
             activePingControllers.add(pingCtrl);
-            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(e.name) + '&mode=classic&no_fallback=1', { signal: pingCtrl.signal })
+            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(engName) + '&mode=classic&no_fallback=1', { signal: pingCtrl.signal })
               .then(function (res) {
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
                 var elapsed = Math.round(performance.now() - t0);
-                testBtn.disabled = false;
+                testBtn.disabled = engineMutationInFlight;
                 testBtn.textContent = 'テスト';
                 if (res.results && res.results.length) {
                   latPill.textContent = elapsed + ' ms';
                   latPill.className = 'pill pill-emerald';
-                  showToast(e.name + ': 疎通成功 (' + elapsed + 'ms)');
+                  showToast(engName + ': 疎通成功 (' + elapsed + 'ms)');
                 } else {
-                  showToast(e.name + ': 応答なし / 0件', true);
+                  showToast(engName + ': 応答なし / 0件', true);
                 }
               })
               .catch(function (err) {
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
-                testBtn.disabled = false;
+                testBtn.disabled = engineMutationInFlight;
                 testBtn.textContent = 'テスト';
-                showToast(e.name + ': ' + (err && err.message ? err.message : '通信エラー'), true);
+                showToast(engName + ': ' + (err && err.message ? err.message : '通信エラー'), true);
               })
               .finally(function () {
                 activePingControllers.delete(pingCtrl);
@@ -2393,18 +2538,19 @@
           meta.appendChild(testBtn);
 
           c.appendChild(meta);
-          grid.appendChild(c);
+          frag.appendChild(c);
         });
+        grid.appendChild(frag);
       }
 
       function updateOverviewStats() {
-        var active = state.settingsEngines.filter(function (e) { return e.enabled; }).length;
-        var suspended = state.settingsEngines.filter(function (e) { return e.status === 'suspended'; }).length;
+        var active = state.settingsEngines.filter(function (e) { return e && e.enabled; }).length;
+        var suspended = state.settingsEngines.filter(function (e) { return e && e.status === 'suspended'; }).length;
         document.getElementById('stat-active-engines').textContent = active + ' / ' + state.settingsEngines.length;
-        document.getElementById('stat-suspended-engines').textContent = suspended;
+        document.getElementById('stat-suspended-engines').textContent = String(suspended);
       }
 
-      function loadSettingsDashboard(forceReload) {
+      function loadSettingsDashboard(forceReload, expectedGen) {
         var grid = document.getElementById('settings-engines-grid');
         if (state.settingsEngines.length && !forceReload) {
           renderSettingsEngineCards();
@@ -2418,31 +2564,41 @@
         settingsLoadController = new AbortController();
         var loadSignal = settingsLoadController.signal;
 
-        grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;"><span class="ui-spinner"></span> エンジン稼働状況を取得中...</div>';
+        grid.innerHTML = '<div class="grid-msg"><span class="ui-spinner"></span> エンジン稼働状況を取得中...</div>';
 
         return fetchJson('/api/settings/engines', { signal: loadSignal })
           .then(function (res) {
-            if (loadSignal.aborted) return false;
-            if (!res.success) throw new Error('Failed to load engines');
-            state.settingsEngines = (res.engines || []).map(function (eng) {
-              eng._origEnabled = !!eng.enabled;
-              return eng;
-            });
-            state.settingsCategories = res.categories || [];
-            if (!safeGetStorage('sxng_pref_safesearch', null) && res.safesearch !== undefined && document.getElementById('pref-safesearch')) {
+            if (loadSignal.aborted || (expectedGen !== undefined && engineSettingsGeneration !== expectedGen)) return false;
+            if (!res || res.success === false) throw new Error((res && res.error) || 'Failed to load engines');
+            state.settingsEngines = (Array.isArray(res.engines) ? res.engines : [])
+              .filter(function (eng) { return eng && typeof eng === 'object'; })
+              .map(function (eng) {
+                eng._origEnabled = !!eng.enabled;
+                eng._origStatus = eng.status || (eng.enabled ? 'online' : 'disabled');
+                return eng;
+              });
+            if (!safeGetStorage('sxng_pref_safesearch', null) && res.safesearch !== undefined && res.safesearch !== null && document.getElementById('pref-safesearch')) {
               setSelectValue('pref-safesearch', String(res.safesearch), '1');
             }
-            if (!safeGetStorage('sxng_pref_autocomplete', null) && res.autocomplete && document.getElementById('pref-autocomplete')) {
-              setSelectValue('pref-autocomplete', String(res.autocomplete), 'duckduckgo');
+            if (!safeGetStorage('sxng_pref_autocomplete', null) && res.autocomplete !== undefined && res.autocomplete !== null && document.getElementById('pref-autocomplete')) {
+              var rawAc = String(res.autocomplete).trim().toLowerCase();
+              setSelectValue('pref-autocomplete', rawAc === '' ? 'off' : rawAc, 'duckduckgo');
             }
 
-            document.getElementById('stat-active-engines').textContent = res.active_engines + ' / ' + res.total_engines;
-            document.getElementById('stat-suspended-engines').textContent = res.suspended_engines;
-            document.getElementById('stat-avg-latency').textContent = res.avg_latency_ms + ' ms';
-            document.getElementById('stat-avg-reliability').textContent = res.avg_reliability + '%';
+            var totalStr = (typeof res.total_engines === 'number' && isFinite(res.total_engines)) ? String(res.total_engines) : '--';
+            var activeStr = (typeof res.active_engines === 'number' && isFinite(res.active_engines)) ? String(res.active_engines) : '--';
+            var suspStr = (typeof res.suspended_engines === 'number' && isFinite(res.suspended_engines)) ? String(res.suspended_engines) : '0';
+            var latStr = (typeof res.avg_latency_ms === 'number' && isFinite(res.avg_latency_ms)) ? (res.avg_latency_ms + ' ms') : '-- ms';
+            var relStr = (typeof res.avg_reliability === 'number' && isFinite(res.avg_reliability)) ? (res.avg_reliability + '%') : '--%';
+            document.getElementById('stat-active-engines').textContent = activeStr + ' / ' + totalStr;
+            document.getElementById('stat-suspended-engines').textContent = suspStr;
+            document.getElementById('stat-avg-latency').textContent = latStr;
+            document.getElementById('stat-avg-reliability').textContent = relStr;
 
             // Render category chips (preserving state.settingsCurrentCat if still present)
-            var catsList = res.categories || [];
+            var catsList = Array.isArray(res.categories)
+              ? res.categories.filter(function (c) { return typeof c === 'string' && c; })
+              : [];
             if (state.settingsCurrentCat && catsList.indexOf(state.settingsCurrentCat) === -1) {
               state.settingsCurrentCat = '';
             }
@@ -2450,11 +2606,13 @@
             chipsContainer.innerHTML = '';
             var allBtn = document.createElement('button');
             allBtn.type = 'button';
+            allBtn.disabled = engineMutationInFlight;
             var allActive = !state.settingsCurrentCat;
             allBtn.className = 'cat-btn' + (allActive ? ' active' : '');
             allBtn.setAttribute('aria-pressed', allActive ? 'true' : 'false');
-            allBtn.textContent = 'すべて (' + res.total_engines + ')';
+            allBtn.textContent = 'すべて (' + (res.total_engines != null ? res.total_engines : state.settingsEngines.length) + ')';
             allBtn.addEventListener('click', function () {
+              if (engineMutationInFlight) return;
               chipsContainer.querySelectorAll('.cat-btn').forEach(function (b) {
                 b.classList.remove('active');
                 b.setAttribute('aria-pressed', 'false');
@@ -2467,14 +2625,18 @@
             chipsContainer.appendChild(allBtn);
 
             catsList.forEach(function (cat) {
-              var count = state.settingsEngines.filter(function (e) { return (e.categories || []).indexOf(cat) !== -1; }).length;
+              var count = state.settingsEngines.filter(function (e) {
+                return Array.isArray(e.categories) && e.categories.indexOf(cat) !== -1;
+              }).length;
               var b = document.createElement('button');
               b.type = 'button';
+              b.disabled = engineMutationInFlight;
               var isCatActive = state.settingsCurrentCat === cat;
               b.className = 'cat-btn' + (isCatActive ? ' active' : '');
               b.setAttribute('aria-pressed', isCatActive ? 'true' : 'false');
               b.textContent = cat + ' (' + count + ')';
               b.addEventListener('click', function () {
+                if (engineMutationInFlight) return;
                 chipsContainer.querySelectorAll('.cat-btn').forEach(function (btn) {
                   btn.classList.remove('active');
                   btn.setAttribute('aria-pressed', 'false');
@@ -2488,10 +2650,12 @@
             });
 
             renderSettingsEngineCards();
+            return true;
           })
           .catch(function (err) {
-            if (loadSignal.aborted) return false;
-            grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:2rem;color:var(--danger);">' + icon('alert') + ' エンジン設定の取得に失敗しました: ' + escapeHtml(err) + '</div>';
+            if (loadSignal.aborted || (expectedGen !== undefined && engineSettingsGeneration !== expectedGen)) return false;
+            var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
+            grid.innerHTML = '<div class="grid-msg text-danger">' + icon('alert') + ' エンジン設定の取得に失敗しました: ' + escapeHtml(msg) + '</div>';
             return false;
           });
       }
@@ -2508,8 +2672,8 @@
           genBtn.classList.remove('active');
           genBtn.setAttribute('aria-selected', 'false');
           genBtn.setAttribute('tabindex', '-1');
-          engSec.style.display = 'block';
-          genSec.style.display = 'none';
+          engSec.hidden = false;
+          genSec.hidden = true;
         } else if (name === 'general') {
           genBtn.classList.add('active');
           genBtn.setAttribute('aria-selected', 'true');
@@ -2517,8 +2681,8 @@
           engBtn.classList.remove('active');
           engBtn.setAttribute('aria-selected', 'false');
           engBtn.setAttribute('tabindex', '-1');
-          engSec.style.display = 'none';
-          genSec.style.display = 'block';
+          engSec.hidden = true;
+          genSec.hidden = false;
         }
       }
 
@@ -2532,74 +2696,85 @@
       var subtabBtns = [document.getElementById('subtab-engines-btn'), document.getElementById('subtab-general-btn')].filter(Boolean);
       subtabBtns.forEach(function (btn, idx) {
         btn.addEventListener('keydown', function (e) {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+          var next = null;
+          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = subtabBtns[(idx + 1) % subtabBtns.length];
+          else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = subtabBtns[(idx - 1 + subtabBtns.length) % subtabBtns.length];
+          else if (e.key === 'Home') next = subtabBtns[0];
+          else if (e.key === 'End') next = subtabBtns[subtabBtns.length - 1];
+          if (next) {
             e.preventDefault();
-            var next = subtabBtns[(idx + 1) % subtabBtns.length];
             next.focus();
             selectSettingsSubtab(next.getAttribute('data-subtab'));
-          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-            e.preventDefault();
-            var prev = subtabBtns[(idx - 1 + subtabBtns.length) % subtabBtns.length];
-            prev.focus();
-            selectSettingsSubtab(prev.getAttribute('data-subtab'));
           }
         });
       });
 
       addListener('engine-search-input', 'input', function () {
+        if (engineMutationInFlight) return;
         state.settingsSearch = this.value;
-        renderSettingsEngineCards();
+        if (engineSearchDebounceTimer) clearTimeout(engineSearchDebounceTimer);
+        engineSearchDebounceTimer = setTimeout(function () {
+          engineSearchDebounceTimer = null;
+          renderSettingsEngineCards();
+        }, 120);
       });
 
       addListener('btn-enable-all-cat', 'click', function () {
+        if (engineMutationInFlight) return;
         engineSettingsGeneration += 1;
         var cat = state.settingsCurrentCat;
         state.settingsEngines.forEach(function (e) {
-          if (!cat || (e.categories && e.categories.indexOf(cat) !== -1)) {
+          if (!e || typeof e !== 'object') return;
+          if (!cat || (Array.isArray(e.categories) && e.categories.indexOf(cat) !== -1)) {
             e.enabled = true;
-            e.status = 'online';
+            e.status = effectiveEngineStatus(e);
           }
         });
         updateOverviewStats();
         renderSettingsEngineCards();
-        setUnsavedChanges(true);
+        syncEngineDirtyState();
         showToast('カテゴリー内をすべて有効化しました');
       });
 
       addListener('btn-disable-all-cat', 'click', function () {
+        if (engineMutationInFlight) return;
         engineSettingsGeneration += 1;
         var cat = state.settingsCurrentCat;
         state.settingsEngines.forEach(function (e) {
-          if (!cat || (e.categories && e.categories.indexOf(cat) !== -1)) {
+          if (!e || typeof e !== 'object') return;
+          if (!cat || (Array.isArray(e.categories) && e.categories.indexOf(cat) !== -1)) {
             e.enabled = false;
             e.status = 'disabled';
           }
         });
         updateOverviewStats();
         renderSettingsEngineCards();
-        setUnsavedChanges(true);
+        syncEngineDirtyState();
         showToast('カテゴリー内をすべて無効化しました');
       });
 
       addListener('btn-reset-engines-def', 'click', function () {
+        if (engineMutationInFlight) return;
         engineSettingsGeneration += 1;
         state.settingsEngines.forEach(function (e) {
+          if (!e || typeof e !== 'object') return;
           e.enabled = !!e.default_enabled;
-          e.status = e.enabled ? 'online' : 'disabled';
+          e.status = effectiveEngineStatus(e);
         });
         updateOverviewStats();
         renderSettingsEngineCards();
-        setUnsavedChanges(true);
+        syncEngineDirtyState();
         showToast('デフォルト構成を復元しました');
       });
 
       addListener('btn-save-settings-engines', 'click', function () {
         var saveBtn = document.getElementById('btn-save-settings-engines');
-        if (saveBtn && saveBtn.disabled) return;
+        if (engineMutationInFlight || (saveBtn && saveBtn.disabled)) return;
         var disabled = [];
         var enabled = [];
         var submittedEnabled = {};
         state.settingsEngines.forEach(function (e) {
+          if (!e || typeof e !== 'object') return;
           var isEn = !!e.enabled;
           var defEn = !!e.default_enabled;
           var origEn = (e._origEnabled !== undefined) ? !!e._origEnabled : defEn;
@@ -2629,10 +2804,13 @@
           body: JSON.stringify({ disabled_engines: disabled, enabled_engines: enabled })
         })
           .then(parseJsonResponse)
-          .then(function () {
+          .then(function (res) {
+            if (!res || res.success === false || res.synced_settings_yml === false) {
+              throw new Error((res && res.error) || 'Failed to persist settings.yml');
+            }
             if (engineSettingsGeneration !== capturedGen) return;
             state.settingsEngines.forEach(function (e) {
-              if (Object.prototype.hasOwnProperty.call(submittedEnabled, e.name)) {
+              if (e && Object.prototype.hasOwnProperty.call(submittedEnabled, e.name)) {
                 e._origEnabled = submittedEnabled[e.name];
               }
             });
@@ -2691,7 +2869,8 @@
         var tok = document.getElementById('pref-default-tokens') ? document.getElementById('pref-default-tokens').value : '3000';
         var ac = document.getElementById('pref-autocomplete') ? document.getElementById('pref-autocomplete').value : 'duckduckgo';
 
-        if (savePrefsBtn) savePrefsBtn.disabled = true;
+        var capturedPrefsGen = ++generalPrefsGen;
+        setGeneralPrefsControlsDisabled(true);
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2699,11 +2878,13 @@
         })
           .then(parseJsonResponse)
           .then(function (res) {
-            if (res && res.synced_settings_yml === false) {
-              throw new Error(res.error || 'Failed to persist preferences');
+            if (!res || res.success === false || res.synced_settings_yml === false) {
+              throw new Error((res && res.error) || 'Failed to persist preferences');
             }
+            if (generalPrefsGen !== capturedPrefsGen) return;
           })
           .then(function () {
+            if (generalPrefsGen !== capturedPrefsGen) return;
             var ok = safeSetStorage('sxng_pref_mode', mode)
               & safeSetStorage('sxng_pref_safesearch', ss)
               & safeSetStorage('sxng_pref_count', count)
@@ -2718,17 +2899,21 @@
             }
           })
           .catch(function (err) {
+            if (generalPrefsGen !== capturedPrefsGen) return;
             showToast('一般設定の保存に失敗しました' + (err && err.message ? ': ' + err.message : ''), true);
           })
           .finally(function () {
-            if (savePrefsBtn) savePrefsBtn.disabled = false;
+            if (generalPrefsGen === capturedPrefsGen) {
+              setGeneralPrefsControlsDisabled(false);
+            }
           });
       });
 
       addListener('btn-reset-general-prefs', 'click', function () {
         var resetPrefsBtn = document.getElementById('btn-reset-general-prefs');
         if (resetPrefsBtn && resetPrefsBtn.disabled) return;
-        if (resetPrefsBtn) resetPrefsBtn.disabled = true;
+        var capturedPrefsGen = ++generalPrefsGen;
+        setGeneralPrefsControlsDisabled(true);
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2736,28 +2921,34 @@
         })
           .then(parseJsonResponse)
           .then(function (res) {
+            if (!res || res.success === false || res.synced_settings_yml === false) {
+              throw new Error((res && res.error) || 'Failed to reset preferences');
+            }
+            if (generalPrefsGen !== capturedPrefsGen) return;
             var defSs = (res && res.safesearch != null) ? String(res.safesearch) : '1';
-            var defAc = (res && res.autocomplete) ? String(res.autocomplete) : 'duckduckgo';
+            var defAc = (res && res.autocomplete !== undefined && res.autocomplete !== null) ? String(res.autocomplete).trim().toLowerCase() : 'duckduckgo';
+            if (defAc === '') defAc = 'off';
             if (document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = 'deep';
             if (document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = defSs;
             applySearchPreferenceControls('10', '3000');
             if (document.getElementById('pref-autocomplete')) {
               setSelectValue('pref-autocomplete', defAc, 'duckduckgo');
             }
-            try {
-              localStorage.removeItem('sxng_pref_mode');
-              localStorage.removeItem('sxng_pref_safesearch');
-              localStorage.removeItem('sxng_pref_count');
-              localStorage.removeItem('sxng_pref_tokens');
-              localStorage.removeItem('sxng_pref_autocomplete');
-            } catch (e) {}
+            safeRemoveStorage('sxng_pref_mode');
+            safeRemoveStorage('sxng_pref_safesearch');
+            safeRemoveStorage('sxng_pref_count');
+            safeRemoveStorage('sxng_pref_tokens');
+            safeRemoveStorage('sxng_pref_autocomplete');
             showToast('初期設定を復元しました');
           })
           .catch(function () {
+            if (generalPrefsGen !== capturedPrefsGen) return;
             showToast('初期設定の復元に失敗しました', true);
           })
           .finally(function () {
-            if (resetPrefsBtn) resetPrefsBtn.disabled = false;
+            if (generalPrefsGen === capturedPrefsGen) {
+              setGeneralPrefsControlsDisabled(false);
+            }
           });
       });
 
@@ -2777,7 +2968,10 @@
         fetchJson('/api/ai_info', { signal: hubSignal })
           .then(function (info) {
             if (hubSignal.aborted) return;
-            var snippets = (info && info.snippets) ? info.snippets : {};
+            if (!info || typeof info !== 'object' || !info.snippets || typeof info.snippets !== 'object' || !Object.keys(info.snippets).length) {
+              throw new Error('Invalid AI info response');
+            }
+            var snippets = info.snippets;
             container.dataset.loaded = '1';
             container.innerHTML = '';
             var items = [
@@ -2854,7 +3048,8 @@
           })
           .catch(function (err) {
             if (hubSignal.aborted) return;
-            container.innerHTML = '<div class="empty-state"><p style="color:var(--danger);">' + icon('alert') + ' エラー: ' + escapeHtml(err) + '</p></div>';
+            var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
+            container.innerHTML = '<div class="empty-state"><p class="text-danger">' + icon('alert') + ' エラー: ' + escapeHtml(msg) + '</p></div>';
           });
       }
 
@@ -2891,15 +3086,32 @@
       /* -------------------------------------------------------------
        * Keyboard Navigation & Global Shortcuts (j/k, c, s, Alt+1..4)
        * ------------------------------------------------------------- */
+      function updateShortcutsToggleUi() {
+        var btn = document.getElementById('shortcuts-toggle-btn');
+        if (!btn) return;
+        btn.setAttribute('aria-pressed', shortcutsEnabled ? 'true' : 'false');
+        btn.textContent = shortcutsEnabled ? 'ショートカット: ON' : 'ショートカット: OFF';
+      }
+      shortcutsEnabled = safeGetStorage('sxng_pref_shortcuts', 'on') !== 'off';
+      updateShortcutsToggleUi();
+      addListener('shortcuts-toggle-btn', 'click', function () {
+        shortcutsEnabled = !shortcutsEnabled;
+        safeSetStorage('sxng_pref_shortcuts', shortcutsEnabled ? 'on' : 'off');
+        updateShortcutsToggleUi();
+        showToast(shortcutsEnabled ? 'ショートカット (j/k/c/s) を有効にしました' : 'ショートカット (j/k/c/s) を無効にしました');
+      });
+
       document.addEventListener('keydown', function (e) {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape') {
           closeSuggest();
+          cancelInlineRequests();
           var toast = document.getElementById('toast-notice');
           if (toast && toast.classList.contains('show')) {
             toast.classList.remove('show');
           }
           document.querySelectorAll('.inline-scrape-drawer').forEach(function (d) {
-            d.style.display = 'none';
+            d.hidden = true;
           });
           document.querySelectorAll('button[aria-expanded="true"]').forEach(function (b) {
             b.setAttribute('aria-expanded', 'false');
@@ -2932,8 +3144,8 @@
 
         if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-        // Power user j/k card navigation when not editing
-        if (!isEditing && (state.mode === 'deep' || state.mode === 'classic')) {
+        // Power user j/k card navigation when not editing and single-key shortcuts are enabled
+        if (shortcutsEnabled && !isEditing && (state.mode === 'deep' || state.mode === 'classic')) {
           var containerId = (state.mode === 'deep') ? 'results-container' : 'classic-results-container';
           var cards = Array.prototype.slice.call(document.querySelectorAll('#' + containerId + ' article'));
           if (!cards.length) return;
@@ -3008,11 +3220,12 @@
       if (initTokens) {
         setSelectValue('opt-tokens', initTokens);
       }
+      var initTokEl = document.getElementById('opt-tokens');
+      state.maxTokens = initTokEl ? (parseInt(initTokEl.value, 10) || 3000) : 3000;
       if (initDepth) {
         setSelectValue('opt-depth', initDepth, 'advanced');
       }
       if (initTimeRange && ['day', 'week', 'month', 'year'].indexOf(initTimeRange) !== -1) {
-        state.classicTimeRange = initTimeRange;
         setSelectValue('classic-time-range', initTimeRange, '');
       }
       if (initCat) {
@@ -3038,14 +3251,15 @@
       } else if (effectiveInitMode && ['deep', 'classic', 'agent', 'settings'].indexOf(effectiveInitMode) !== -1) {
         setMode(effectiveInitMode, true);
       }
-      if (initQ) {
+      updateContextView();
+      if (initQ && initQ.trim()) {
         document.getElementById('q').value = initQ;
         syncInputOptionsVisibility();
         if (state.mode === 'deep' || state.mode === 'classic') {
           suppressUrlSync = true;
           try {
             if (state.mode === 'classic' && initPage > 1) {
-              runClassicSearch(initQ, initPage);
+              runClassicSearch(initQ.trim(), initPage);
             } else {
               executeCurrentAction();
             }

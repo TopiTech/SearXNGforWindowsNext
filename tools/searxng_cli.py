@@ -35,6 +35,13 @@ def _positive_int(raw: str) -> int:
     return val
 
 
+def _page_int(raw: str) -> int:
+    val = int(raw)
+    if not (1 <= val <= 100):
+        raise argparse.ArgumentTypeError("page must be between 1 and 100")
+    return val
+
+
 def _positive_timeout(raw: str) -> float:
     import math
 
@@ -121,9 +128,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--page",
         "--pageno",
         dest="page",
-        type=_positive_int,
+        type=_page_int,
         default=1,
-        help="Search results page number (default: 1)",
+        help="Search results page number (1-100, default: 1)",
     )
     search_parser.add_argument(
         "--site",
@@ -222,9 +229,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--page",
         "--pageno",
         dest="page",
-        type=_positive_int,
+        type=_page_int,
         default=1,
-        help="Search results page number (default: 1)",
+        help="Search results page number (1-100, default: 1)",
     )
     retrieval_parser.add_argument(
         "--json",
@@ -296,9 +303,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--page",
         "--pageno",
         dest="page",
-        type=_positive_int,
+        type=_page_int,
         default=1,
-        help="Search results page number (default: 1)",
+        help="Search results page number (1-100, default: 1)",
     )
     deep_parser.add_argument(
         "--no-highlights",
@@ -408,14 +415,20 @@ def _resolve_effective_mode(mode: str, depth: str | None, query: str) -> str:
 
     Shared semantics with ``mcp_server._resolve_effective_mode``: an explicit
     ``mode`` wins over ``depth``; URL inputs resolve to ``"scrape"``;
-    ``"auto"`` falls back to depth (``"fast"`` depth implies fast).
+    ``"auto"`` falls back to depth (``"fast"`` depth implies fast,
+    ``"balanced"`` implies balanced).
     """
     norm = (mode or "auto").strip().lower()
     if norm == "scrape" or _is_url_arg(query):
         return "scrape"
-    if norm in ("fast", "deep"):
+    if norm in ("fast", "balanced", "deep"):
         return norm
-    return "fast" if depth == "fast" else "deep"
+    depth_norm = (depth or "").strip().lower()
+    if depth_norm == "fast":
+        return "fast"
+    if depth_norm in ("balanced", "retrieval"):
+        return "balanced"
+    return "deep"
 
 
 def _print_output(text: str) -> None:
@@ -426,7 +439,7 @@ def _print_output(text: str) -> None:
         encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
         with contextlib.suppress(BrokenPipeError, OSError):
             print(text.encode(encoding, errors="replace").decode(encoding), flush=True)
-    except BrokenPipeError:
+    except BrokenPipeError, OSError:
         pass
 
 
@@ -452,7 +465,12 @@ def cmd_search(args: argparse.Namespace) -> int:
 
     is_explicit_scrape = mode == "scrape" or (mode == "auto" and _is_url_arg(args.query))
     if not is_explicit_scrape and (mode == "balanced" or getattr(args, "as_ai", False)):
-        ret_mode = mode if mode in ("fast", "balanced", "deep") else "balanced"
+        if mode in ("fast", "balanced", "deep"):
+            ret_mode = mode
+        elif depth == "fast":
+            ret_mode = "fast"
+        else:
+            ret_mode = "balanced"
         res = searxng_client.retrieval_search(
             query=args.query,
             mode=ret_mode,
@@ -607,10 +625,12 @@ def cmd_health(args: argparse.Namespace) -> int:
         timeout=args.timeout,
     )
     if args.as_json:
+        raw_base = (args.base_url or searxng_client.get_base_url()).strip().rstrip("/")
+        safe_base = searxng_client._CREDENTIAL_IN_URL_RE.sub(searxng_client._redact_url_userinfo_match, raw_base)
         out = {
             "healthy": is_healthy,
             "status": status_msg,
-            "base_url": (args.base_url or searxng_client.get_base_url()).strip().rstrip("/"),
+            "base_url": safe_base,
         }
         _print_json(out)
     else:
@@ -631,8 +651,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if args.as_json:
         _print_json(res)
     else:
-        results = res.get("results") or []
-        failed = res.get("failed_results") or []
+        raw_results = res.get("results")
+        results = raw_results if isinstance(raw_results, list) else []
+        raw_failed = res.get("failed_results")
+        failed = raw_failed if isinstance(raw_failed, list) else []
         blocks = [f"## {r.get('url')}\n\n{r.get('raw_content', '')}" for r in results if isinstance(r, dict)]
         if failed:
             fail_lines = [
@@ -645,7 +667,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
         _print_output("\n\n---\n\n".join(blocks) if blocks else f"Error: {res.get('error', 'No content')}")
     if res.get("error"):
         return 1
-    if not (res.get("results") or []) and (res.get("failed_results") or []):
+    results_list = res.get("results") if isinstance(res.get("results"), list) else []
+    failed_list = res.get("failed_results") if isinstance(res.get("failed_results"), list) else []
+    if not results_list and failed_list:
         return 1
     return 0
 
@@ -664,7 +688,8 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     elif res.get("error"):
         _print_output(f"Error: {res['error']}")
     else:
-        rows = [r for r in (res.get("results") or []) if isinstance(r, dict)]
+        raw_rows = res.get("results")
+        rows = [r for r in raw_rows if isinstance(r, dict)] if isinstance(raw_rows, list) else []
         blocks = [f"### {r.get('url')}\n\n{str(r.get('raw_content') or '')[:1500]}" for r in rows]
         _print_output(f"## Crawl: {args.url} ({len(rows)} pages)\n\n" + "\n\n---\n\n".join(blocks))
     return 1 if res.get("error") else 0
@@ -684,7 +709,8 @@ def cmd_map(args: argparse.Namespace) -> int:
     elif res.get("error"):
         _print_output(f"Error: {res['error']}")
     else:
-        urls_found = res.get("results") or []
+        raw_urls = res.get("results")
+        urls_found = [u for u in raw_urls if isinstance(u, str)] if isinstance(raw_urls, list) else []
         _print_output(f"## Site Map: {args.url} ({len(urls_found)} URLs)\n" + "\n".join(f"- {u}" for u in urls_found))
     return 1 if res.get("error") else 0
 
@@ -702,8 +728,15 @@ def cmd_similar(args: argparse.Namespace) -> int:
     elif res.get("error"):
         _print_output(f"Error: {res['error']}")
     else:
-        rows = [r for r in (res.get("results") or []) if isinstance(r, dict)]
-        _print_output("\n".join(f"- [{r.get('title') or r.get('url')}]({r.get('url')})" for r in rows) or "No results.")
+        raw_rows = res.get("results")
+        rows = [r for r in raw_rows if isinstance(r, dict)] if isinstance(raw_rows, list) else []
+        lines: list[str] = []
+        for r in rows:
+            raw_url = str(r.get("url") or "")
+            raw_title = str(r.get("title") or raw_url)
+            safe_title, safe_url = searxng_client._escape_markdown_link(raw_title, raw_url)
+            lines.append(f"- [{safe_title}]({safe_url})" if safe_url else f"- {safe_title}")
+        _print_output("\n".join(lines) or "No results.")
     return 1 if res.get("error") else 0
 
 
@@ -720,11 +753,11 @@ def cmd_answer(args: argparse.Namespace) -> int:
     elif res.get("error"):
         _print_output(f"Error: {res['error']}")
     else:
+        raw_citations = res.get("citations")
+        citations = raw_citations if isinstance(raw_citations, list) else []
         _print_output(
             f"{res.get('answer', '')}\n\nSources:\n"
-            + "\n".join(
-                f"- [{c.get('id')}] {c.get('url')}" for c in (res.get("citations") or []) if isinstance(c, dict)
-            )
+            + "\n".join(f"- [{c.get('id')}] {c.get('url')}" for c in citations if isinstance(c, dict))
         )
     return 1 if res.get("error") else 0
 
@@ -742,9 +775,11 @@ def cmd_research(args: argparse.Namespace) -> int:
     elif res.get("error"):
         _print_output(f"Error: {res['error']}")
     else:
+        raw_sources = res.get("sources")
+        sources = raw_sources if isinstance(raw_sources, list) else []
         _print_output(
             f"## Research: {args.query}\n\n{res.get('report', '')}\n\nSources:\n"
-            + "\n".join(f"- [{s.get('id')}] {s.get('url')}" for s in (res.get("sources") or []) if isinstance(s, dict))
+            + "\n".join(f"- [{s.get('id')}] {s.get('url')}" for s in sources if isinstance(s, dict))
         )
     return 1 if res.get("error") else 0
 

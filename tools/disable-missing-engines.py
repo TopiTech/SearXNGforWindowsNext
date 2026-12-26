@@ -1,4 +1,6 @@
+import contextlib
 import errno
+import hashlib
 import os
 import re
 import shutil
@@ -12,6 +14,59 @@ try:
     import yaml
 except ImportError:
     yaml = None
+
+
+@contextlib.contextmanager
+def _file_lock(file_path: str, timeout: float = 10.0):
+    """Acquire a cross-process exclusive lock for *file_path* without polluting its directory."""
+    norm = os.path.normcase(os.path.realpath(file_path))
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+    lock_path = os.path.join(tempfile.gettempdir(), f"sxng_cfg_{digest}.lock")
+    if os.path.islink(lock_path):
+        raise OSError(f"Refusing to follow symlink lockfile: {lock_path}")
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, open_flags, 0o600)
+    try:
+        fh = os.fdopen(fd, "a+b")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        locked = False
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for config lock: {file_path}") from None
+                    time.sleep(0.02)
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
 
 def _atomic_write(file_path: str, data: str, encoding: str = "utf-8", newline: str = "\n") -> None:
@@ -38,6 +93,12 @@ def _atomic_write(file_path: str, data: str, encoding: str = "utf-8", newline: s
                     pass
                 fd_closed = True
 
+        if os.path.exists(file_path):
+            try:
+                shutil.copymode(file_path, temp_path)
+            except OSError:
+                pass
+
         last_err = None
         for attempt in range(5):
             try:
@@ -45,8 +106,7 @@ def _atomic_write(file_path: str, data: str, encoding: str = "utf-8", newline: s
                 return
             except OSError as exc:
                 if getattr(exc, "winerror", None) == 17 or getattr(exc, "errno", None) == errno.EXDEV:
-                    shutil.move(temp_path, file_path)
-                    return
+                    raise
                 if isinstance(exc, PermissionError):
                     last_err = exc
                     time.sleep(0.05 * (2**attempt))
@@ -68,6 +128,56 @@ def _atomic_write(file_path: str, data: str, encoding: str = "utf-8", newline: s
             except OSError:
                 pass
             fd_closed = True
+
+
+def _expand_indent(line: str) -> int:
+    """Return leading whitespace column width with tabs expanded to 8-column stops."""
+    ws = line[: len(line) - len(line.lstrip(" \t"))]
+    return len(ws.expandtabs(8))
+
+
+def _is_quoted_scalar(value: str) -> bool:
+    s = value.strip()
+    return len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'")
+
+
+def _is_yaml_doc_boundary(line: str) -> bool:
+    return bool(re.match(r"^(?:---|\.\.\.)(?:[ \t]|$)", line))
+
+
+def _parse_yaml_scalar(raw_val: str) -> str | bool | int | None:
+    """Parse a YAML scalar consistently with PyYAML safe_load for common types."""
+    val = raw_val.strip()
+    if _is_quoted_scalar(val):
+        return val[1:-1]
+    if val in ("", "~", "null", "Null", "NULL"):
+        return None
+    low = val.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    if val.isascii() and re.fullmatch(r"[+-]?\d+", val):
+        try:
+            return int(val)
+        except ValueError:
+            pass
+    return val
+
+
+def _is_inactive_value(val: object) -> bool:
+    """Return True when a parsed YAML `inactive` value represents an inactive engine."""
+    if val is True:
+        return True
+    return isinstance(val, int) and not isinstance(val, bool) and val == 1
+
+
+def _is_inactive_raw_token(val: str) -> bool:
+    """Return True when a raw (comment-stripped) YAML scalar denotes inactive truthiness."""
+    s = val.strip()
+    if _is_quoted_scalar(s):
+        return False
+    return s.lower() in ("true", "yes", "on", "1")
 
 
 def _unquote(s):
@@ -146,58 +256,70 @@ def parse_engines_fallback(yaml_content):
         if not stripped or stripped.startswith("#"):
             continue
 
-        indent = len(line) - len(line.lstrip(" \t"))
+        if in_engines and _is_yaml_doc_boundary(line):
+            break
+
+        indent = _expand_indent(line)
 
         if not in_engines:
-            m = re.match(r"^engines\s*:(?:[ \t]*(?:#[^\r\n]*)?)?$", line)
+            m = re.match(r"^engines[ \t]*:(?:[ \t]+&[A-Za-z0-9_-]+)?(?:[ \t]*(?:#[^\r\n]*)?)?$", line)
             if m:
                 in_engines = True
                 engines_indent = 0
             continue
 
         # If indent is <= engines_indent and not a list item, engines section ended
-        if engines_indent is not None and indent <= engines_indent and not line.lstrip().startswith("-"):
+        if engines_indent is not None and indent <= engines_indent and not line.lstrip(" \t").startswith("-"):
             break
 
-        # Check for start of a new list item at the engines list level only (ignore nested lists)
-        item_m = re.match(r"^([ \t]*)-[ \t]*(.*)$", line)
-        if item_m and (item_indent is None or len(item_m.group(1)) == item_indent):
+        # Check for start of a new list item at the engines list level only (require whitespace or EOL after '-')
+        item_m = re.match(r"^([ \t]*)-(?:[ \t]+(.*)|[ \t]*)$", line)
+        if item_m and (item_indent is None or _expand_indent(item_m.group(1)) == item_indent):
             if current_item is not None and "name" in current_item:
                 if "engine" not in current_item:
                     current_item["engine"] = current_item["name"]
                 engines.append(current_item)
             current_item = {}
-            item_indent = len(item_m.group(1))
+            item_indent = _expand_indent(item_m.group(1))
             prop_indent = None
-            rest = item_m.group(2).strip()
-            if rest:
-                kv_m = re.match(r"^([a-zA-Z0-9_-]+)\s*:\s*(.*)$", rest)
+            rest = (item_m.group(2) or "").strip()
+            rest_clean = _strip_yaml_comment(rest).strip()
+            if rest_clean.startswith("{") and rest_clean.endswith("}"):
+                inner = rest_clean[1:-1]
+                for part in inner.split(","):
+                    kv_m = re.match(r"^[ \t]*([a-zA-Z0-9_-]+)[ \t]*:[ \t]*(.*)$", part)
+                    if kv_m:
+                        k = kv_m.group(1)
+                        raw_v = _strip_yaml_comment(kv_m.group(2))
+                        current_item[k] = _parse_yaml_scalar(raw_v) if k in ("inactive", "engine") else _unquote(raw_v)
+            elif rest:
+                kv_m = re.match(r"^([a-zA-Z0-9_-]+)[ \t]*:[ \t]*(.*)$", rest)
                 if kv_m:
                     k = kv_m.group(1)
-                    v = _unquote(_strip_yaml_comment(kv_m.group(2)))
-                    if k == "inactive":
-                        current_item[k] = v.lower() in ("true", "yes", "on", "1")
+                    raw_v = _strip_yaml_comment(kv_m.group(2))
+                    if k in ("inactive", "engine"):
+                        current_item[k] = _parse_yaml_scalar(raw_v)
                     else:
-                        current_item[k] = v
+                        current_item[k] = _unquote(raw_v)
             continue
 
         if current_item is not None and item_indent is not None and indent > item_indent:
             # Ignore nested list items inside engine properties (e.g. categories: - web)
-            if line.lstrip().startswith("-"):
+            if line.lstrip(" \t").startswith("-"):
                 continue
             if prop_indent is None:
                 prop_indent = indent
             elif indent > prop_indent:
                 # Ignore nested sub-mapping keys so they cannot overwrite top-level name/inactive
                 continue
-            kv_m = re.match(r"^[ \t]*([a-zA-Z0-9_-]+)\s*:\s*(.*)$", line)
+            kv_m = re.match(r"^[ \t]*([a-zA-Z0-9_-]+)[ \t]*:[ \t]*(.*)$", line)
             if kv_m:
                 k = kv_m.group(1)
-                v = _unquote(_strip_yaml_comment(kv_m.group(2)))
-                if k == "inactive":
-                    current_item[k] = v.lower() in ("true", "yes", "on", "1")
+                raw_v = _strip_yaml_comment(kv_m.group(2))
+                if k in ("inactive", "engine"):
+                    current_item[k] = _parse_yaml_scalar(raw_v)
                 else:
-                    current_item[k] = v
+                    current_item[k] = _unquote(raw_v)
 
     if current_item is not None and "name" in current_item:
         if "engine" not in current_item:
@@ -224,6 +346,19 @@ def extract_engines(yaml_content):
     return parse_engines_fallback(yaml_content)
 
 
+def _parse_entry_name(raw_name: str) -> object:
+    parsed_name = None
+    if yaml is not None:
+        try:
+            parsed_name = yaml.safe_load(raw_name.strip())
+        except yaml.YAMLError, ValueError, TypeError, AttributeError:
+            pass
+    if parsed_name is None:
+        raw_uncommented = _strip_yaml_comment(raw_name)
+        parsed_name = _unquote(raw_uncommented)
+    return parsed_name
+
+
 def disable_engine_in_text(yaml_content, engine_name):
     """Mark an engine as inactive without changing its user preference state.
 
@@ -239,7 +374,10 @@ def disable_engine_in_text(yaml_content, engine_name):
     engines_start_idx: int | None = None
     engines_indent = 0
     for idx, line in enumerate(lines):
-        eng_match = re.match(r"^engines\s*:(?:[ \t]*(?:#[^\r\n]*)?)?(?:\r?\n)?$", line)
+        eng_match = re.match(
+            r"^engines[ \t]*:(?:[ \t]+&[A-Za-z0-9_-]+)?(?:[ \t]*(?:#[^\r\n]*)?)?(?:\r?\n)?$",
+            line,
+        )
         if eng_match:
             engines_start_idx = idx + 1
             engines_indent = 0
@@ -253,114 +391,157 @@ def disable_engine_in_text(yaml_content, engine_name):
         cand_stripped = cand.strip()
         if not cand_stripped or cand_stripped.startswith("#"):
             continue
-        cand_indent = len(cand) - len(cand.lstrip(" \t"))
-        if cand_indent < engines_indent or (cand_indent == engines_indent and not cand.lstrip(" \t").startswith("-")):
+        if _is_yaml_doc_boundary(cand):
+            section_end = idx
+            break
+        cand_col = _expand_indent(cand)
+        if cand_col < engines_indent or (cand_col == engines_indent and not cand.lstrip(" \t").startswith("-")):
             section_end = idx
             break
 
-    item_pattern = re.compile(
-        r"^(?P<indent>[ \t]*)-[ \t]*(?:name:\s*(?P<name>[^\r\n]*)|(?P<other>[^\r\n]*))(?:\r?\n)?$"
-    )
-    root_item_indent: int | None = None
+    item_pattern = re.compile(r"^(?P<indent>[ \t]*)-(?:[ \t]+(?P<rest>[^\r\n]*)|[ \t]*)(?:\r?\n)?$")
+    inline_name_pattern = re.compile(r"^name[ \t]*:[ \t]*(?P<name>[^\r\n]*)$")
+    root_item_col: int | None = None
+    out_parts: list[str] = list(lines[:engines_start_idx])
+    modified = False
 
-    for start in range(engines_start_idx, section_end):
+    start = engines_start_idx
+    while start < section_end:
         line = lines[start]
         item_match = item_pattern.match(line)
         if not item_match:
+            out_parts.append(line)
+            start += 1
             continue
 
         item_indent = item_match.group("indent")
-        if root_item_indent is None:
-            root_item_indent = len(item_indent)
-        elif len(item_indent) > root_item_indent:
+        item_col = _expand_indent(item_indent)
+        if root_item_col is None:
+            root_item_col = item_col
+        elif item_col > root_item_col:
             # Skip nested sequence items (e.g., categories: - web)
+            out_parts.append(line)
+            start += 1
             continue
+
         end = start + 1
         while end < section_end:
             candidate = lines[end]
-            if re.match(rf"^{re.escape(item_indent)}-\s+", candidate):
+            cand_item = item_pattern.match(candidate)
+            if cand_item and _expand_indent(cand_item.group("indent")) == item_col:
                 break
-            if candidate.strip() and not candidate.lstrip().startswith("#"):
-                candidate_indent = candidate[: len(candidate) - len(candidate.lstrip(" \t"))]
-                if len(candidate_indent) <= len(item_indent):
-                    break
+            if (
+                candidate.strip()
+                and not candidate.lstrip(" \t").startswith("#")
+                and _expand_indent(candidate) <= item_col
+            ):
+                break
             end += 1
 
         block = "".join(lines[start:end])
         block_lines = block.splitlines(keepends=True)
         child_indent = None
+        child_indent_col = None
         for child_line in block_lines[1:]:
-            if child_line.strip() and not child_line.lstrip().startswith("#"):
-                child_indent = child_line[: len(child_line) - len(child_line.lstrip(" \t"))]
-                if len(child_indent) > len(item_indent):
+            if child_line.strip() and not child_line.lstrip(" \t").startswith("#"):
+                ws = child_line[: len(child_line) - len(child_line.lstrip(" \t"))]
+                ws_col = _expand_indent(ws)
+                if ws_col > item_col:
+                    child_indent = ws
+                    child_indent_col = ws_col
                     break
-        if child_indent is None or len(child_indent) <= len(item_indent):
+        if child_indent is None or child_indent_col is None:
             child_indent = item_indent + "  "
+            child_indent_col = item_col + 2
 
-        raw_name = item_match.group("name")
-        if raw_name is None:
-            # Look for a direct-child `name:` within this list item block
-            name_m = re.search(rf"(?m)^{re.escape(child_indent)}name:\s*([^\r\n]*)", block)
-            if name_m:
-                raw_name = name_m.group(1).strip()
+        rest = item_match.group("rest") or ""
+        rest_stripped = rest.lstrip(" \t")
 
-        if not raw_name:
+        # Flow-style mapping entry (e.g., `- {name: foo, engine: foo}`): warn cleanly instead of corrupting
+        if rest_stripped.startswith("{"):
+            flow_matched = False
+            if yaml is not None:
+                try:
+                    flow_obj = yaml.safe_load(_strip_yaml_comment(rest_stripped))
+                    flow_matched = isinstance(flow_obj, dict) and flow_obj.get("name") == engine_name
+                except yaml.YAMLError, ValueError, TypeError, AttributeError:
+                    flow_matched = False
+            else:
+                flow_name_m = re.search(r"(?:^|[{,])[ \t]*name[ \t]*:[ \t]*([^,}#]+)", rest_stripped)
+                if flow_name_m:
+                    flow_matched = _unquote(_strip_yaml_comment(flow_name_m.group(1))) == engine_name
+            if flow_matched:
+                print(
+                    f"Warning: flow-style engine entry '{engine_name}' cannot be modified automatically; leaving unchanged.",
+                    file=sys.stderr,
+                )
+            out_parts.append(block)
+            start = end
             continue
 
-        parsed_name = None
-        if yaml is not None:
-            try:
-                parsed_name = yaml.safe_load(raw_name.strip())
-            except yaml.YAMLError, ValueError, TypeError, AttributeError:
-                pass
-        if parsed_name is None:
-            raw_uncommented = _strip_yaml_comment(raw_name)
-            parsed_name = _unquote(raw_uncommented)
-        if parsed_name != engine_name:
+        raw_name = None
+        inline_name_m = inline_name_pattern.match(rest_stripped)
+        if inline_name_m:
+            raw_name = inline_name_m.group("name")
+        else:
+            # Look for a direct-child `name:` within this list item block using column width
+            for bl in block_lines[1:]:
+                nm = re.match(r"^(?P<cindent>[ \t]*)name[ \t]*:[ \t]*(?P<val>[^\r\n]*)", bl)
+                if nm and _expand_indent(nm.group("cindent")) == child_indent_col:
+                    raw_name = nm.group("val").strip()
+                    break
+
+        if not raw_name or not raw_name.strip():
+            out_parts.append(block)
+            start = end
             continue
 
-        inactive_match = re.search(rf"(?m)^{re.escape(child_indent)}inactive:[ \t]*([^\r\n]*)", block)
+        if _parse_entry_name(raw_name) != engine_name:
+            out_parts.append(block)
+            start = end
+            continue
+
+        inactive_line_idx: int | None = None
+        inactive_match: re.Match[str] | None = None
+        for b_idx, bl in enumerate(block_lines[1:], start=1):
+            im = re.match(r"^(?P<cindent>[ \t]*)inactive[ \t]*:[ \t]*(?P<val>[^\r\n]*)(?P<nl>\r?\n)?$", bl)
+            if im and _expand_indent(im.group("cindent")) == child_indent_col:
+                inactive_line_idx = b_idx
+                inactive_match = im
+                break
+
         inline_inactive_match = (
-            re.match(rf"^({re.escape(item_indent)}-[ \t]*)inactive:[ \t]*([^\r\n]*)", block)
+            re.match(r"^(?P<prefix>[ \t]*-[ \t]+)inactive[ \t]*:[ \t]*(?P<val>[^\r\n]*)(?P<nl>\r?\n)?$", block_lines[0])
             if inactive_match is None
             else None
         )
-        if inactive_match:
-            val, comment = _split_yaml_comment(inactive_match.group(1))
-            if val.lower() in ("true", "yes", "on", "1"):
-                return yaml_content
-            line_end = (
-                "\r\n"
-                if block[inactive_match.end() :].startswith("\r\n")
-                else "\n"
-                if block[inactive_match.end() :].startswith("\n")
-                else ""
-            )
+
+        if inactive_match is not None and inactive_line_idx is not None:
+            val, comment = _split_yaml_comment(inactive_match.group("val"))
+            if _is_inactive_raw_token(val):
+                out_parts.append(block)
+                start = end
+                continue
+            line_end = inactive_match.group("nl") or ""
             suffix = f"  {comment}" if comment else ""
-            replacement = f"{child_indent}inactive: true{suffix}{line_end}"
-            new_block = block[: inactive_match.start()] + replacement + block[inactive_match.end() + len(line_end) :]
-        elif inline_inactive_match:
-            val, comment = _split_yaml_comment(inline_inactive_match.group(2))
-            if val.lower() in ("true", "yes", "on", "1"):
-                return yaml_content
-            line_end = (
-                "\r\n"
-                if block[inline_inactive_match.end() :].startswith("\r\n")
-                else "\n"
-                if block[inline_inactive_match.end() :].startswith("\n")
-                else ""
-            )
+            block_lines[inactive_line_idx] = f"{inactive_match.group('cindent')}inactive: true{suffix}{line_end}"
+            new_block = "".join(block_lines)
+        elif inline_inactive_match is not None:
+            val, comment = _split_yaml_comment(inline_inactive_match.group("val"))
+            if _is_inactive_raw_token(val):
+                out_parts.append(block)
+                start = end
+                continue
+            line_end = inline_inactive_match.group("nl") or ""
             suffix = f"  {comment}" if comment else ""
-            replacement = f"{inline_inactive_match.group(1)}inactive: true{suffix}{line_end}"
-            new_block = (
-                block[: inline_inactive_match.start()]
-                + replacement
-                + block[inline_inactive_match.end() + len(line_end) :]
-            )
+            block_lines[0] = f"{inline_inactive_match.group('prefix')}inactive: true{suffix}{line_end}"
+            new_block = "".join(block_lines)
         else:
             nl = "\r\n" if "\r\n" in block else "\n"
             insert_at = len(block_lines)
-            while insert_at > 0 and not block_lines[insert_at - 1].strip():
+            while insert_at > 1 and (
+                not block_lines[insert_at - 1].strip() or block_lines[insert_at - 1].lstrip(" \t").startswith("#")
+            ):
                 insert_at -= 1
             prefix = "".join(block_lines[:insert_at])
             suffix = "".join(block_lines[insert_at:])
@@ -368,9 +549,14 @@ def disable_engine_in_text(yaml_content, engine_name):
                 prefix += nl
             new_block = prefix + f"{child_indent}inactive: true{nl}" + suffix
 
-        return "".join(lines[:start]) + new_block + "".join(lines[end:])
+        out_parts.append(new_block)
+        modified = True
+        start = end
 
-    return yaml_content
+    if not modified:
+        return yaml_content
+    out_parts.extend(lines[section_end:])
+    return "".join(out_parts)
 
 
 def process_file(settings_path, engines_dir):
@@ -387,50 +573,73 @@ def process_file(settings_path, engines_dir):
     if not os.path.exists(engines_dir):
         raise FileNotFoundError(f"Engines directory not found: {engines_dir}")
 
-    # newline="" keeps the file's original line endings (the rewrite preserves
-    # them per engine block, and the docstring promises formatting retention).
-    with open(settings_path, "r", encoding="utf-8", newline="") as f:
-        raw_content = f.read()
-    has_bom = raw_content.startswith("\ufeff")
-    yaml_content = raw_content[1:] if has_bom else raw_content
+    with _file_lock(settings_path):
+        if not os.path.exists(settings_path):
+            return False
 
-    engines = extract_engines(yaml_content)
-    if not engines:
+        # newline="" keeps the file's original line endings (the rewrite preserves
+        # them per engine block, and the docstring promises formatting retention).
+        try:
+            with open(settings_path, "r", encoding="utf-8", newline="") as f:
+                raw_content = f.read()
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Invalid UTF-8 encoding in {settings_path}: {exc}") from exc
+
+        has_bom = raw_content.startswith("\ufeff")
+        yaml_content = raw_content[1:] if has_bom else raw_content
+
+        engines = extract_engines(yaml_content)
+        if not engines:
+            return False
+
+        missing_engines = []
+        seen_names: set[str] = set()
+        for engine_entry in engines:
+            if not isinstance(engine_entry, dict):
+                continue
+            name = engine_entry.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            if "engine" in engine_entry and engine_entry["engine"] is None:
+                print(
+                    f"Warning: engine entry '{name}' has explicit null 'engine:' value; skipping.",
+                    file=sys.stderr,
+                )
+                continue
+            engine_mod = engine_entry.get("engine", name)
+
+            # Skip template or complex dynamic engines
+            if isinstance(engine_mod, str) and re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", engine_mod):
+                parts = engine_mod.split(".")
+                mod_file = os.path.join(engines_dir, *parts) + ".py"
+                pkg_init = os.path.join(engines_dir, *parts, "__init__.py")
+                if (
+                    not os.path.exists(mod_file)
+                    and not os.path.exists(pkg_init)
+                    and not _is_inactive_value(engine_entry.get("inactive"))
+                    and name not in seen_names
+                ):
+                    seen_names.add(name)
+                    missing_engines.append((name, engine_mod))
+
+        if not missing_engines:
+            return False
+
+        modified_content = yaml_content
+        for name, engine_mod in missing_engines:
+            updated = disable_engine_in_text(modified_content, name)
+            if updated != modified_content:
+                print(f"Engine module missing: {engine_mod} (name: {name}) - marked inactive in settings.yml")
+                modified_content = updated
+
+        if modified_content != yaml_content:
+            # Write back updated content while preserving all formatting, comments and BOM
+            out_content = ("\ufeff" if has_bom else "") + modified_content
+            _atomic_write(settings_path, out_content, encoding="utf-8", newline="")
+            print(f"settings.yml updated successfully (comments preserved): {settings_path}")
+            return True
+
         return False
-
-    missing_engines = []
-    for engine_entry in engines:
-        if not isinstance(engine_entry, dict):
-            continue
-        name = engine_entry.get("name")
-        if not isinstance(name, str) or not name:
-            continue
-        engine_mod = engine_entry.get("engine", name)
-
-        # Skip template or complex dynamic engines
-        if isinstance(engine_mod, str) and re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", engine_mod):
-            parts = engine_mod.split(".")
-            mod_file = os.path.join(engines_dir, *parts) + ".py"
-            pkg_init = os.path.join(engines_dir, *parts, "__init__.py")
-            if not os.path.exists(mod_file) and not os.path.exists(pkg_init) and not engine_entry.get("inactive"):
-                missing_engines.append((name, engine_mod))
-
-    if not missing_engines:
-        return False
-
-    modified_content = yaml_content
-    for name, engine_mod in missing_engines:
-        print(f"Engine module missing: {engine_mod} (name: {name}) - marking inactive in settings.yml")
-        modified_content = disable_engine_in_text(modified_content, name)
-
-    if modified_content != yaml_content:
-        # Write back updated content while preserving all formatting, comments and BOM
-        out_content = ("\ufeff" if has_bom else "") + modified_content
-        _atomic_write(settings_path, out_content, encoding="utf-8", newline="")
-        print(f"settings.yml updated successfully (comments preserved): {settings_path}")
-        return True
-
-    return False
 
 
 def main():
@@ -449,7 +658,11 @@ def main():
         print(f"engines directory not found at: {engines_dir}")
         sys.exit(1)
 
-    changed = process_file(settings_path, engines_dir)
+    try:
+        changed = process_file(settings_path, engines_dir)
+    except (ValueError, TimeoutError, OSError) as exc:
+        print(f"Error processing {settings_path}: {exc}", file=sys.stderr)
+        sys.exit(1)
     if not changed:
         print("No missing engines detected.")
     sys.exit(0)

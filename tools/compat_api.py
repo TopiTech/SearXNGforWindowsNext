@@ -16,19 +16,22 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from callable_compat import call_with_supported_kwargs, run_daemon_tasks
+from callable_compat import run_daemon_tasks
 from content_extractor import extract_html_title, markdown_to_plain_text
 from crawler import crawl_site, find_similar, map_site
 from llm_layer import OptionalLLMLayer
 from passage_chunker import HeadingPassageChunker, SecurityScanner
 from query_pipeline import QueryProcessor
 from retrieval_cache import RetrievalCache
-from retrieval_models import RetrievalResponse
+from retrieval_models import RetrievalResponse, sanitize_error_text
 from retrieval_service import RetrievalService
 from searxng_client import get_configured_api_keys, verify_api_key
 from semantic_rerank import get_shared_semantic_reranker
 from telemetry import get_telemetry
 from url_normalizer import is_safe_retrieval_url, normalize_domain_list, split_url_argument
+
+_MAX_BATCH_URLS = 100
+_MAX_URLS_PER_REQUEST = 20
 
 _TAVILY_TIME_MAP: dict[str, str] = {
     "d": "day",
@@ -46,6 +49,55 @@ _TAVILY_TIME_MAP: dict[str, str] = {
 _VALID_LIVECRAWL: frozenset[str] = frozenset({"always", "preferred", "fallback", "never"})
 
 
+def _coerce_str(val: Any) -> str:
+    """Coerce an untrusted API field (including repeated form lists) to a single stripped string."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+        return ""
+    return str(val).strip()
+
+
+def _split_outside_braces(val: str) -> list[str]:
+    """Split comma-separated items without breaking regex quantifiers like ``{1,3}``."""
+    parts: list[str] = []
+    buf: list[str] = []
+    brace_depth = 0
+    escaped = False
+    for ch in val:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "{":
+            brace_depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+            buf.append(ch)
+        elif ch == "," and brace_depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def _normalize_livecrawl(value: Any) -> str:
     """Clamp a client-supplied livecrawl value to the supported set.
 
@@ -53,8 +105,17 @@ def _normalize_livecrawl(value: Any) -> str:
     mapping them explicitly keeps that behaviour while preventing unbounded
     metric label cardinality (memory growth) from arbitrary request strings.
     """
-    val = str(value or "preferred").strip().lower()
+    val = (_coerce_str(value) or "preferred").lower()
     return val if val in _VALID_LIVECRAWL else "preferred"
+
+
+def _is_blocked_error(res: dict[str, Any]) -> bool:
+    """Determine if a crawler/map response represents an SSRF/blocked rejection."""
+    err_code = str(res.get("error_code") or "").strip().lower()
+    if err_code:
+        return err_code == "blocked"
+    err = res.get("error")
+    return bool(err and "SSRF" in str(err))
 
 
 # Re-export get_configured_api_keys / verify_api_key from stdlib-only searxng_client
@@ -67,7 +128,7 @@ def _validate_str_list(val: Any, field_name: str) -> tuple[list[str] | None, str
     if val is None:
         return None, None
     if isinstance(val, str):
-        items = [part.strip() for part in val.split(",") if part.strip()]
+        items = _split_outside_braces(val)
         return items or None, None
     if isinstance(val, (list, tuple)):
         if any(not isinstance(x, str) for x in val):
@@ -164,7 +225,7 @@ def handle_tavily_search(
     """Handle Tavily ``POST /tavily/search`` requests."""
     t0 = time.perf_counter()
     req_id = uuid.uuid4().hex
-    query = str(payload.get("query") or payload.get("q") or "").strip()
+    query = _coerce_str(_first_not_none(payload.get("query"), payload.get("q")))
     if not query:
         return {"error": "Missing required field 'query'", "results": [], "request_id": req_id}, 400
 
@@ -172,7 +233,7 @@ def handle_tavily_search(
     processed = QueryProcessor.parse_and_normalize(query)
     inferred = QueryProcessor.infer_auto_parameters(processed) if auto_params else {}
 
-    raw_depth = str(payload.get("search_depth") or inferred.get("search_depth") or "basic").strip().lower()
+    raw_depth = (_coerce_str(payload.get("search_depth")) or inferred.get("search_depth") or "basic").lower()
     depth_to_mode = {
         "ultra-fast": "fast",
         "fast": "fast",
@@ -183,27 +244,35 @@ def handle_tavily_search(
     }
     mode = depth_to_mode.get(raw_depth, "balanced")
 
-    topic = str(payload.get("topic") or inferred.get("topic") or "general").strip().lower()
+    topic = (_coerce_str(payload.get("topic")) or inferred.get("topic") or "general").lower()
     max_results = _coerce_int(payload.get("max_results"), 5, 1, 50)
     chunks_per_source = _coerce_int(payload.get("chunks_per_source"), 3, 1, 8)
     max_tokens = _coerce_int(payload.get("max_tokens"), 0, 0, 32000) or None
 
     raw_inc_ans = payload.get("include_answer")
-    ans_low = str(raw_inc_ans).strip().lower() if raw_inc_ans is not None else ""
-    want_answer = bool(raw_inc_ans) and ans_low not in ("false", "0", "no", "off")
+    ans_low = _coerce_str(raw_inc_ans).lower() if raw_inc_ans is not None and not isinstance(raw_inc_ans, bool) else ""
+    want_answer = (
+        raw_inc_ans
+        if isinstance(raw_inc_ans, bool)
+        else (bool(raw_inc_ans) and bool(ans_low) and ans_low not in ("false", "0", "no", "off"))
+    )
     ans_depth = "advanced" if ans_low == "advanced" else "basic"
 
     raw_inc_raw = payload.get("include_raw_content")
-    raw_low = str(raw_inc_raw).strip().lower() if raw_inc_raw is not None else ""
+    raw_low = _coerce_str(raw_inc_raw).lower() if raw_inc_raw is not None and not isinstance(raw_inc_raw, bool) else ""
     raw_fmt = "text" if raw_low == "text" else "markdown"
-    want_raw = bool(raw_inc_raw) and raw_low not in ("false", "0", "no", "off")
+    want_raw = (
+        raw_inc_raw
+        if isinstance(raw_inc_raw, bool)
+        else (bool(raw_inc_raw) and bool(raw_low) and raw_low not in ("false", "0", "no", "off"))
+    )
     want_images = _coerce_bool(payload.get("include_images"), False)
     want_favicon = _coerce_bool(payload.get("include_favicon"), False)
 
-    raw_tr = str(payload.get("time_range") or inferred.get("time_range") or "").strip().lower()
+    raw_tr = (_coerce_str(payload.get("time_range")) or inferred.get("time_range") or "").lower()
     time_range = _TAVILY_TIME_MAP.get(raw_tr, "")
-    start_date = payload.get("start_date")
-    end_date = payload.get("end_date")
+    start_date = _coerce_str(payload.get("start_date")) or None
+    end_date = _coerce_str(payload.get("end_date")) or None
     if not start_date and payload.get("days") is not None and not isinstance(payload.get("days"), bool):
         with contextlib.suppress(ValueError, TypeError, OverflowError):
             raw_days = float(payload["days"])
@@ -223,7 +292,7 @@ def handle_tavily_search(
     exc_doms, exc_err = _validate_domain_arg(payload.get("exclude_domains"), "exclude_domains")
     if exc_err:
         return {"error": exc_err, "results": [], "request_id": req_id}, 400
-    country = str(payload.get("country") or "").strip()
+    country = _coerce_str(payload.get("country"))
 
     svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
     resp: RetrievalResponse = svc.search(
@@ -235,8 +304,8 @@ def handle_tavily_search(
         exclude_domains=exc_doms or None,
         topic=topic,
         country=country,
-        start_date=str(start_date) if start_date else None,
-        end_date=str(end_date) if end_date else None,
+        start_date=start_date,
+        end_date=end_date,
         chunks_per_source=chunks_per_source,
         max_tokens=max_tokens,
         include_raw_content=want_raw,
@@ -261,7 +330,7 @@ def handle_tavily_search(
         }
         if r.published_at:
             row["published_date"] = r.published_at
-        if want_raw:
+        if want_raw and resp.include_raw_content:
             raw_body = r.raw_content or r.snippet
             row["raw_content"] = markdown_to_plain_text(raw_body) if raw_fmt == "text" else raw_body
         if want_favicon and r.favicon:
@@ -314,19 +383,26 @@ def handle_tavily_extract(
             "failed_results": [],
             "request_id": req_id,
         }, 400
+    if len(url_list) > _MAX_BATCH_URLS:
+        return {
+            "error": f"Too many URLs: maximum {_MAX_BATCH_URLS} URLs accepted per request",
+            "results": [],
+            "failed_results": [],
+            "request_id": req_id,
+        }, 400
 
-    overflow_urls = url_list[20:]
+    overflow_urls = url_list[_MAX_URLS_PER_REQUEST:]
     dedup_urls: list[str] = []
     seen_urls: set[str] = set()
-    for u in url_list[:20]:
+    for u in url_list[:_MAX_URLS_PER_REQUEST]:
         if u not in seen_urls:
             seen_urls.add(u)
             dedup_urls.append(u)
-    url_list_req = url_list[:20]
-    fmt = "text" if str(payload.get("format") or "markdown").strip().lower() == "text" else "markdown"
+    url_list_req = url_list[:_MAX_URLS_PER_REQUEST]
+    fmt = "text" if (_coerce_str(payload.get("format")) or "markdown").lower() == "text" else "markdown"
     want_images = _coerce_bool(payload.get("include_images"), False)
     want_favicon = _coerce_bool(payload.get("include_favicon"), False)
-    focus_q = str(payload.get("query") or "").strip()
+    focus_q = _coerce_str(payload.get("query"))
     chunks_per_source = _coerce_int(payload.get("chunks_per_source"), 3, 1, 8)
     max_length = _coerce_int(payload.get("max_length"), 25000, 500, 50000)
     cached_scraper = _build_cached_scraper(scrape_func, cache)
@@ -367,7 +443,8 @@ def handle_tavily_extract(
         err = res.get("error")
         content = str(res.get("content") or "").strip()
         if err or not content:
-            failed_results.append({"url": u, "error": str(err or "No extractable content")})
+            safe_err = sanitize_error_text(str(err)) if err else "No extractable content"
+            failed_results.append({"url": u, "error": safe_err})
             continue
 
         if fmt == "text":
@@ -412,7 +489,7 @@ def handle_tavily_crawl(
 ) -> tuple[dict[str, Any], int]:
     """Handle Tavily ``POST /tavily/crawl`` requests."""
     req_id = uuid.uuid4().hex
-    url = str(payload.get("url") or "").strip()
+    url = _coerce_str(payload.get("url"))
     if not url:
         return {"error": "Missing required field 'url'", "results": [], "request_id": req_id}, 400
 
@@ -430,11 +507,11 @@ def handle_tavily_crawl(
         return {"error": err_ed, "results": [], "request_id": req_id}, 400
 
     cached_scraper = _build_cached_scraper(scrape_func, cache)
-    fmt = "text" if str(payload.get("format") or "markdown").strip().lower() == "text" else "markdown"
+    fmt = "text" if (_coerce_str(payload.get("format")) or "markdown").lower() == "text" else "markdown"
     res = crawl_site(
         url,
         scrape_func=cached_scraper,
-        instructions=str(payload.get("instructions") or ""),
+        instructions=_coerce_str(payload.get("instructions")),
         max_depth=_coerce_int(payload.get("max_depth"), 1, 1, 3),
         max_breadth=_coerce_int(payload.get("max_breadth"), 15, 1, 50),
         limit=_coerce_int(payload.get("limit"), 10, 1, 30),
@@ -447,7 +524,9 @@ def handle_tavily_crawl(
         chunks_per_source=_coerce_int(payload.get("chunks_per_source"), 3, 1, 8),
     )
     res["request_id"] = req_id
-    status = 400 if res.get("error") and "SSRF" in str(res.get("error")) else 200
+    status = 400 if _is_blocked_error(res) else 200
+    if res.get("error"):
+        res["error"] = sanitize_error_text(str(res["error"]))
     get_telemetry().record_request(
         "/tavily/crawl", fmt, float(res.get("response_time") or 0.0) * 1000.0, error=status != 200
     )
@@ -462,7 +541,7 @@ def handle_tavily_map(
 ) -> tuple[dict[str, Any], int]:
     """Handle Tavily ``POST /tavily/map`` requests."""
     req_id = uuid.uuid4().hex
-    url = str(payload.get("url") or "").strip()
+    url = _coerce_str(payload.get("url"))
     if not url:
         return {"error": "Missing required field 'url'", "results": [], "request_id": req_id}, 400
 
@@ -483,7 +562,7 @@ def handle_tavily_map(
     res = map_site(
         url,
         scrape_func=cached_scraper,
-        instructions=str(payload.get("instructions") or ""),
+        instructions=_coerce_str(payload.get("instructions")),
         max_depth=_coerce_int(payload.get("max_depth"), 1, 1, 3),
         max_breadth=_coerce_int(payload.get("max_breadth"), 20, 1, 50),
         limit=_coerce_int(payload.get("limit"), 50, 1, 100),
@@ -495,7 +574,9 @@ def handle_tavily_map(
     )
     res.pop("_prefetched_pages", None)
     res["request_id"] = req_id
-    status = 400 if res.get("error") and "SSRF" in str(res.get("error")) else 200
+    status = 400 if _is_blocked_error(res) else 200
+    if res.get("error"):
+        res["error"] = sanitize_error_text(str(res["error"]))
     get_telemetry().record_request(
         "/tavily/map", "map", float(res.get("response_time") or 0.0) * 1000.0, error=status != 200
     )
@@ -543,8 +624,9 @@ def _format_exa_results(
             "publishedDate": r.published_at,
             "author": r.author or None,
         }
+        raw_body = r.raw_content if resp.include_raw_content else ""
         if want_text:
-            item["text"] = (r.raw_content or r.snippet)[:text_max_chars]
+            item["text"] = (raw_body or r.snippet)[:text_max_chars]
         if want_highlights:
             if r.evidence:
                 item["highlights"] = [ev.text for ev in r.evidence[:highlights_per_url]]
@@ -553,11 +635,12 @@ def _format_exa_results(
                 item["highlights"] = [r.snippet]
                 item["highlightScores"] = [round(r.score, 4)]
         if want_summary and llm is not None and "possible_prompt_injection" not in (r.security_flags or []):
-            sum_q = ""
-            if isinstance(contents_cfg, dict) and isinstance(contents_cfg.get("summary"), dict):
-                sum_q = str(contents_cfg["summary"].get("query") or query)
             sum_rem = max(0.0, sum_deadline - time.monotonic())
-            item["summary"] = llm.summarize_text(r.raw_content or r.snippet, query=sum_q or query, timeout=sum_rem)
+            if sum_rem > 0:
+                sum_q = ""
+                if isinstance(contents_cfg, dict) and isinstance(contents_cfg.get("summary"), dict):
+                    sum_q = _coerce_str(contents_cfg["summary"].get("query"))
+                item["summary"] = llm.summarize_text(raw_body or r.snippet, query=sum_q or query, timeout=sum_rem)
         if r.favicon:
             item["favicon"] = r.favicon
         if r.images:
@@ -578,12 +661,16 @@ def handle_exa_search(
     """Handle Exa ``POST /exa/search`` requests."""
     t0 = time.perf_counter()
     req_id = uuid.uuid4().hex
-    query = str(payload.get("query") or payload.get("q") or "").strip()
+    query = _coerce_str(_first_not_none(payload.get("query"), payload.get("q")))
     if not query:
         return {"error": "Missing required field 'query'", "results": [], "requestId": req_id}, 400
 
-    search_type = str(payload.get("type") or "auto").strip().lower()
+    search_type = (_coerce_str(payload.get("type")) or "auto").lower()
     contents_cfg = payload.get("contents")
+    wants_raw_content = contents_cfg is True or (
+        isinstance(contents_cfg, dict)
+        and any(v is True or isinstance(v, dict) for k, v in contents_cfg.items() if k in ("text", "summary"))
+    )
     wants_scrape = contents_cfg is True or (
         isinstance(contents_cfg, dict)
         and any(
@@ -618,10 +705,10 @@ def handle_exa_search(
     exc_text, err_et = _validate_str_list(payload.get("excludeText"), "excludeText")
     if err_et:
         return {"error": err_et, "results": [], "requestId": req_id}, 400
-    start_pub = payload.get("startPublishedDate") or payload.get("startCrawlDate")
-    end_pub = payload.get("endPublishedDate") or payload.get("endCrawlDate")
-    category = str(payload.get("category") or "").strip()
-    country = str(payload.get("country") or "").strip()
+    start_pub = _coerce_str(_first_not_none(payload.get("startPublishedDate"), payload.get("startCrawlDate"))) or None
+    end_pub = _coerce_str(_first_not_none(payload.get("endPublishedDate"), payload.get("endCrawlDate"))) or None
+    category = _coerce_str(payload.get("category"))
+    country = _coerce_str(payload.get("country"))
 
     livecrawl = "preferred"
     max_age_hours: float | None = None
@@ -645,11 +732,12 @@ def handle_exa_search(
         exclude_domains=exc_doms,
         category=category,
         country=country,
-        start_date=str(start_pub) if start_pub else None,
-        end_date=str(end_pub) if end_pub else None,
+        start_date=start_pub,
+        end_date=end_pub,
         include_text=inc_text,
         exclude_text=exc_text,
         chunks_per_source=chunks_per_source,
+        include_raw_content=wants_raw_content,
         include_images=True,
         include_favicon=True,
         livecrawl=livecrawl,
@@ -688,15 +776,22 @@ def handle_exa_contents(
 
     if not url_list:
         return {"error": "Missing required field 'urls' or 'ids'", "results": [], "requestId": req_id}, 400
+    if len(url_list) > _MAX_BATCH_URLS:
+        return {
+            "error": f"Too many URLs: maximum {_MAX_BATCH_URLS} URLs accepted per request",
+            "results": [],
+            "statuses": [],
+            "requestId": req_id,
+        }, 400
 
-    overflow_urls = url_list[20:]
+    overflow_urls = url_list[_MAX_URLS_PER_REQUEST:]
     dedup_urls: list[str] = []
     seen_urls: set[str] = set()
-    for u in url_list[:20]:
+    for u in url_list[:_MAX_URLS_PER_REQUEST]:
         if u not in seen_urls:
             seen_urls.add(u)
             dedup_urls.append(u)
-    url_list_req = url_list[:20]
+    url_list_req = url_list[:_MAX_URLS_PER_REQUEST]
     livecrawl = _normalize_livecrawl(payload.get("livecrawl"))
     max_age_h = _coerce_float(payload.get("maxAgeHours"), None, 0.0, 8760.0)
     max_age_sec = max_age_h * 3600.0 if max_age_h is not None else None
@@ -709,12 +804,12 @@ def handle_exa_contents(
 
     hl_cfg = payload.get("highlights")
     want_highlights = hl_cfg is True or isinstance(hl_cfg, dict)
-    hl_query = str(hl_cfg.get("query") or "") if isinstance(hl_cfg, dict) else ""
+    hl_query = _coerce_str(hl_cfg.get("query")) if isinstance(hl_cfg, dict) else ""
     hl_num = _coerce_int(hl_cfg.get("numSentences") if isinstance(hl_cfg, dict) else None, 3, 1, 8)
 
     sum_cfg = payload.get("summary")
     want_summary = sum_cfg is True or isinstance(sum_cfg, dict)
-    sum_query = str(sum_cfg.get("query") or "") if isinstance(sum_cfg, dict) else ""
+    sum_query = _coerce_str(sum_cfg.get("query")) if isinstance(sum_cfg, dict) else ""
 
     cached_scraper = _build_cached_scraper(scrape_func, cache)
     chunker = HeadingPassageChunker()
@@ -756,11 +851,12 @@ def handle_exa_contents(
         res = fetched.get(u, {"error": "Failed"})
         body = str(res.get("content") or "").strip()
         if res.get("error") or not body:
+            safe_err = sanitize_error_text(str(res["error"])) if res.get("error") else "empty"
             statuses.append(
                 {
                     "id": u,
                     "status": "error",
-                    "error": {"tag": "CRAWL_ERROR", "message": str(res.get("error") or "empty")},
+                    "error": {"tag": "CRAWL_ERROR", "message": safe_err},
                 }
             )
             continue
@@ -774,18 +870,32 @@ def handle_exa_contents(
         item: dict[str, Any] = {"id": u, "url": u, "title": title or u}
         if want_text:
             item["text"] = body[:text_max_chars]
+        hl_texts: list[str] = []
         if want_highlights:
             passages = chunker.extract_evidence(
                 body, query=hl_query or title or u, source_id="cnt", max_passages=hl_num
             )
-            item["highlights"] = [p.text for p in passages]
+            hl_texts = [p.text for p in passages]
+            item["highlights"] = hl_texts
             item["highlightScores"] = [round(p.score, 4) for p in passages]
-        sec_flags = SecurityScanner.scan_for_injection(body[: max(text_max_chars, 20000)])
+        sec_flags: list[str] = []
+        # Scan the entire body in overlapping windows so payloads past 20k chars are caught.
+        for off in range(0, len(body), 100_000):
+            for fl in SecurityScanner.scan_for_injection(body[off : off + 101_000]):
+                if fl not in sec_flags:
+                    sec_flags.append(fl)
+            if "possible_prompt_injection" in sec_flags:
+                break
+        if hl_texts and "possible_prompt_injection" not in sec_flags:
+            for fl in SecurityScanner.scan_for_injection("\n".join(hl_texts)):
+                if fl not in sec_flags:
+                    sec_flags.append(fl)
         if sec_flags:
             item["security_flags"] = sec_flags
         if want_summary and llm is not None and "possible_prompt_injection" not in sec_flags:
             sum_rem = max(0.0, sum_deadline - time.monotonic())
-            item["summary"] = llm.summarize_text(body, query=sum_query or hl_query, timeout=sum_rem)
+            if sum_rem > 0:
+                item["summary"] = llm.summarize_text(body, query=sum_query or hl_query, timeout=sum_rem)
         if res.get("favicon"):
             item["favicon"] = res["favicon"]
         results.append(item)
@@ -925,20 +1035,20 @@ def handle_research(
 ) -> tuple[dict[str, Any], int]:
     """Handle ``/api/research`` and ``/exa/research`` requests."""
     req_id = uuid.uuid4().hex
-    query = str(payload.get("query") or payload.get("q") or payload.get("instructions") or "").strip()
+    query = _coerce_str(_first_not_none(payload.get("query"), payload.get("q"), payload.get("instructions")))
     if not query:
         return {"error": "Missing required field 'query' or 'instructions'", "requestId": req_id}, 400
 
     max_rounds = _coerce_int(payload.get("max_rounds"), 2, 1, 3)
     max_results = _coerce_int(_first_not_none(payload.get("max_results"), payload.get("count")), 8, 1, 20)
-    mode = str(payload.get("mode") or "deep").strip().lower()
+    mode = (_coerce_str(payload.get("mode")) or "deep").lower()
     if mode not in ("fast", "balanced", "deep"):
         mode = "deep"
 
     def _csv(v: Any) -> str:
         if isinstance(v, (list, tuple)):
             return ",".join(x.strip() for x in v if isinstance(x, str) and x.strip())
-        return str(v or "").strip()
+        return _coerce_str(v)
 
     inc_doms, inc_err = _validate_domain_arg(
         _first_not_none(payload.get("include_domains"), payload.get("includeDomains"), payload.get("site")),
@@ -953,12 +1063,18 @@ def handle_research(
     if exc_err:
         return {"error": exc_err, "requestId": req_id}, 400
     categories = _csv(payload.get("categories"))
-    category = str(payload.get("category") or "").strip()
-    topic = str(payload.get("topic") or "").strip()
+    category = _coerce_str(payload.get("category"))
+    topic = _coerce_str(payload.get("topic"))
     engines = _csv(payload.get("engines"))
-    time_range = str(payload.get("time_range") or payload.get("timeRange") or "").strip().lower()
-    start_date = payload.get("start_date") or payload.get("startDate") or payload.get("startPublishedDate")
-    end_date = payload.get("end_date") or payload.get("endDate") or payload.get("endPublishedDate")
+    raw_tr = _coerce_str(_first_not_none(payload.get("time_range"), payload.get("timeRange"))).lower()
+    time_range = _TAVILY_TIME_MAP.get(raw_tr, "")
+    start_date = _coerce_str(
+        _first_not_none(payload.get("start_date"), payload.get("startDate"), payload.get("startPublishedDate"))
+    )
+    end_date = _coerce_str(
+        _first_not_none(payload.get("end_date"), payload.get("endDate"), payload.get("endPublishedDate"))
+    )
+    eff_timeout = _coerce_float(payload.get("timeout"), 25.0, 1.0, 120.0) or 25.0
 
     svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
     llm = OptionalLLMLayer()
@@ -968,6 +1084,7 @@ def handle_research(
         max_rounds=max_rounds,
         max_results=max_results,
         mode=mode,
+        timeout=eff_timeout,
         categories=categories,
         category=category,
         topic=topic,
@@ -975,15 +1092,13 @@ def handle_research(
         time_range=time_range,
         include_domains=inc_doms or None,
         exclude_domains=exc_doms or None,
-        start_date=str(start_date).strip() if start_date else None,
-        end_date=str(end_date).strip() if end_date else None,
+        start_date=start_date or None,
+        end_date=end_date or None,
     )
+    if res.get("error"):
+        res["error"] = sanitize_error_text(str(res["error"]))
     res["requestId"] = req_id
     has_err = bool(res.get("error") or not str(res.get("report") or "").strip())
     get_telemetry().record_request("/api/research", mode, float(res.get("elapsed_ms") or 0.0), error=has_err)
     status = 502 if (res.get("error") and not str(res.get("report") or "").strip()) else 200
     return res, status
-
-
-def call_compat_callable(fn: Callable[..., Any], **kwargs: Any) -> Any:
-    return call_with_supported_kwargs(fn, **kwargs)

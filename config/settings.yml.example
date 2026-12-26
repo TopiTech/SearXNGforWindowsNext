@@ -114,6 +114,7 @@ server:
   default_http_headers:
     X-Content-Type-Options: nosniff
     X-Download-Options: noopen
+    X-Frame-Options: DENY
     X-Robots-Tag: noindex, nofollow
     Referrer-Policy: no-referrer
 
@@ -292,7 +293,7 @@ engines:
     engine: brave
     network: brave
     shortcut: brnews
-    categories: news
+    categories: [news]
     brave_category: news
     disabled: false
 

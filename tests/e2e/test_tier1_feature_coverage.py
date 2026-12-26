@@ -34,11 +34,17 @@ class TestTier1SearchEndpoint(unittest.TestCase):
         cls.client = E2EClient()
 
     def test_search_html_default(self) -> None:
-        """Verify GET /search returns 200 HTML with query echoed in search form."""
-        resp = self.client.get("/search", params={"q": "test"})
+        """Verify GET /search redirects browser requests (302) to /?q=... and serves AI WebUI HTML."""
+        redir = self.client.get("/search", params={"q": "test"}, follow_redirects=False)
+        self.assertEqual(redir.status_code, 302)
+        loc = redir.header("location")
+        self.assertTrue(loc.startswith("/?"), f"Expected redirect to /?..., got {loc!r}")
+        self.assertIn("q=test", loc)
+
+        resp = self.client.get("/search", params={"q": "test"}, follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
         self.assertIn("text/html", resp.header("content-type"))
-        self.assertTrue(len(resp.text) > 0)
+        self.assertIn("SearXNG Next", resp.text)
 
     def test_search_json_format(self) -> None:
         """Verify GET /search?format=json returns 200 with standard SearXNG JSON structure."""
@@ -419,7 +425,8 @@ class TestTier1CLITools(unittest.TestCase):
                 "import importlib.util, os, sys; "
                 f"cfg = {tmpdir!r}; "
                 "ex = os.path.join(cfg, 'settings.yml.example'); "
-                "open(ex, 'w', encoding='utf-8').write('server:\\n  secret_key: \"ultrasecretkey\"\\n'); "
+                "f = open(ex, 'w', encoding='utf-8'); "
+                "f.write('server:\\n  secret_key: \"ultrasecretkey\"\\n'); f.close(); "
                 f"spec = importlib.util.spec_from_file_location('esk', {os.path.join(TOOLS_DIR, 'ensure-secret-key.py')!r}); "
                 "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
                 "mod.CONFIG_DIR = cfg; mod.SETTINGS_PATH = os.path.join(cfg, 'settings.yml'); "

@@ -12,12 +12,11 @@ Adversarial Stress Suites:
    - DOM Element ID Uniqueness
 2. Suite 2: WCAG 2.1 AA Color Contrast Oracle (F3.7):
    - Exact mathematical relative luminance computation
-   - Light theme --amber (#b45309) on white (#ffffff), base (#f8fafc), elevated (#f1f5f9)
-   - Contrast oracle against old amber (#d97706)
-   - Dark theme --amber (#f59e0b) on dark surfaces
-   - Light theme status colors audit (--emerald, --danger, --accent, --text-secondary)
+   - Live light theme --amber and accent text tokens parsed from styles.css / AI_WORKSPACE_HTML
+   - Contrast oracle against historical failing amber (#d97706)
+   - Live dark theme --amber and surfaces parsed from styles.css / AI_WORKSPACE_HTML
 3. Suite 3: Responsive 320px Grid Reflow Simulation & BVA (F3.8):
-   - Mathematical model of minmax(min(100%, 280px), 1fr)
+   - Mathematical model parsed from live .engines-grid CSS rule
    - Container width sweep [100px .. 1920px] including 320px viewport with padding
    - Overflow comparison against legacy minmax(310px, 1fr)
 4. Suite 4: JavaScript State Machine & Keyboard Navigation Simulation (F3.3, F3.4, F3.6):
@@ -419,48 +418,62 @@ class TestColorContrastOracle(unittest.TestCase):
         lighter, darker = max(l1, l2), min(l1, l2)
         return (lighter + 0.05) / (darker + 0.05)
 
+    def _extract_tokens_from_css(self, css: str, block_selector_re: str) -> dict[str, str]:
+        m = re.search(block_selector_re + r"\s*\{(.*?)\}", css, re.DOTALL)
+        self.assertIsNotNone(m, f"Theme block matching {block_selector_re!r} not found")
+        assert m is not None
+        return {
+            k: v.strip().lower() for k, v in re.findall(r"(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,8})\s*;", m.group(1))
+        }
+
+    def _styles_css(self) -> str:
+        styles_path = os.path.join(REPO_ROOT, "tools", "webui", "styles.css")
+        with open(styles_path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def _light_theme_tokens(self) -> dict[str, str]:
+        html_tokens = self._extract_tokens_from_css(webui_next.AI_WORKSPACE_HTML, r'\[data-theme=["\']light["\']\]')
+        css_tokens = self._extract_tokens_from_css(self._styles_css(), r'\[data-theme=["\']light["\']\]')
+        self.assertEqual(css_tokens["--amber"], html_tokens["--amber"])
+        return html_tokens
+
+    def _dark_theme_tokens(self) -> dict[str, str]:
+        html_tokens = self._extract_tokens_from_css(
+            webui_next.AI_WORKSPACE_HTML, r':root,\s*\[data-theme=["\']dark["\']\]'
+        )
+        css_tokens = self._extract_tokens_from_css(self._styles_css(), r':root,\s*\[data-theme=["\']dark["\']\]')
+        self.assertEqual(css_tokens["--amber"], html_tokens["--amber"])
+        return html_tokens
+
     def test_amber_luminance_and_contrast_ratio_oracle(self) -> None:
-        """Mathematically prove #b45309 meets WCAG AA (>= 4.5:1) while #d97706 fails."""
-        amber_new = "#b45309"
+        """Mathematically prove live light --amber meets WCAG AA (>= 4.5:1) while historical #d97706 fails."""
+        tokens = self._light_theme_tokens()
+        amber_live = tokens["--amber"]
         amber_old = "#d97706"
         white = "#ffffff"
 
-        l_new = self.relative_luminance(amber_new)
         l_white = self.relative_luminance(white)
-
-        cr_new = self.contrast_ratio(amber_new, white)
+        cr_live = self.contrast_ratio(amber_live, white)
         cr_old = self.contrast_ratio(amber_old, white)
 
-        # Oracle checks
         self.assertAlmostEqual(l_white, 1.0, places=5)
-        self.assertAlmostEqual(l_new, 0.159095, places=4)
-
-        # New amber: 5.02:1 >= 4.5:1
         self.assertGreaterEqual(
-            cr_new,
+            cr_live,
             4.5,
-            f"New amber {amber_new} contrast ratio {cr_new:.3f}:1 must meet WCAG AA (>= 4.5:1)",
+            f"Live light --amber {amber_live} contrast ratio {cr_live:.3f}:1 must meet WCAG AA (>= 4.5:1)",
         )
-        self.assertAlmostEqual(cr_new, 5.0216, places=2)
-
-        # Old amber: 3.19:1 < 4.5:1 (confirms defect)
+        # Old amber: 3.19:1 < 4.5:1 (confirms historical defect)
         self.assertLess(
             cr_old,
             4.5,
             f"Old amber {amber_old} had contrast {cr_old:.3f}:1 which failed WCAG AA",
         )
 
-    def _light_theme_tokens(self) -> dict[str, str]:
-        html = webui_next.AI_WORKSPACE_HTML
-        m = re.search(r'\[data-theme=["\']light["\']\]\s*\{(.*?)\}', html, re.DOTALL)
-        self.assertIsNotNone(m, "[data-theme='light'] block not found")
-        assert m is not None
-        return {k: v.strip().lower() for k, v in re.findall(r"(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})\s*;", m.group(1))}
-
     def test_amber_contrast_on_all_light_theme_backgrounds(self) -> None:
-        """Verify live light-theme --amber token achieves >= 4.5:1 across all live light surfaces."""
+        """Verify live light-theme --amber and accent text tokens achieve >= 4.5:1 on live light surfaces."""
         tokens = self._light_theme_tokens()
-        amber_new = tokens["--amber"]
+        amber_live = tokens["--amber"]
+        accent_text = tokens.get("--accent-text") or tokens["--accent-hover"]
         light_backgrounds = {
             "--bg-surface": tokens["--bg-surface"],
             "--bg-base": tokens["--bg-base"],
@@ -468,16 +481,23 @@ class TestColorContrastOracle(unittest.TestCase):
         }
 
         for var_name, bg_hex in light_backgrounds.items():
-            with self.subTest(bg=var_name):
-                cr = self.contrast_ratio(amber_new, bg_hex)
+            with self.subTest(token="--amber", bg=var_name):
+                cr = self.contrast_ratio(amber_live, bg_hex)
                 self.assertGreaterEqual(
                     cr,
                     4.5,
-                    f"Amber {amber_new} on {var_name} ({bg_hex}) contrast {cr:.3f}:1 is below 4.5:1",
+                    f"Amber {amber_live} on {var_name} ({bg_hex}) contrast {cr:.3f}:1 is below 4.5:1",
+                )
+            with self.subTest(token="accent_text", bg=var_name):
+                cr_acc = self.contrast_ratio(accent_text, bg_hex)
+                self.assertGreaterEqual(
+                    cr_acc,
+                    4.5,
+                    f"Accent text {accent_text} on {var_name} ({bg_hex}) contrast {cr_acc:.3f}:1 is below 4.5:1",
                 )
 
     def test_light_theme_css_contains_updated_amber_value(self) -> None:
-        """Verify webui_next.py CSS defines an AA-compliant light --amber token (e.g. #92400e)."""
+        """Verify live light --amber token meets WCAG AA on --bg-surface and tinted pill background."""
         tokens = self._light_theme_tokens()
         self.assertIn("--amber", tokens)
         amber_hex = tokens["--amber"]
@@ -494,17 +514,16 @@ class TestColorContrastOracle(unittest.TestCase):
         )
 
     def test_dark_theme_amber_and_semantic_colors_contrast(self) -> None:
-        """Audit dark theme --amber (#f59e0b) and other semantic colors."""
-        dark_amber = "#f59e0b"
-        dark_surface = "#111827"
-        dark_base = "#0b0f19"
+        """Audit live dark theme --amber token against live dark theme surface tokens."""
+        tokens = self._dark_theme_tokens()
+        dark_amber = tokens["--amber"]
+        dark_surface = tokens["--bg-surface"]
+        dark_base = tokens["--bg-base"]
+        dark_elevated = tokens["--bg-elevated"]
 
-        # Dark theme contrast: #f59e0b is light text on dark background
-        cr_dark_surface = self.contrast_ratio(dark_amber, dark_surface)
-        cr_dark_base = self.contrast_ratio(dark_amber, dark_base)
-
-        self.assertGreaterEqual(cr_dark_surface, 4.5, f"Dark amber on surface {cr_dark_surface:.2f}:1")
-        self.assertGreaterEqual(cr_dark_base, 4.5, f"Dark amber on base {cr_dark_base:.2f}:1")
+        self.assertGreaterEqual(self.contrast_ratio(dark_amber, dark_surface), 4.5)
+        self.assertGreaterEqual(self.contrast_ratio(dark_amber, dark_base), 4.5)
+        self.assertGreaterEqual(self.contrast_ratio(dark_amber, dark_elevated), 4.5)
 
 
 # =========================================================================
@@ -517,31 +536,35 @@ class TestResponsiveGridReflowStress(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.raw_html = webui_next.AI_WORKSPACE_HTML
 
-    def test_engines_grid_css_contains_minmax_clamp_rule(self) -> None:
-        """Verify .engines-grid specifies minmax(min(100%, 280px), 1fr)."""
-        grid_match = re.search(r"\.engines-grid\s*\{(.*?)\}", self.raw_html, re.DOTALL)
-        self.assertIsNotNone(grid_match, ".engines-grid CSS definition not found")
-        assert grid_match is not None
+    @classmethod
+    def _parse_engines_grid_min_px(cls, css_text: str) -> float:
+        grid_match = re.search(r"\.engines-grid\s*\{(.*?)\}", css_text, re.DOTALL)
+        if grid_match is None:
+            raise AssertionError(".engines-grid CSS definition not found")
         grid_css = grid_match.group(1)
+        track_match = re.search(r"minmax\(min\(100%,\s*(\d+(?:\.\d+)?)px\),\s*1fr\)", grid_css)
+        if track_match is None:
+            raise AssertionError(f".engines-grid missing clamped minmax track: {grid_css}")
+        return float(track_match.group(1))
 
-        self.assertIn("grid-template-columns:", grid_css)
-        self.assertIn("minmax(min(100%, 280px), 1fr)", grid_css)
+    def test_engines_grid_css_contains_minmax_clamp_rule(self) -> None:
+        """Verify live .engines-grid CSS in both styles.css and AI_WORKSPACE_HTML uses clamped minmax."""
+        styles_path = os.path.join(REPO_ROOT, "tools", "webui", "styles.css")
+        with open(styles_path, encoding="utf-8") as fh:
+            styles_css = fh.read()
+        html_track = self._parse_engines_grid_min_px(self.raw_html)
+        css_track = self._parse_engines_grid_min_px(styles_css)
+        self.assertEqual(css_track, html_track)
+        self.assertGreater(html_track, 0.0)
+        self.assertLessEqual(html_track, 320.0)
 
     @staticmethod
-    def simulate_grid_reflow(container_width: float, min_fixed_px: float = 280.0) -> dict[str, Any]:
+    def simulate_grid_reflow(container_width: float, min_fixed_px: float) -> dict[str, Any]:
         """Simulate CSS grid layout calculation for `repeat(auto-fill, minmax(min(100%, min_fixed_px), 1fr))`."""
-        # min(100%, min_fixed_px) evaluated in container coordinates
         min_track = min(container_width, min_fixed_px)
-
-        # Number of columns auto-filled: floor(container_width / min_track), bounded >= 1
         num_cols = max(1, math.floor(container_width / min_track)) if min_track > 0 else 1
-
-        # Each column expands to 1fr
         col_width = container_width / num_cols
-
-        # Overflow amount: positive if single column exceeds container_width
         overflow_px = max(0.0, min_track - container_width)
-
         return {
             "container_width": container_width,
             "min_track": min_track,
@@ -551,8 +574,8 @@ class TestResponsiveGridReflowStress(unittest.TestCase):
         }
 
     @staticmethod
-    def simulate_legacy_reflow(container_width: float, legacy_min_px: float = 310.0) -> dict[str, Any]:
-        """Simulate legacy CSS grid rule `repeat(auto-fill, minmax(310px, 1fr))`."""
+    def simulate_legacy_reflow(container_width: float, legacy_min_px: float) -> dict[str, Any]:
+        """Simulate legacy unclamped CSS grid rule `repeat(auto-fill, minmax(legacy_min_px, 1fr))`."""
         num_cols = max(1, math.floor(container_width / legacy_min_px))
         col_width = max(legacy_min_px, container_width / num_cols)
         overflow_px = max(0.0, legacy_min_px - container_width)
@@ -565,20 +588,17 @@ class TestResponsiveGridReflowStress(unittest.TestCase):
         }
 
     def test_reflow_sweep_zero_horizontal_overflow(self) -> None:
-        """Adversarial BVA sweep across screen widths [100px .. 1920px] proving zero overflow."""
+        """Adversarial BVA sweep across screen widths [100px .. 1920px] using live CSS track width."""
+        min_fixed_px = self._parse_engines_grid_min_px(self.raw_html)
         test_widths = [
             100.0,
             160.0,
             200.0,
             240.0,
-            270.0,
-            279.0,
-            280.0,
-            281.0,
-            290.0,
+            min_fixed_px - 1.0,
+            min_fixed_px,
+            min_fixed_px + 1.0,
             300.0,
-            309.0,
-            310.0,
             320.0,
             360.0,
             375.0,
@@ -595,7 +615,7 @@ class TestResponsiveGridReflowStress(unittest.TestCase):
 
         for w in test_widths:
             with self.subTest(viewport_width=w):
-                res = self.simulate_grid_reflow(w, min_fixed_px=280.0)
+                res = self.simulate_grid_reflow(w, min_fixed_px=min_fixed_px)
                 self.assertEqual(
                     res["overflow_px"],
                     0.0,
@@ -608,20 +628,19 @@ class TestResponsiveGridReflowStress(unittest.TestCase):
                 )
 
     def test_legacy_comparison_on_320px_with_padding(self) -> None:
-        """Empirically prove legacy minmax(310px, 1fr) overflows at 320px with padding while new rule does not."""
-        # 320px mobile viewport with 16px left + 16px right padding = 288px container width
-        padded_width = 320.0 - 32.0  # 288px
+        """Prove unclamped legacy track overflows at 320px viewport with 16px side padding while live rule fits."""
+        min_fixed_px = self._parse_engines_grid_min_px(self.raw_html)
+        padded_width = 320.0 - 32.0  # 16px left + 16px right padding
+        legacy_min_px = padded_width + 22.0  # Historical 310px unclamped rule
 
-        legacy_res = self.simulate_legacy_reflow(padded_width, legacy_min_px=310.0)
-        new_res = self.simulate_grid_reflow(padded_width, min_fixed_px=280.0)
+        legacy_res = self.simulate_legacy_reflow(padded_width, legacy_min_px=legacy_min_px)
+        new_res = self.simulate_grid_reflow(padded_width, min_fixed_px=min_fixed_px)
 
-        # Legacy overflows by 22px
-        self.assertEqual(legacy_res["overflow_px"], 22.0)
+        self.assertGreater(legacy_res["overflow_px"], 0.0)
         self.assertGreater(legacy_res["col_width"], padded_width)
 
-        # New rule fits perfectly with 0px overflow
         self.assertEqual(new_res["overflow_px"], 0.0)
-        self.assertAlmostEqual(new_res["col_width"], 288.0)
+        self.assertLessEqual(new_res["col_width"], padded_width)
 
 
 # =========================================================================
@@ -665,15 +684,23 @@ class TestJavaScriptStateSimulation(unittest.TestCase):
             self.assertEqual(t0[0], modes[active_idx])
 
     def test_js_keyboard_listeners_exist_for_all_tablists(self) -> None:
-        """Adversarial check: Verify keydown listeners with Arrow keys are attached in JS."""
+        """Adversarial check: Verify keydown listeners with Arrow keys are attached for all tablists."""
         html = self.raw_html
 
-        # Check navTabs keydown listener
+        # Check navTabs keydown listener (handles both pre- and post-Home/End tab navigation forms)
         self.assertIn("btn.addEventListener('keydown', function (e)", html)
-        self.assertIn("e.key === 'ArrowRight' || e.key === 'ArrowLeft'", html)
+        self.assertRegex(
+            html,
+            r"ArrowRight'\s*\|\|\s*e\.key\s*===\s*'ArrowLeft'|if\s*\(e\.key\s*===\s*'ArrowRight'\)\s*nextIdx\s*=\s*\(idx\s*\+\s*1\)\s*%\s*navTabs\.length",
+        )
+        self.assertIn("ArrowLeft", html)
 
         # Check ctxTabs keydown listener
         self.assertIn("tab.addEventListener('keydown', function (e)", html)
+        self.assertRegex(
+            html,
+            r"e\.key\s*===\s*'ArrowRight'\s*\?\s*1\s*:\s*ctxTabs\.length|if\s*\(e\.key\s*===\s*'ArrowRight'\)\s*nextIdx\s*=\s*\(idx\s*\+\s*1\)\s*%\s*ctxTabs\.length",
+        )
 
         # Check subtabBtns keydown listener
         self.assertIn("subtabBtns.forEach(function (btn, idx)", html)
@@ -814,16 +841,23 @@ class TestHarnessAndSecurityHardening(unittest.TestCase):
     """Verify scraper connection pooling hardening and test runner script fallbacks (F3.10, F3.11)."""
 
     def test_scraper_client_keepalive_disabled(self) -> None:
-        """Verify httpx.Limits in webui_next.py disables keepalive connection reuse."""
+        """Verify ALL httpx Limits(...) sites in webui_next.py disable keepalive connection reuse."""
         src_file = os.path.join(TOOLS_DIR, "webui_next.py")
         with open(src_file, encoding="utf-8") as f:
             src = f.read()
 
-        match = re.search(r"Limits\((.*?)\)", src)
-        self.assertIsNotNone(match, "httpx.Limits configuration not found")
-        assert match is not None
-        limits_code = match.group(1)
-        self.assertIn("max_keepalive_connections=0", limits_code)
+        matches = re.findall(r"Limits\(([^)]*)\)", src)
+        self.assertGreaterEqual(
+            len(matches),
+            2,
+            f"Expected at least 2 Limits(...) sites in webui_next.py, found {len(matches)}",
+        )
+        for idx, limits_code in enumerate(matches):
+            self.assertIn(
+                "max_keepalive_connections=0",
+                limits_code,
+                f"Limits(...) site #{idx + 1} missing max_keepalive_connections=0: {limits_code}",
+            )
 
     def test_run_tests_ps1_ruff_fallback(self) -> None:
         """Verify tools/run-tests.ps1 implements fallback check for repo-local ruff.exe."""

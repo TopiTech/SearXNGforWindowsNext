@@ -58,7 +58,7 @@ workspace/
 This project **stays synchronized with upstream SearXNG** while maintaining Windows compatibility and AI-first unification via **idempotent patches**. Patches are applied after every upstream sync and are safe to run multiple times.
 The `webapp_ai_webui` patch is elevated to `CRITICAL` severity to guarantee that any upstream modification that breaks UI unification halts the sync process immediately rather than silently reviving the legacy Jinja2 UI.
 
-### Patch Targets (34 Patch Specs in `tools/apply-patches.py`)
+### Patch Targets (37 Patch Specs in `tools/apply-patches.py`)
 
 | # | File | Patch Spec | Severity | Purpose |
 |---|------|------------|:---:|---------|
@@ -85,12 +85,20 @@ The `webapp_ai_webui` patch is elevated to `CRITICAL` severity to guarantee that
 | 21 | `search/processors/abstract.py` | `abstract_suspend` | OPTIONAL | Remove legacy global suspension cap, honoring `suspended_times` |
 | 22 | `searx/settings.yml` | `settings_yml_suspended_times` | OPTIONAL | Reduce engine suspended_times defaults for single-user instance |
 | 23 | `config/settings.yml` | `config_settings_yml_suspended_times` | OPTIONAL | Reduce engine suspended_times while preserving custom user overrides |
-| 24 | `preferences.py` | `preferences_validation` | CRITICAL | Safe category validation & graceful non-fatal `parse_dict` handling |
-| 25 | `webadapter.py` | `webadapter_categories` | CRITICAL | Safe categories lookup using `.get()` to prevent KeyError |
-| 26 | `webapp.py` | `webapp_preferences_validation` | CRITICAL | Tab categories in Preferences & safe pre_request validation handling |
-| 27 | `settings_loader.py` | `settings_loader_quotes` | CRITICAL | Quoted and whitespace-padded `SEARXNG_SETTINGS_PATH` handling |
-| 28 | `autocomplete.py` | `autocomplete_timeout` | CRITICAL | Autocomplete request timeout enforcement & exception resilience |
-| 29 | `config/settings.yml` | `config_settings_yml_json_lite_format` | FEATURE | Enable `json_lite` in an existing user `search.formats` |
+| 24 | `config/settings.yml` | `config_settings_yml_json_lite_format` | FEATURE | Enable `json_lite` in an existing user `search.formats` |
+| 25 | `preferences.py` | `preferences_validation` | CRITICAL | Safe category validation & graceful non-fatal `parse_dict` handling |
+| 26 | `webadapter.py` | `webadapter_categories` | CRITICAL | Safe categories lookup using `.get()` to prevent KeyError |
+| 27 | `webapp.py` | `webapp_preferences_validation` | CRITICAL | Tab categories in Preferences & safe pre_request validation handling |
+| 28 | `settings_loader.py` | `settings_loader_quotes` | CRITICAL | Quoted and whitespace-padded `SEARXNG_SETTINGS_PATH` handling |
+| 29 | `autocomplete.py` | `autocomplete_timeout` | CRITICAL | Autocomplete request timeout enforcement & exception resilience |
+| 30 | `limiter.py` | `limiter_windows_path` | OPTIONAL | Repo `config/limiter.toml` fallback on Windows |
+| 31 | `webapp.py` | `webapp_lightweight_runtime` | OPTIONAL | PEP 810 lazy imports & post-init `gc.freeze` |
+| 32 | `network/network.py` | `network_resilience` | FEATURE | 429/503 smart retry & impersonation rotation |
+| 33 | `engines/brave.py` | `brave_engine_http2` | OPTIONAL | HTTP/2 instead of HTTP/3 to avoid 405/429 |
+| 34 | `engines/mojeek.py` | `mojeek_engine_antimbot` | OPTIONAL | Logger import & fast-fail on IP-level 403 |
+| 35 | `engines/qwant.py` | `qwant_engine_datadome` | OPTIONAL | Clear invalid DataDome cookie & back off on 403 |
+| 36 | `search/__init__.py` | `search_query_attach` | OPTIONAL | Attach query to `ResultContainer` |
+| 37 | `results.py` | `results_relevance_boost` | OPTIONAL | Query-relevance score boost |
 
 ### Patch Execution Flow
 
@@ -125,11 +133,20 @@ sync-upstream.ps1
   │    ├─ Patch 21: abstract_suspend (search/processors/abstract.py) [OPTIONAL] ✓
   │    ├─ Patch 22: settings_yml_suspended_times (searx/settings.yml) [OPTIONAL] ✓
   │    ├─ Patch 23: config_settings_yml_suspended_times (config/settings.yml) [OPTIONAL] ✓
-  │    ├─ Patch 24: preferences_validation (preferences.py) [CRITICAL] ✓
-  │    ├─ Patch 25: webadapter_categories (webadapter.py) [CRITICAL] ✓
-  │    ├─ Patch 26: webapp_preferences_validation (webapp.py) [CRITICAL] ✓
-  │    ├─ Patch 27: settings_loader_quotes (settings_loader.py) [CRITICAL] ✓
-│    └─ Patch 28: autocomplete_timeout (autocomplete.py) [CRITICAL] ✓
+  │    ├─ Patch 24: config_settings_yml_json_lite_format (config/settings.yml) [FEATURE] ✓
+  │    ├─ Patch 25: preferences_validation (preferences.py) [CRITICAL] ✓
+  │    ├─ Patch 26: webadapter_categories (webadapter.py) [CRITICAL] ✓
+  │    ├─ Patch 27: webapp_preferences_validation (webapp.py) [CRITICAL] ✓
+  │    ├─ Patch 28: settings_loader_quotes (settings_loader.py) [CRITICAL] ✓
+  │    ├─ Patch 29: autocomplete_timeout (autocomplete.py) [CRITICAL] ✓
+  │    ├─ Patch 30: limiter_windows_path (limiter.py) [OPTIONAL] ✓
+  │    ├─ Patch 31: webapp_lightweight_runtime (webapp.py) [OPTIONAL] ✓
+  │    ├─ Patch 32: network_resilience (network/network.py) [FEATURE] ✓
+  │    ├─ Patch 33: brave_engine_http2 (engines/brave.py) [OPTIONAL] ✓
+  │    ├─ Patch 34: mojeek_engine_antimbot (engines/mojeek.py) [OPTIONAL] ✓
+  │    ├─ Patch 35: qwant_engine_datadome (engines/qwant.py) [OPTIONAL] ✓
+  │    ├─ Patch 36: search_query_attach (search/__init__.py) [OPTIONAL] ✓
+  │    └─ Patch 37: results_relevance_boost (results.py) [OPTIONAL] ✓
   └─ Post-Sync Verification (tools/test_patches.py)
        └─ Validates patch idempotency, SSRF boundaries, and WebUI/settings route integration
 ```

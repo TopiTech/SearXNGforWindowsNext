@@ -1,7 +1,8 @@
 param(
     [switch]$SkipInstall,
     [switch]$NoMutate,
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$RequireLint
 )
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
@@ -24,11 +25,17 @@ foreach ($envName in @(
     "SEARXNG_SETTINGS_PATH",
     "SEARXNG_RATE_LIMIT",
     "SEARXNG_PORT",
-    "SEARXNG_BASE_URL"
+    "SEARXNG_BASE_URL",
+    "SEARXNG_API_KEY",
+    "SEARXNG_API_KEYS",
+    "SEARXNG_BIND_ADDRESS"
 )) {
     $envItem = Get-Item -Path ("Env:" + $envName) -ErrorAction SilentlyContinue
     $savedEnv[$envName] = if ($null -ne $envItem) { $envItem.Value } else { $null }
 }
+Remove-Item -Path "Env:SEARXNG_API_KEY" -ErrorAction SilentlyContinue
+Remove-Item -Path "Env:SEARXNG_API_KEYS" -ErrorAction SilentlyContinue
+Remove-Item -Path "Env:SEARXNG_BIND_ADDRESS" -ErrorAction SilentlyContinue
 
 function Stop-PortListeners {
     param([int]$Port = 8888)
@@ -92,7 +99,14 @@ try {
             if (Test-Path "config\secret.key") {
                 $env:SEARXNG_SECRET = (Get-Content "config\secret.key" -Raw).Trim()
             } else {
-                $env:SEARXNG_SECRET = ("0" * 64)
+                $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+                try {
+                    $secretBytes = New-Object byte[] 32
+                    $rng.GetBytes($secretBytes)
+                    $env:SEARXNG_SECRET = ([System.BitConverter]::ToString($secretBytes) -replace "-", "").ToLowerInvariant()
+                } finally {
+                    $rng.Dispose()
+                }
             }
         }
         $tempCacheDb = Join-Path ([System.IO.Path]::GetTempPath()) ("sxng_run_tests_" + $PID + ".db")
@@ -175,7 +189,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Benchmark evaluation (fast) failed with exit code $LASTEXITCODE"
     }
-    & ".\python\python.exe" "tests\evaluation\run_benchmark.py" "--suite" "all" "--mode" "balanced" "--min-ndcg" "0.90" "--min-answerability" "0.90" "--eval-mcp-routing"
+    & ".\python\python.exe" "tests\evaluation\run_benchmark.py" "--suite" "all" "--mode" "balanced" "--min-ndcg" "0.90" "--min-answerability" "0.90" "--eval-mcp-routing" "--min-mcp-accuracy" "1.0"
     if ($LASTEXITCODE -ne 0) {
         throw "Benchmark evaluation (balanced) failed with exit code $LASTEXITCODE"
     }
@@ -207,6 +221,9 @@ try {
         }
     }
     else {
+        if ($RequireLint -or ($env:CI -eq "true")) {
+            throw "Ruff executable not found on PATH or at python\Scripts\ruff.exe (required when -RequireLint or CI=true is set)."
+        }
         Write-Warning "Ruff executable not found on PATH or at python\Scripts\ruff.exe. Skipping linter checks."
     }
     Write-Host "  [OK] Unit tests, benchmark, and static checks passed!" -ForegroundColor Green

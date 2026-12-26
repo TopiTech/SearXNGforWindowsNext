@@ -52,6 +52,13 @@ def config_from_env() -> CrossEncoderConfig:
     return CrossEncoderConfig(enabled=enabled, model_name=model, backend=backend)
 
 
+def _is_bool_like(val: Any) -> bool:
+    if isinstance(val, bool):
+        return True
+    t = type(val)
+    return t.__name__ == "bool_" and t.__module__.startswith("numpy")
+
+
 class CrossEncoderReranker:
     """Optional Cross-Encoder reranker supporting ONNX (fastembed) and sentence-transformers.
 
@@ -70,21 +77,25 @@ class CrossEncoderReranker:
 
     def is_available(self) -> bool:
         """Check if a configured neural reranker backend is importable without importing heavy libraries."""
-        if not self.config.enabled:
+        if not self.config.enabled or self._missing_permanently:
             return False
+        if time.monotonic() < self._next_retry_at:
+            return False
+        if self._model is not None and self._active_backend:
+            return True
         backend = self.config.backend
         if backend in ("auto", "fastembed"):
             try:
-                if importlib.util.find_spec("fastembed.rerank.cross_encoder") is not None:
+                if importlib.util.find_spec("fastembed") is not None:
                     return True
-            except ModuleNotFoundError, ValueError:
+            except ImportError, ValueError:
                 pass
             if backend == "fastembed":
                 return False
         if backend in ("auto", "sentence_transformers"):
             try:
                 return importlib.util.find_spec("sentence_transformers") is not None
-            except ModuleNotFoundError, ValueError:
+            except ImportError, ValueError:
                 return False
         return False
 
@@ -159,32 +170,38 @@ class CrossEncoderReranker:
         """Score arbitrary passage/document strings against ``query``; returns None if unavailable."""
         if not self.config.enabled or not texts or not isinstance(query, str) or not query.strip():
             return None
+        if time.monotonic() < self._next_retry_at:
+            return None
         loaded = self._ensure_model()
         if loaded is None:
             return None
         model, active_backend = loaded
+        query_capped = query[:2000]
+        texts_capped = [t[:4000] for t in texts]
 
         try:
             with self._infer_lock:
                 if active_backend == "fastembed":
-                    raw_scores = list(model.rerank(query, texts))
+                    raw_scores = list(model.rerank(query_capped, texts_capped))
                 else:
-                    pairs = [[query, t] for t in texts]
+                    pairs = [[query_capped, t] for t in texts_capped]
                     raw_scores = list(model.predict(pairs))
 
             if len(raw_scores) != len(texts):
                 return None
             parsed: list[float] = []
             for sc in raw_scores:
-                if isinstance(sc, bool):
+                if _is_bool_like(sc):
                     return None
                 val = float(sc)
                 if not math.isfinite(val):
                     return None
                 parsed.append(val)
+            self._next_retry_at = 0.0
             return parsed
         except Exception as exc:  # noqa: BLE001
-            logger.debug("CrossEncoder inference failed: %s", exc)
+            self._next_retry_at = time.monotonic() + 30.0
+            logger.debug("CrossEncoder inference failed (%s); backing off.", type(exc).__name__)
             return None
 
     def rerank(

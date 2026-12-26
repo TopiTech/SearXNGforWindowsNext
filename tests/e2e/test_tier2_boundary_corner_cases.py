@@ -70,12 +70,13 @@ class TestTier2EmptyWhitespaceInputs(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_cli_search_empty_query_handled(self) -> None:
-        """Verify CLI search with empty query outputs error or returns non-zero."""
+        """Verify CLI search with empty query fails cleanly or returns a JSON error."""
         proc = E2ECLIRunner.run_searxng_cli(["search", "", "--json"])
-        # Either non-zero exit or json output indicating error
         if proc.returncode == 0:
             data = json.loads(proc.stdout)
-            self.assertTrue("error" in data or len(data.get("results", [])) == 0)
+            self.assertIn("error", data, f"Expected error field on empty CLI search, got {data!r}")
+        else:
+            self.assertTrue(proc.stderr.strip() or proc.stdout.strip())
 
 
 class TestTier2OversizedQueriesAndBuffers(unittest.TestCase):
@@ -93,9 +94,9 @@ class TestTier2OversizedQueriesAndBuffers(unittest.TestCase):
         self.assertNotEqual(resp.status_code, 500)
 
     def test_redos_pathological_input_terminates_promptly(self) -> None:
-        """Verify pathological input on comparison regex terminates promptly on /api/retrieval (F1.1 fix)."""
-        # Pathological repetitive string targeting QueryProcessor.COMPARISON_PATTERNS via /api/retrieval
-        pathological = "vs " * 2000 + "target"
+        """Verify non-matching ReDoS input under 2000 chars terminates promptly on /api/retrieval."""
+        pathological = "item と item " * 160 + "比較"
+        self.assertLess(len(pathological), 2000)
         start_t = time.time()
         resp = self.client.get("/api/retrieval", params={"q": pathological, "mode": "fast", "count": 1}, timeout=10.0)
         elapsed = time.time() - start_t
@@ -144,9 +145,15 @@ class TestTier2UnicodeAndSpecialCharacters(unittest.TestCase):
         self.assertEqual(payload.get("query"), query_str)
 
     def test_search_html_injection_escaped(self) -> None:
-        """Verify HTML/XSS injection attempts are sanitized and do not trigger 500."""
+        """Verify HTML/XSS payloads on /search redirect URL-encoded and never render unescaped markup."""
         xss_query = '<script>alert("xss")</script><img src=x onerror=alert(1)>'
-        resp = self.client.get("/search", params={"q": xss_query})
+        redir = self.client.get("/search", params={"q": xss_query}, follow_redirects=False)
+        self.assertEqual(redir.status_code, 302)
+        loc = redir.header("location")
+        self.assertNotIn("<script>", loc)
+        self.assertNotIn("<img", loc)
+
+        resp = self.client.get("/search", params={"q": xss_query}, follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn('<script>alert("xss")</script>', resp.text)
         self.assertNotIn("<img src=x onerror=alert(1)>", resp.text)
@@ -286,9 +293,9 @@ class TestTier2InvalidInputCombinations(unittest.TestCase):
         self.assertEqual(resp2.status_code, 400)
 
     def test_search_unknown_format_handled(self) -> None:
-        """Verify unknown format parameter does not crash the server with 500."""
+        """Verify unknown format parameter does not trigger any 5xx server error."""
         resp = self.client.get("/search", params={"q": "test", "format": "unknown_format_xyz"})
-        self.assertNotEqual(resp.status_code, 500)
+        self.assertLess(resp.status_code, 500)
 
     def test_search_negative_pageno_handled(self) -> None:
         """Verify negative pageno parameter does not crash the server."""

@@ -24,5 +24,6 @@ if errorlevel 1 (
   exit /b 1
 )
 
+echo Optional AI/semantic-rerank packages: "%PY%" -m pip install --prefer-binary -r "%~dp0..\config\requirements-ai.txt"
 echo Done. Run "SearXNG for Windows.bat" to start the server.
 ENDLOCAL

@@ -69,6 +69,7 @@ try {
 
     Write-Host ""
     Write-Host "[OK] Installation complete!" -ForegroundColor Green
+    Write-Host "Optional AI/semantic-rerank packages: .\python\python.exe -m pip install --prefer-binary -r config\requirements-ai.txt" -ForegroundColor Gray
     Write-Host ""
     Write-Host "Next: Run '.\SearXNG for Windows.bat' to start the server." -ForegroundColor Cyan
     exit 0

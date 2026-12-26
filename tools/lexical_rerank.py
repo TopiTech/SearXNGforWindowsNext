@@ -106,6 +106,22 @@ STOP_WORDS: set[str] = {
 _JA_PARTICLES: frozenset[str] = frozenset({"の", "は", "が", "を", "に", "で", "と", "も", "へ", "や"})
 
 
+def _clamp_finite_float(val: Any, *, default: float, min_val: float, max_val: float | None = None) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        parsed = float(val)
+    except TypeError, ValueError, OverflowError:
+        return default
+    if not math.isfinite(parsed):
+        return default
+    if parsed < min_val:
+        return min_val
+    if max_val is not None and parsed > max_val:
+        return max_val
+    return parsed
+
+
 @dataclass(frozen=True)
 class LexicalConfig:
     """Parameters for BM25 lexical reranking."""
@@ -122,6 +138,23 @@ class LexicalConfig:
     exact_content_bonus: float = 0.8
     exact_phrase_bonus: float = 0.9
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "k1", _clamp_finite_float(self.k1, default=1.5, min_val=0.0))
+        object.__setattr__(self, "b", _clamp_finite_float(self.b, default=0.75, min_val=0.0, max_val=1.0))
+        object.__setattr__(self, "title_weight", _clamp_finite_float(self.title_weight, default=3.0, min_val=0.0))
+        object.__setattr__(self, "heading_weight", _clamp_finite_float(self.heading_weight, default=2.0, min_val=0.0))
+        object.__setattr__(self, "url_weight", _clamp_finite_float(self.url_weight, default=1.5, min_val=0.0))
+        object.__setattr__(self, "content_weight", _clamp_finite_float(self.content_weight, default=1.0, min_val=0.0))
+        object.__setattr__(
+            self, "exact_title_bonus", _clamp_finite_float(self.exact_title_bonus, default=1.5, min_val=0.0)
+        )
+        object.__setattr__(
+            self, "exact_content_bonus", _clamp_finite_float(self.exact_content_bonus, default=0.8, min_val=0.0)
+        )
+        object.__setattr__(
+            self, "exact_phrase_bonus", _clamp_finite_float(self.exact_phrase_bonus, default=0.9, min_val=0.0)
+        )
+
 
 class MultilingualTokenizer:
     """Extracts words for Latin/alphanumeric scripts and character 2-grams / 3-grams for CJK text."""
@@ -134,7 +167,7 @@ class MultilingualTokenizer:
     @classmethod
     def tokenize(cls, text: str) -> list[str]:
         """Convert text into tokens using words for Latin/alphanumeric/Cyrillic and N-grams for CJK."""
-        if not text:
+        if not text or not isinstance(text, str):
             return []
 
         norm = unicodedata.normalize("NFKC", text.lower())
@@ -215,6 +248,7 @@ class LexicalReranker:
         num_docs: int,
         url_tokens: list[str] | None = None,
         exact_phrases: list[str] | None = None,
+        headings: str = "",
     ) -> float:
         """Calculate weighted BM25 score from pre-tokenized document fields."""
         if not q_tokens and not exact_phrases:
@@ -264,6 +298,7 @@ class LexicalReranker:
             score *= 0.75 + 0.25 * coverage
 
         title_low = unicodedata.normalize("NFKC", title).lower()
+        headings_low = unicodedata.normalize("NFKC", headings).lower() if headings else ""
         content_low = unicodedata.normalize("NFKC", content).lower()
         q_clean = unicodedata.normalize("NFKC", query).strip().lower()
         if q_clean and len(q_clean) >= 3:
@@ -273,13 +308,15 @@ class LexicalReranker:
                 score += self.config.exact_content_bonus
 
         if exact_phrases:
-            combined_low = f"{title_low}\n{content_low}"
+            combined_low = f"{title_low}\n{headings_low}\n{content_low}"
             for phrase in exact_phrases:
+                if not isinstance(phrase, str):
+                    continue
                 p_norm = unicodedata.normalize("NFKC", phrase).strip().lower()
                 if p_norm and p_norm in combined_low:
                     score += self.config.exact_phrase_bonus
 
-        return max(score, 0.0)
+        return max(0.0, score) if math.isfinite(score) else 0.0
 
     @staticmethod
     def _join_headings(headings: Any) -> str:
@@ -303,12 +340,14 @@ class LexicalReranker:
         exact_phrases: list[str] | None = None,
     ) -> float:
         """Calculate weighted BM25 score for a single document against a query."""
-        q_tokens = set(self.tokenizer.tokenize(query))
+        safe_query = query if isinstance(query, str) else ""
+        q_tokens = set(self.tokenizer.tokenize(safe_query))
         if not q_tokens and not exact_phrases:
             return 0.0
 
+        headings_str = self._join_headings(headings)
         title_tokens = self.tokenizer.tokenize(title)
-        headings_tokens = self.tokenizer.tokenize(self._join_headings(headings))
+        headings_tokens = self.tokenizer.tokenize(headings_str)
         url_tokens = self._extract_url_tokens(url)
         content_tokens = self.tokenizer.tokenize(content)
 
@@ -320,7 +359,7 @@ class LexicalReranker:
         )
         return self._score_tokenized_document(
             q_tokens=q_tokens,
-            query=query,
+            query=safe_query,
             title=title,
             content=content,
             title_tokens=title_tokens,
@@ -332,6 +371,7 @@ class LexicalReranker:
             num_docs=num_docs,
             url_tokens=url_tokens,
             exact_phrases=exact_phrases,
+            headings=headings_str,
         )
 
     def rerank(
@@ -341,20 +381,31 @@ class LexicalReranker:
         exact_phrases: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Compute lexical scores for all items and update score_components."""
-        if not items or (not query.strip() and not exact_phrases):
+        if not items:
+            return items
+        safe_query = query if isinstance(query, str) else ""
+        if not safe_query.strip() and not exact_phrases:
+            for item in items:
+                item["lexical_score"] = 0.0
+                comps = item.get("score_components")
+                if isinstance(comps, ScoreComponents):
+                    comps.lexical_relevance = 0.0
+                elif isinstance(comps, dict):
+                    comps["lexical_relevance"] = 0.0
             return items
 
-        q_tokens = set(self.tokenizer.tokenize(query))
+        q_tokens = set(self.tokenizer.tokenize(safe_query))
         num_docs = len(items)
 
         # Pre-compute document tokens and lengths (field-capped for predictable CPU cost)
-        doc_data: list[tuple[list[str], list[str], list[str], list[str], float]] = []
+        doc_data: list[tuple[list[str], list[str], list[str], list[str], float, str]] = []
         df_map: dict[str, int] = {qt: 0 for qt in q_tokens}
 
         total_doc_len = 0.0
         for item in items:
+            headings_str = self._join_headings(item.get("headings"))[:4000]
             t_toks = self.tokenizer.tokenize(str(item.get("title") or "")[:2000])
-            h_toks = self.tokenizer.tokenize(self._join_headings(item.get("headings"))[:4000])
+            h_toks = self.tokenizer.tokenize(headings_str)
             u_toks = self._extract_url_tokens(str(item.get("url") or "")[:2000])
             c_toks = self.tokenizer.tokenize(str(item.get("content") or item.get("snippet") or "")[:20000])
 
@@ -371,7 +422,7 @@ class LexicalReranker:
                 if qt in all_seen_terms:
                     df_map[qt] += 1
 
-            doc_data.append((t_toks, h_toks, u_toks, c_toks, w_len))
+            doc_data.append((t_toks, h_toks, u_toks, c_toks, w_len, headings_str))
 
         avgdl = total_doc_len / max(num_docs, 1)
 
@@ -379,10 +430,10 @@ class LexicalReranker:
         for idx, item in enumerate(items):
             title = str(item.get("title") or "")[:2000]
             content = str(item.get("content") or item.get("snippet") or "")[:20000]
-            t_toks, h_toks, u_toks, c_toks, w_len = doc_data[idx]
+            t_toks, h_toks, u_toks, c_toks, w_len, headings_str = doc_data[idx]
             s = self._score_tokenized_document(
                 q_tokens=q_tokens,
-                query=query,
+                query=safe_query,
                 title=title,
                 content=content,
                 title_tokens=t_toks,
@@ -394,15 +445,17 @@ class LexicalReranker:
                 num_docs=num_docs,
                 url_tokens=u_toks,
                 exact_phrases=exact_phrases,
+                headings=headings_str,
             )
-            raw_scores.append(s)
+            raw_scores.append(s if math.isfinite(s) and s >= 0.0 else 0.0)
 
         max_score = max(raw_scores) if raw_scores else 1.0
-        if max_score <= 0.0:
+        if not math.isfinite(max_score) or max_score <= 0.0:
             max_score = 1.0
 
         for idx, item in enumerate(items):
-            norm_lex = raw_scores[idx] / max_score
+            raw_val = raw_scores[idx]
+            norm_lex = max(0.0, raw_val / max_score) if math.isfinite(raw_val) else 0.0
             item["lexical_score"] = norm_lex
 
             comps = item.get("score_components")
@@ -429,8 +482,8 @@ class BM25Reranker:
 
     def __init__(self, corpus: list[list[str]], k1: float = 1.5, b: float = 0.75) -> None:
         self.corpus = corpus
-        self.k1 = k1
-        self.b = b
+        self.k1 = _clamp_finite_float(k1, default=1.5, min_val=0.0)
+        self.b = _clamp_finite_float(b, default=0.75, min_val=0.0, max_val=1.0)
         self.num_docs = len(corpus)
         self.avgdl = sum(len(doc) for doc in corpus) / max(self.num_docs, 1)
         self.df_map: dict[str, int] = {}
@@ -440,6 +493,8 @@ class BM25Reranker:
 
     def score(self, query_tokens: list[str]) -> list[float]:
         """Compute BM25 score for all documents against query tokens."""
+        if not query_tokens:
+            return [0.0] * self.num_docs
         scores: list[float] = []
         for doc in self.corpus:
             doc_len = len(doc)
@@ -456,7 +511,7 @@ class BM25Reranker:
                 num = tf * (self.k1 + 1.0)
                 den = tf + self.k1 * (1.0 - self.b + self.b * (doc_len / max(self.avgdl, 1.0)))
                 doc_score += idf * (num / max(den, 0.001))
-            scores.append(doc_score)
+            scores.append(max(0.0, doc_score) if math.isfinite(doc_score) else 0.0)
         return scores
 
 

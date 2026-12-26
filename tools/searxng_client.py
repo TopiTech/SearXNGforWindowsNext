@@ -15,32 +15,66 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
 import math
 import os
 import random
 import re
+import socket
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_BASE_URL = "http://127.0.0.1:8888"
 DEFAULT_TIMEOUT = 15.0
 _TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+_NON_IDEMPOTENT_RETRY_CODES = frozenset({429})
 _MAX_TRANSIENT_RETRIES = 2
 _MAX_RETRY_AFTER_SEC = 3.0
 _MAX_HEALTH_BYTES = 64 * 1024
 _MAX_ERROR_BYTES = 64 * 1024
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+_MAX_PAGENO = 100
 _SENSITIVE_REDIRECT_HEADERS = frozenset(
     {"authorization", "proxy-authorization", "x-api-key", "x-subscription-token", "x-goog-api-key", "cookie"}
 )
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_CREDENTIAL_IN_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s?#]+)@")
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"(?i)([?&](?:api_?key|key|access_?token|auth_?token|token|client_secret|secret|password|passwd|sig|signature|"
+    r"x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature)=)([^&#\s\"'<>]+)"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?im)(\bauthorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token|apikey)\s+)([^\r\n\"',;}\]]+)"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)([^\s\"',;}\]]+)")
 DEFAULT_HEADERS = {
     "User-Agent": "SearXNG-Agent-Client/1.0",
     "Accept": "application/json",
 }
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Return True if *host* is a loopback hostname or loopback IP (including IPv4-mapped IPv6)."""
+    if not host:
+        return False
+    clean = host.strip().lower().strip("[]")
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    if clean in _LOOPBACK_HOSTS or clean.rstrip(".") == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped is not None and mapped.is_loopback
 
 
 def _normalize_bind_host(bind: str) -> str:
@@ -56,6 +90,13 @@ def _normalize_bind_host(bind: str) -> str:
         host = host[1:-1].strip()
     if not host or host in ("0.0.0.0", "::"):
         return "127.0.0.1"
+    if host.count(":") == 1:
+        name, port_part = host.rsplit(":", 1)
+        if name and port_part.isascii() and port_part.isdigit():
+            clean_name = name.strip()
+            if clean_name == "0.0.0.0" or not clean_name:
+                return "127.0.0.1"
+            return clean_name
     if ":" in host:
         # RFC 6874: a zone identifier is percent-encoded inside the brackets.
         return "[" + host.replace("%", "%25") + "]"
@@ -91,7 +132,7 @@ def _is_link_local_or_metadata_host(host: str) -> bool:
     for dot in ("\u3002", "\uff0e", "\uff61"):
         raw = raw.replace(dot, ".")
     clean = raw.rstrip(".")
-    if clean in ("metadata.google.internal", "metadata"):
+    if clean in ("metadata.google.internal", "metadata.goog", "metadata"):
         return True
     ip_str = clean.split("%", 1)[0] if "%" in clean else clean
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
@@ -101,13 +142,15 @@ def _is_link_local_or_metadata_host(host: str) -> bool:
         # Handle obfuscated IPv4 literals (hex 0xa9fea9fe, octal, decimal, shorthand).
         if ip_str and all(ch in "0123456789abcdefx." for ch in ip_str):
             try:
-                import socket
-
                 ip = ipaddress.IPv4Address(socket.inet_aton(ip_str))
             except OSError, ValueError:
                 return False
         else:
             return False
+    return _is_ip_link_local_or_metadata(ip)
+
+
+def _is_ip_link_local_or_metadata(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if ip.is_link_local:
         return True
     mapped = getattr(ip, "ipv4_mapped", None)
@@ -121,12 +164,78 @@ def _is_link_local_or_metadata_host(host: str) -> bool:
         return True
     if ip.version == 6:
         ip_int = int(ip)
+        # IPv4-compatible IPv6 ::/96 (e.g. ::a9fe:a9fe)
+        if (ip_int >> 32) == 0 and ipaddress.IPv4Address(ip_int & 0xFFFFFFFF).is_link_local:
+            return True
         # NAT64 Well-Known Prefix 64:ff9b::/96 (embedded IPv4 in low 32 bits)
         if (ip_int >> 32) == 0x0064FF9B0000000000000000 and ipaddress.IPv4Address(ip_int & 0xFFFFFFFF).is_link_local:
+            return True
+        # Local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215, e.g. 64:ff9b:1::a9fe:a9fe)
+        if (ip_int >> 80) == 0x0064FF9B0001:
             return True
         if ip == ipaddress.IPv6Address("fd00:ec2::254"):
             return True
     return False
+
+
+def _is_ip_non_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if _is_ip_link_local_or_metadata(ip):
+        return True
+    if ip.is_private or ip.is_loopback or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None and _is_ip_non_public(mapped):
+        return True
+    s6to4 = getattr(ip, "sixtofour", None)
+    if s6to4 is not None and _is_ip_non_public(s6to4):
+        return True
+    teredo = getattr(ip, "teredo", None)
+    if teredo is not None and (_is_ip_non_public(teredo[0]) or _is_ip_non_public(teredo[1])):
+        return True
+    if ip.version == 6:
+        ip_int = int(ip)
+        if (ip_int >> 32) in (0, 0x0064FF9B0000000000000000):
+            return _is_ip_non_public(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+    return False
+
+
+def _redirect_target_allowed(old_host: str | None, new_host: str) -> bool:
+    """Validate redirect destination IP addresses via DNS, failing closed on error."""
+    clean_new = (new_host or "").strip().strip("[]")
+    if "%" in clean_new:
+        clean_new = clean_new.split("%", 1)[0]
+    old_is_loopback = _is_loopback_host(old_host)
+    if old_is_loopback and _is_loopback_host(clean_new):
+        return True
+
+    def _ip_blocked(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        return _is_ip_link_local_or_metadata(ip_obj) if old_is_loopback else _is_ip_non_public(ip_obj)
+
+    try:
+        lit_ip = ipaddress.ip_address(clean_new)
+    except ValueError:
+        lit_ip = None
+    if lit_ip is not None:
+        return not _ip_blocked(lit_ip)
+
+    try:
+        infos = socket.getaddrinfo(clean_new, None, type=socket.SOCK_STREAM)
+    except OSError, ValueError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            return False
+        ip_raw = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(ip_raw)
+        except ValueError:
+            return False
+        if _ip_blocked(resolved_ip):
+            return False
+    return True
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int | None] | None:
@@ -145,7 +254,7 @@ def _origin_tuple(url: str) -> tuple[str, str, int | None] | None:
 
 
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Redirect handler that blocks unsafe schemes/metadata, downgrades, and cross-origin secret leaks."""
+    """Redirect handler that blocks unsafe schemes/metadata, downgrades, DNS rebinding, and cross-origin secret leaks."""
 
     def __init__(self, *, allow_redirects: bool = True) -> None:
         super().__init__()
@@ -162,7 +271,7 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     ) -> urllib.request.Request | None:
         if not self._allow_redirects:
             return None
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in (newurl or "")):
+        if not newurl or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" or ch.isspace() for ch in newurl):
             return None
         old_origin = _origin_tuple(req.full_url)
         new_origin = _origin_tuple(newurl)
@@ -181,6 +290,8 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             and req.data is not None
         ):
             return None
+        if not _redirect_target_allowed(old_origin[1] if old_origin is not None else None, new_origin[1]):
+            return None
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is None:
             return None
@@ -194,7 +305,12 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _safe_urlopen(req: urllib.request.Request, *, timeout: float, allow_redirects: bool = True) -> Any:
     """Open URL with SafeRedirectHandler preventing cross-origin secret leaks and unsafe redirects."""
-    opener = urllib.request.build_opener(SafeRedirectHandler(allow_redirects=allow_redirects))
+    handlers: list[urllib.request.BaseHandler] = [SafeRedirectHandler(allow_redirects=allow_redirects)]
+    origin = _origin_tuple(req.full_url)
+    if origin is not None and _is_loopback_host(origin[1]):
+        # Never route local loopback requests through ambient HTTP(S)_PROXY / Windows system proxy.
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     return opener.open(req, timeout=timeout)
 
 
@@ -392,6 +508,7 @@ def validate_host_and_origin(
         if (
             o_scheme not in ("http", "https")
             or not o_host
+            or "@" in (o_parsed.netloc or "")
             or o_parsed.username
             or o_parsed.password
             or o_parsed.path not in ("", "/")
@@ -489,22 +606,25 @@ def sanitize_json_value(val: Any, _depth: int = 0) -> Any:
     return val
 
 
-def _build_api_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+def _build_api_headers(extra: dict[str, str] | None = None, *, target_url: str | None = None) -> dict[str, str]:
     """Build standard headers plus optional Bearer auth when ``SEARXNG_API_KEY(S)`` is set."""
     headers = dict(DEFAULT_HEADERS)
     if extra:
         headers.update(extra)
-    api_key = _strip_header_crlf(os.environ.get("SEARXNG_API_KEY") or "")
-    if not api_key:
-        raw_keys = (os.environ.get("SEARXNG_API_KEYS") or "").strip()
-        if raw_keys:
-            for part in raw_keys.split(","):
-                cand = _strip_header_crlf(part)
-                if cand:
-                    api_key = cand
-                    break
+    configured_keys = get_configured_api_keys()
+    api_key = configured_keys[0] if configured_keys else ""
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+        send_auth = True
+        if target_url:
+            origin = _origin_tuple(target_url)
+            if origin is not None and origin[0] == "http" and not _is_loopback_host(origin[1]):
+                send_auth = False
+                logger.warning(
+                    "Refusing to send SEARXNG_API_KEY over plaintext http:// to non-loopback host '%s'.",
+                    origin[1],
+                )
+        if send_auth:
+            headers["Authorization"] = f"Bearer {api_key}"
     return headers
 
 
@@ -556,8 +676,15 @@ def _urlopen_with_retry(
     max_bytes: int,
     *,
     allow_redirects: bool = True,
+    idempotent: bool = True,
+    retry_codes: frozenset[int] | None = None,
 ) -> bytes:
-    """Execute urllib request with bounded backoff retry on transient 429/502/503/504."""
+    """Execute urllib request with bounded backoff retry on transient HTTP statuses."""
+    eff_retry_codes = (
+        retry_codes
+        if retry_codes is not None
+        else (_TRANSIENT_HTTP_CODES if idempotent else _NON_IDEMPOTENT_RETRY_CODES)
+    )
     deadline = time.monotonic() + max(0.1, timeout)
     for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
         rem = deadline - time.monotonic()
@@ -567,7 +694,7 @@ def _urlopen_with_retry(
             with _safe_urlopen(req, timeout=max(0.05, rem), allow_redirects=allow_redirects) as resp:
                 return _read_limited(resp, max_bytes)
         except urllib.error.HTTPError as exc:
-            if exc.code not in _TRANSIENT_HTTP_CODES or attempt >= _MAX_TRANSIENT_RETRIES:
+            if exc.code not in eff_retry_codes or attempt >= _MAX_TRANSIENT_RETRIES:
                 raise
             rem_after = deadline - time.monotonic()
             ra = _parse_retry_after_seconds(exc.headers)
@@ -588,10 +715,19 @@ def get_timeout() -> float:
     return _resolve_timeout(None)
 
 
+def _redact_url_userinfo_match(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    userinfo = match.group(2)
+    return f"{scheme}***:***@" if ":" in userinfo else f"{scheme}***@"
+
+
 def sanitize_error_text(exc: BaseException | str) -> str:
-    """Redact credentials and local paths from client-visible error messages."""
-    text = str(exc)
-    text = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/@:@]+):([^\s/@]+)@", r"\1***:***@", text)
+    """Redact credentials, tokens, and local paths from client-visible error messages."""
+    text = str(exc)[:4096]
+    text = _AUTH_HEADER_RE.sub(r"\1***", text)
+    text = _BEARER_TOKEN_RE.sub(r"\1***", text)
+    text = _CREDENTIAL_IN_URL_RE.sub(_redact_url_userinfo_match, text)
+    text = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1***", text)
     text = re.sub(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>|]{2,}", "<path>", text)
     text = re.sub(r"(?<![A-Za-z0-9_/\-])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+", "<path>", text)
     return re.sub(r"\s+", " ", text).strip()[:300]
@@ -656,11 +792,11 @@ def check_health(base_url: str | None = None, timeout: float | None = None) -> t
                     pass
             return False, f"SearXNG HTTP エラー: {e.code} ({e.reason})"
     except urllib.error.URLError as e:
-        return False, _make_offline_error_message(target_base, str(e.reason))
+        return False, _make_offline_error_message(target_base, sanitize_error_text(e.reason))
     except TimeoutError:
         return False, f"SearXNG サーバー ({target_base}) への接続がタイムアウトしました ({t}秒)"
     except (OSError, http.client.HTTPException, ValueError) as e:
-        return False, f"SearXNG 接続エラー: {e}"
+        return False, f"SearXNG 接続エラー: {sanitize_error_text(e)}"
 
 
 def search(
@@ -728,6 +864,7 @@ def search(
         page_val = 1 if isinstance(pageno, bool) else int(pageno)
     except ValueError, TypeError, OverflowError:
         page_val = 1
+    page_val = max(1, min(page_val, _MAX_PAGENO))
     if page_val > 1:
         params["pageno"] = str(page_val)
 
@@ -736,7 +873,7 @@ def search(
     try:
         req = urllib.request.Request(
             search_url,
-            headers=_build_api_headers(),
+            headers=_build_api_headers(target_url=search_url),
         )
         raw_bytes = _urlopen_with_retry(req, timeout=t, max_bytes=_MAX_RESPONSE_BYTES)
         data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
@@ -776,7 +913,7 @@ def search(
         return {
             "query": clean_query,
             "results": [],
-            "error": _make_offline_error_message(target_base, str(e.reason)),
+            "error": _make_offline_error_message(target_base, sanitize_error_text(e.reason)),
         }
 
     except TimeoutError:
@@ -794,7 +931,11 @@ def search(
         }
 
     except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
-        return {"query": clean_query, "results": [], "error": f"検索処理中にエラーが発生しました: {e}"}
+        return {
+            "query": clean_query,
+            "results": [],
+            "error": f"検索処理中にエラーが発生しました: {sanitize_error_text(e)}",
+        }
 
 
 def scrape(
@@ -870,7 +1011,7 @@ def scrape(
     try:
         req = urllib.request.Request(
             scrape_url,
-            headers=_build_api_headers(),
+            headers=_build_api_headers(target_url=scrape_url),
         )
         raw_bytes = _urlopen_with_retry(req, timeout=t, max_bytes=_MAX_RESPONSE_BYTES)
         data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
@@ -926,7 +1067,7 @@ def scrape(
         return {
             "url": clean_url,
             "content": "",
-            "error": _make_offline_error_message(target_base, str(e.reason)),
+            "error": _make_offline_error_message(target_base, sanitize_error_text(e.reason)),
         }
 
     except TimeoutError:
@@ -947,7 +1088,7 @@ def scrape(
         return {
             "url": clean_url,
             "content": "",
-            "error": f"スクレイピング処理中にエラーが発生しました: {e}",
+            "error": f"スクレイピング処理中にエラーが発生しました: {sanitize_error_text(e)}",
         }
 
 
@@ -962,7 +1103,7 @@ def _escape_markdown_link(title: str, url: str) -> tuple[str, str]:
         parsed = urllib.parse.urlsplit(raw_url)
     except ValueError:
         return safe_title, ""
-    if parsed.scheme.lower() not in ("http", "https"):
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return safe_title, ""
     safe_url = re.sub(r"\s+", "%20", raw_url).replace("(", "%28").replace(")", "%29")
     return safe_title, safe_url
@@ -1015,7 +1156,10 @@ def format_search_markdown(search_data: dict[str, Any]) -> str:
 
         safe_title, safe_url = _escape_markdown_link(title, url)
         source_tag = f" `[{source}]`" if source else ""
-        lines.append(f"### {i}. [{safe_title}]({safe_url}){source_tag}")
+        heading = (
+            f"### {i}. [{safe_title}]({safe_url}){source_tag}" if safe_url else f"### {i}. {safe_title}{source_tag}"
+        )
+        lines.append(heading)
         if content:
             lines.append(f"{content}\n")
         else:
@@ -1311,16 +1455,20 @@ def _post_local_json(
 
     t = _resolve_timeout(timeout)
     url = f"{target_base}{endpoint_path}"
-    headers = _build_api_headers({"Content-Type": "application/json"})
+    headers = _build_api_headers({"Content-Type": "application/json"}, target_url=url)
 
     # dump_json_safe() also replaces NaN/Infinity so this client can never put an
     # RFC 8259-invalid body on the wire, matching what it accepts from the server.
     body = dump_json_safe(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        raw_bytes = _urlopen_with_retry(req, t, _MAX_RESPONSE_BYTES, allow_redirects=False)
+        raw_bytes = _urlopen_with_retry(req, t, _MAX_RESPONSE_BYTES, allow_redirects=False, idempotent=False)
         data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-        return data if isinstance(data, dict) else {"results": data}
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, list):
+            return {"results": data}
+        return {"error": "Invalid JSON response from server", "results": []}
     except urllib.error.HTTPError as e:
         with contextlib.closing(e):
             err_msg = f"HTTP エラー {e.code}: {e.reason}"
@@ -1345,7 +1493,7 @@ def extract_urls(
     query: str = "",
     chunks_per_source: int = 3,
     include_images: bool = False,
-    max_length: int | None = None,
+    max_length: int | str | None = None,
     base_url: str | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
@@ -1365,8 +1513,13 @@ def extract_urls(
         "chunks_per_source": chunks_per_source,
         "include_images": include_images,
     }
-    if max_length is not None and not isinstance(max_length, bool) and max_length > 0:
-        payload["max_length"] = min(max_length, 50_000)
+    if max_length is not None and not isinstance(max_length, bool):
+        try:
+            coerced_ml = int(max_length)
+        except ValueError, TypeError, OverflowError:
+            coerced_ml = 0
+        if coerced_ml > 0:
+            payload["max_length"] = min(coerced_ml, 50_000)
     clean_query = query.strip() if isinstance(query, str) else ""
     if clean_query:
         payload["query"] = clean_query
@@ -1521,8 +1674,9 @@ def research_query(
     if end_date:
         payload["end_date"] = end_date
     # The server's run_research() default budget is 25s, so the default client
-    # timeout must exceed it; an explicit caller timeout is still honoured.
-    eff_timeout = _resolve_timeout(timeout) if timeout is not None else max(_resolve_timeout(None), 30.0)
+    # timeout must exceed it; a valid explicit caller timeout is still honoured.
+    explicit_timeout = _coerce_timeout(timeout)
+    eff_timeout = explicit_timeout if explicit_timeout is not None else max(_resolve_timeout(None), 30.0)
     return _post_local_json(
         "/api/research",
         payload,

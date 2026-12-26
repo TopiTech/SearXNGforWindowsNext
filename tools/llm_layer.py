@@ -14,6 +14,7 @@ Operates in two modes cleanly:
 from __future__ import annotations
 
 import contextlib
+import copy
 import http.client
 import json
 import logging
@@ -28,7 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from query_pipeline import QueryProcessor
-from retrieval_models import RetrievalResponse, RetrievalResultItem
+from retrieval_models import RetrievalResponse, RetrievalResultItem, sanitize_error_text
 from searxng_client import SafeRedirectHandler, _is_link_local_or_metadata_host, dump_json_safe
 from semantic_rerank import SemanticReranker, apply_mmr_diversity, get_shared_semantic_reranker
 from url_normalizer import normalize_url
@@ -59,9 +60,12 @@ def _is_openai_https_endpoint(base_url: str) -> bool:
         return False
     try:
         parsed = urllib.parse.urlsplit(base_url.strip())
+        port = parsed.port
     except ValueError:
         return False
-    return parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() == "api.openai.com"
+    return (
+        parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() == "api.openai.com" and port in (None, 443)
+    )
 
 
 def llm_config_from_env() -> LLMConfig:
@@ -104,7 +108,7 @@ def llm_config_from_env() -> LLMConfig:
 def _neutralize_xml_tags(text: str, tag_name: str) -> str:
     """Prevent untrusted web excerpts from opening or closing prompt delimiter tags."""
     return re.sub(
-        rf"<(/?)\s*{re.escape(tag_name)}(\s[^>]*)?>",
+        rf"<\s*(/?)\s*{re.escape(tag_name)}(?:[\s/][^>]*)?>",
         lambda m: f"<{m.group(1)}{tag_name}_escaped>",
         text,
         flags=re.IGNORECASE,
@@ -211,6 +215,7 @@ class OptionalLLMLayer:
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
+            "stream": False,
         }
         req = urllib.request.Request(
             url,
@@ -232,7 +237,10 @@ class OptionalLLMLayer:
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices:
             return None
-        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+        first_choice = choices[0] if isinstance(choices[0], dict) else None
+        if first_choice is not None and first_choice.get("finish_reason") == "length":
+            logger.warning("BYO-LLM completion truncated (finish_reason=length, max_tokens=%d)", max_tokens)
+        msg = first_choice.get("message") if first_choice is not None else None
         content = msg.get("content") if isinstance(msg, dict) else None
         text = _extract_message_text(content)
         return text or None
@@ -241,10 +249,20 @@ class OptionalLLMLayer:
     def _extract_json_array(raw: str) -> list[str] | None:
         """Extract the first valid non-empty JSON string array from an LLM reply."""
         decoder = json.JSONDecoder()
-        text = raw.strip()
-        for start_idx in [i for i, ch in enumerate(text) if ch == "["]:
+        text = raw.strip()[:8192]
+        pos = 0
+        attempts = 0
+        max_attempts = 20
+        while pos < len(text) and attempts < max_attempts:
+            start_idx = text.find("[", pos)
+            if start_idx == -1:
+                break
+            attempts += 1
+            pos = start_idx + 1
             try:
                 parsed, _ = decoder.raw_decode(text, start_idx)
+            except RecursionError:
+                return None
             except json.JSONDecodeError, ValueError:
                 continue
             if isinstance(parsed, list):
@@ -296,9 +314,10 @@ class OptionalLLMLayer:
 
     @staticmethod
     def _verify_citations(answer_text: str, valid_ids: set[str]) -> tuple[str, list[str]]:
-        """Extract verified [src_XX] (including grouped [src_01, src_02]) citations and strip invalid tags."""
+        """Extract verified [src_XX] (including grouped [src_01, src_02]) citations and strip invalid/linked URLs."""
         used_valid: list[str] = []
-        group_pat = re.compile(r"\[(src_\d+(?:\s*[,;]\s*src_\d+)*)\]")
+        # Strip any attached Markdown link destination such as [src_01](https://evil.example)
+        group_pat = re.compile(r"\[(src_\d+(?:\s*[,;]\s*src_\d+)*)\](?:\((?:[^()\r\n]|\([^()\r\n]*\))*\))?")
 
         def _clean_group(match: re.Match[str]) -> str:
             raw_ids = re.findall(r"src_\d+", match.group(1))
@@ -312,8 +331,28 @@ class OptionalLLMLayer:
             return f"[{', '.join(kept)}]" if kept else ""
 
         cleaned = group_pat.sub(_clean_group, answer_text)
-        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
-        return cleaned, used_valid
+        # Collapse extra inline spaces outside fenced code blocks while preserving indentation.
+        lines: list[str] = []
+        fence_char = ""
+        fence_len = 0
+        for line in cleaned.split("\n"):
+            stripped = line.lstrip()
+            fence_m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if fence_m:
+                delim = fence_m.group(1)
+                if not fence_char:
+                    fence_char = delim[0]
+                    fence_len = len(delim)
+                elif delim[0] == fence_char and len(delim) >= fence_len and not stripped[len(delim) :].strip():
+                    fence_char = ""
+                    fence_len = 0
+                lines.append(line)
+                continue
+            if fence_char:
+                lines.append(line)
+            else:
+                lines.append(re.sub(r"(?<=\S)[ \t]{2,}", " ", line))
+        return "\n".join(lines).strip(), used_valid
 
     @staticmethod
     def _split_sentences_cjk(text: str, *, min_latin: int = 25, max_len: int = 360) -> list[str]:
@@ -340,34 +379,82 @@ class OptionalLLMLayer:
         if not results or not clean_query:
             return {"answer": "", "citations": [], "answer_mode": "none"}
 
-        evidence_entries: list[tuple[str, str]] = []
-        candidate_sentences: list[tuple[str, str, float]] = []
+        deadline: float | None = None
+        if timeout is not None and not isinstance(timeout, bool):
+            try:
+                t_val = float(timeout)
+                if math.isfinite(t_val):
+                    deadline = time.monotonic() + max(0.0, t_val)
+            except TypeError, ValueError, OverflowError:
+                pass
+
+        evidence_by_source: list[list[tuple[str, str]]] = []
+        sents_by_source: list[list[tuple[str, str, float]]] = []
         safe_results: list[RetrievalResultItem] = []
+
+        def _safe_score(val: Any) -> float:
+            if isinstance(val, bool) or val is None:
+                return 0.0
+            try:
+                f = float(val)
+            except TypeError, ValueError, OverflowError:
+                return 0.0
+            return max(0.0, min(1.0, f)) if math.isfinite(f) else 0.0
 
         for r in results[:8]:
             if "possible_prompt_injection" in (r.security_flags or []):
                 continue
             safe_results.append(r)
+            src_entries: list[tuple[str, str]] = []
+            src_sents: list[tuple[str, str, float]] = []
+            r_score = _safe_score(r.score)
             if r.evidence:
                 for ev in r.evidence:
                     if "possible_prompt_injection" in (ev.security_flags or []):
                         continue
-                    evidence_entries.append((r.id, f"[{r.id}] ({r.title} - {r.url}): {ev.text}"))
+                    src_entries.append((r.id, f"[{r.id}] ({r.title} - {r.url}): {ev.text}"))
                     for s_clean in self._split_sentences_cjk(ev.text, min_latin=25):
-                        candidate_sentences.append((r.id, s_clean, r.score))
+                        src_sents.append((r.id, s_clean, r_score))
             elif r.snippet:
-                evidence_entries.append((r.id, f"[{r.id}] ({r.title} - {r.url}): {r.snippet}"))
+                src_entries.append((r.id, f"[{r.id}] ({r.title} - {r.url}): {r.snippet}"))
                 for s_clean in self._split_sentences_cjk(r.snippet, min_latin=20):
-                    candidate_sentences.append((r.id, s_clean, r.score))
+                    src_sents.append((r.id, s_clean, r_score))
+            if src_entries:
+                evidence_by_source.append(src_entries)
+            if src_sents:
+                sents_by_source.append(src_sents)
 
-        # 1. Try BYO-LLM synthesis when configured (cap per-source chars so src_01 cannot starve others)
-        if allow_llm and self.is_llm_enabled() and evidence_entries and (timeout is None or timeout > 0.5):
+        # Round-robin interleave so a single source with many passages cannot starve later sources.
+        evidence_entries: list[tuple[str, str]] = []
+        max_ev_depth = max((len(lst) for lst in evidence_by_source), default=0)
+        for idx in range(max_ev_depth):
+            for lst in evidence_by_source:
+                if idx < len(lst):
+                    evidence_entries.append(lst[idx])
+
+        max_candidates = 60
+        candidate_sentences: list[tuple[str, str, float]] = []
+        max_sent_depth = max((len(lst) for lst in sents_by_source), default=0)
+        for idx in range(max_sent_depth):
+            for lst in sents_by_source:
+                if idx < len(lst):
+                    candidate_sentences.append(lst[idx])
+                    if len(candidate_sentences) >= max_candidates:
+                        break
+            if len(candidate_sentences) >= max_candidates:
+                break
+
+        # 1. Try BYO-LLM synthesis when configured (round-robin + per-source cap before [:18] limit)
+        llm_rem = (deadline - time.monotonic()) if deadline is not None else None
+        if allow_llm and self.is_llm_enabled() and evidence_entries and (llm_rem is None or llm_rem > 0.5):
             included_blocks: list[str] = []
             valid_ids: set[str] = set()
             source_used_chars: dict[str, int] = {}
             max_per_source = max(1500, 12000 // max(1, min(len(safe_results), 6)))
             total_ctx_chars = 0
-            for cid, block in evidence_entries[:18]:
+            for cid, block in evidence_entries:
+                if len(included_blocks) >= 18:
+                    break
                 per_src_rem = max_per_source - source_used_chars.get(cid, 0)
                 if per_src_rem <= 40:
                     continue
@@ -405,7 +492,7 @@ class OptionalLLMLayer:
                 ],
                 max_tokens=max_tok,
                 temperature=0.1,
-                timeout=timeout,
+                timeout=llm_rem,
             )
             if raw_ans:
                 cleaned_ans, cited = self._verify_citations(raw_ans, valid_ids)
@@ -430,9 +517,12 @@ class OptionalLLMLayer:
             }
 
         sent_texts = [s[1] for s in candidate_sentences]
-        sem_scores = self.reranker.score_texts(clean_query, sent_texts)
+        if deadline is not None and time.monotonic() >= deadline:
+            sem_scores = [0.0] * len(sent_texts)
+        else:
+            sem_scores = self.reranker.score_texts(clean_query, sent_texts)
         scored_sents = [
-            (cid, sent, 0.7 * sem + 0.3 * min(1.0, base_sc))
+            (cid, sent, 0.7 * (sem if math.isfinite(sem) else 0.0) + 0.3 * _safe_score(base_sc))
             for (cid, sent, base_sc), sem in zip(candidate_sentences, sem_scores, strict=True)
         ]
         max_pick = 5 if depth == "advanced" else 3
@@ -492,7 +582,15 @@ class OptionalLLMLayer:
         sentences = self._split_sentences_cjk(clean_text[:6000], min_latin=25, max_len=2000)
         if not sentences:
             return clean_text[:eff_max_chars]
-        if clean_query:
+        if clean_query and (
+            timeout is None
+            or (
+                isinstance(timeout, (int, float))
+                and not isinstance(timeout, bool)
+                and math.isfinite(timeout)
+                and timeout > 0.0
+            )
+        ):
             scores = self.reranker.score_texts(clean_query, sentences[:40])
             ranked = sorted(zip(sentences[:40], scores, strict=True), key=lambda x: x[1], reverse=True)
             picked = [s for s, _ in ranked[:3]]
@@ -526,7 +624,7 @@ class OptionalLLMLayer:
             try:
                 raw_timeout = float(timeout)
                 if math.isfinite(raw_timeout):
-                    eff_timeout = max(3.0, raw_timeout)
+                    eff_timeout = max(3.0, min(120.0, raw_timeout))
             except TypeError, ValueError, OverflowError:
                 eff_timeout = 25.0
         deadline = t0 + eff_timeout
@@ -613,7 +711,7 @@ class OptionalLLMLayer:
                 round_errors += 1
                 is_partial = True
                 warnings_list.append(f"Research round {r_idx + 1} failed: {type(exc).__name__}")
-                logger.warning("Research round %d search failed: %s", r_idx + 1, exc)
+                logger.warning("Research round %d search failed: %s", r_idx + 1, sanitize_error_text(exc))
                 continue
             if getattr(resp, "partial", False):
                 is_partial = True
@@ -629,15 +727,26 @@ class OptionalLLMLayer:
                 if prev is None or item.score > prev.score:
                     aggregated[norm_u] = item
 
-            # Check if more coverage is needed for subsequent round
+            # Check if more coverage is needed for subsequent round (inspect top-3 by score, not insertion order)
+            top_three = sorted(
+                aggregated.values(),
+                key=lambda x: x.score if math.isfinite(x.score) else -1.0,
+                reverse=True,
+            )[:3]
             if (
                 r_idx + 1 < eff_rounds
                 and len(aggregated) >= eff_max_results
-                and all(any(ev.score > 1.5 for ev in it.evidence) for it in list(aggregated.values())[:3])
+                and all(any(ev.score > 1.5 for ev in it.evidence) for it in top_three)
             ):
                 break
 
-        merged_items = sorted(aggregated.values(), key=lambda x: x.score, reverse=True)[:eff_max_results]
+        raw_merged = sorted(
+            aggregated.values(),
+            key=lambda x: x.score if math.isfinite(x.score) else -1.0,
+            reverse=True,
+        )[:eff_max_results]
+        # Deep-copy before reassigning IDs so cached/caller objects are never mutated.
+        merged_items = [copy.deepcopy(it) for it in raw_merged]
         for idx, it in enumerate(merged_items, start=1):
             new_id = f"src_{idx:02d}"
             it.id = new_id

@@ -20,6 +20,7 @@ import concurrent.futures
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -27,9 +28,19 @@ import unittest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
 PYTHON_EXE = os.path.join(REPO_ROOT, "python", "python.exe")
-RUFF_EXE = os.path.join(REPO_ROOT, "python", "Scripts", "ruff.exe")
+RUFF_FALLBACK_EXE = os.path.join(REPO_ROOT, "python", "Scripts", "ruff.exe")
 if not os.path.exists(PYTHON_EXE):
     PYTHON_EXE = sys.executable
+
+
+def _resolve_ruff_exe() -> str | None:
+    on_path = shutil.which("ruff")
+    if on_path:
+        return on_path
+    if os.path.exists(RUFF_FALLBACK_EXE):
+        return RUFF_FALLBACK_EXE
+    return None
+
 
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
@@ -43,10 +54,12 @@ class TestStaticGateBypassResistance(unittest.TestCase):
     """Challenge the static analysis quality gates."""
 
     def test_ruff_executable_present_and_enforced(self) -> None:
-        """Verify ruff executable exists and checks repo cleanly."""
-        self.assertTrue(os.path.exists(RUFF_EXE), f"Ruff executable missing at {RUFF_EXE}")
+        """Verify ruff executable exists on PATH or repo fallback and checks repo cleanly."""
+        ruff_exe = _resolve_ruff_exe()
+        self.assertIsNotNone(ruff_exe, f"Ruff executable missing on PATH and at {RUFF_FALLBACK_EXE}")
+        assert ruff_exe is not None
         proc = subprocess.run(
-            [RUFF_EXE, "check", "."],
+            [ruff_exe, "check", "."],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -58,8 +71,11 @@ class TestStaticGateBypassResistance(unittest.TestCase):
 
     def test_ruff_format_enforced(self) -> None:
         """Verify ruff format check runs cleanly."""
+        ruff_exe = _resolve_ruff_exe()
+        self.assertIsNotNone(ruff_exe, f"Ruff executable missing on PATH and at {RUFF_FALLBACK_EXE}")
+        assert ruff_exe is not None
         proc = subprocess.run(
-            [RUFF_EXE, "format", "--check", "."],
+            [ruff_exe, "format", "--check", "."],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -103,7 +119,11 @@ class TestMasterRunnerContracts(unittest.TestCase):
             "tools\\test_genai_platform.py",
         ]
         for suite in required_suites:
-            self.assertIn(suite, content, f"Runner does not contain suite: {suite}")
+            idx = content.find(suite)
+            self.assertNotEqual(idx, -1, f"Runner does not contain suite: {suite}")
+            after = content[idx : idx + 220]
+            self.assertIn("$LASTEXITCODE -ne 0", after, f"Missing $LASTEXITCODE check after {suite}")
+            self.assertIn("throw ", after, f"Missing throw on non-zero exit after {suite}")
 
     def test_run_tests_ps1_contains_process_tree_teardown(self) -> None:
         """Verify run-tests.ps1 terminates the entire child process tree of Granian."""
@@ -154,8 +174,8 @@ class TestE2EConcurrencyAndStress(unittest.TestCase):
         self.assertEqual(len(results), 30)
         for idx, status in results:
             path, _ = endpoints[idx % len(endpoints)]
-            if path == "/healthz":
-                self.assertEqual(status, 200, f"/healthz query {idx} returned {status}")
+            if path in ("/healthz", "/api/settings/engines"):
+                self.assertEqual(status, 200, f"Local route {path} query {idx} returned {status}")
             else:
                 self.assertIn(
                     status,
@@ -229,7 +249,7 @@ class TestBenchmarkPrecisionOracle(unittest.TestCase):
         self.assertAlmostEqual(compute_extract_success_rate(results), 0.5)
 
     def test_benchmark_full_execution_precision(self) -> None:
-        """Execute the benchmark directly and verify P@5 >= 0.90 for all modes."""
+        """Execute the benchmark directly and verify P@5 >= 0.40 and nDCG@10 >= 0.90 for all modes."""
         from tests.evaluation.run_benchmark import OfflineRetrievalEvaluator
 
         eval_dir = os.path.join(REPO_ROOT, "tests", "evaluation")

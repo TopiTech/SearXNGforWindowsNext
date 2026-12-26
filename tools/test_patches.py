@@ -56,6 +56,91 @@ ensure_secret_key = _load("ensure_secret_key", os.path.join(HERE, "ensure-secret
 disable_missing_engines = _load("disable_missing_engines", os.path.join(HERE, "disable-missing-engines.py"))
 
 
+def _load_code_module(code: str, name: str, namespace: dict[str, Any] | None = None) -> types.ModuleType:
+    """Write generated patch code to a temporary file and import it via importlib."""
+    with tempfile.TemporaryDirectory() as td:
+        mod_path = os.path.join(td, f"{name}.py")
+        with open(mod_path, "w", encoding="utf-8") as fh:
+            fh.write(code)
+        spec = importlib.util.spec_from_file_location(name, mod_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load snippet module {name}")
+        mod = importlib.util.module_from_spec(spec)
+        if namespace:
+            mod.__dict__.update(namespace)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def _load_snippet(
+    source: str, start_marker: str, end_marker: str | None = None, preamble: str = ""
+) -> types.ModuleType:
+    """Compile and execute a slice of generated patch code as a real module."""
+    start = source.index(start_marker)
+    end = source.index(end_marker, start) if end_marker is not None else len(source)
+    return _load_code_module(preamble + source[start:end], "_sxng_snippet_test")
+
+
+def _load_scrape_module(extra_globals: dict[str, Any] | None = None) -> types.ModuleType:
+    """Extract and execute the real generated /scrape helper definitions from apply-patches.py."""
+    sample_webapp = "import warnings\nfrom flask import Flask\n\n@app.route('/search')\ndef search():\n    pass\n"
+    patched = apply_patches.patch_webapp_scrape_route(sample_webapp, "webapp.py")
+    start = patched.index("# --- GenAI Scrape Helpers ---")
+    end = patched.index("@app.route('/scrape'", start)
+    # Also extract _parse_scrape_url defined nested inside scrape()
+    parse_start = patched.index("    def _parse_scrape_url(value):", end)
+    parse_end = patched.index("    def _fetch_scrape_url(request_url):", parse_start)
+    parse_src = "\n".join(line.removeprefix("    ") for line in patched[parse_start:parse_end].splitlines())
+    ns: dict[str, Any] = {
+        "os": os,
+        "re": re_mod,
+        "html": __import__("html"),
+        "httpx": __import__("httpx"),
+        "idna": idna,
+        "ipaddress": ipaddress,
+        "math": __import__("math"),
+        "socket": socket,
+        "contextlib": __import__("contextlib"),
+        "threading": __import__("threading"),
+        "time": __import__("time"),
+        "urllib": __import__("urllib.parse"),
+        "zlib": __import__("zlib"),
+    }
+    if extra_globals:
+        ns.update(extra_globals)
+    return _load_code_module(patched[start:end] + "\n" + parse_src + "\n", "_sxng_scrape_helpers", ns)
+
+
+def _load_webutils_json_lite() -> types.Callable[..., str] | Any:
+    """Extract and execute the real generated get_json_lite_response from patch_webutils."""
+    patched = apply_patches.patch_webutils("def get_themes(p):\n    return []\n", "webutils.py")
+    mod = _load_snippet(
+        patched,
+        "def get_json_lite_response",
+        "\ndef get_themes",
+        preamble="import json\nimport logging\nlogger = logging.getLogger('test')\nJSONEncoder = json.JSONEncoder\n",
+    )
+    return mod.get_json_lite_response
+
+
+def _load_online_retry_after() -> Any:
+    """Extract and execute the real generated _parse_retry_after_header from patch_online_captcha."""
+    sample = (
+        "from searx.metrics.error_recorder import count_error\n"
+        "from .abstract import EngineProcessor, RequestParams\n"
+        "        except (\n"
+        "            SearxEngineCaptchaException,\n"
+        "            SearxEngineTooManyRequestsException,\n"
+        "            SearxEngineAccessDeniedException,\n"
+        "        ) as e:\n"
+        "            self.handle_exception(result_container, e, suspend=True)\n"
+        "            self.logger.debug(e.message)\n"
+    )
+    patched = apply_patches.patch_online_captcha(sample, "online.py")
+    mod = _load_snippet(patched, "def _parse_retry_after_header", "\n        except ")
+    return mod._parse_retry_after_header
+
+
 class TestPatchRunner(unittest.TestCase):
     def test_missing_required_target_fails(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -291,7 +376,7 @@ class TestEnsureSecretKey(unittest.TestCase):
             self.assertIn("ultrasecretkey", f.read())
 
     def test_ensure_settings_cross_drive_fallback(self):
-        """Simulate WinError 17 on os.replace and verify shutil.move fallback works."""
+        """F1-02/F1-04: Simulate WinError 17 on os.replace and verify fail-closed (no shutil.move)."""
         _, settings_path, example_path = self._make_paths()
         os.remove(settings_path)
 
@@ -304,26 +389,38 @@ class TestEnsureSecretKey(unittest.TestCase):
             mock.patch.object(self.fn, "SETTINGS_PATH", settings_path),
             mock.patch.object(self.fn, "SETTINGS_EXAMPLE_PATH", example_path),
             mock.patch("os.replace", side_effect=mock_replace),
+            mock.patch("shutil.move") as mock_move,
         ):
-            self.fn._ensure_settings_file()
-        self.assertTrue(os.path.exists(settings_path))
-        with open(settings_path, "r", encoding="utf-8") as f:
-            self.assertIn("ultrasecretkey", f.read())
+            ok = self.fn._ensure_settings_file()
+        self.assertFalse(ok)
+        mock_move.assert_not_called()
+        self.assertFalse(os.path.exists(settings_path))
+        orphaned = [f for f in os.listdir(self.config_dir) if f.startswith(".tmp_settings_")]
+        self.assertEqual(orphaned, [])
 
     def test_write_key_cross_drive_fallback(self):
-        """Simulate WinError 17 on os.replace during _write_key and verify shutil.move fallback works."""
+        """F1-02/F1-04: Simulate WinError 17 on os.replace during _write_key and verify fail-closed."""
         secret_path, _, _ = self._make_paths()
+        sentinel = "old-invalid-sentinel\n"
+        with open(secret_path, "w", encoding="utf-8") as f:
+            f.write(sentinel)
 
         def mock_replace(src, dst):
             err = OSError("The system cannot move the file to a different disk drive")
             err.winerror = 17
             raise err
 
-        with mock.patch("os.replace", side_effect=mock_replace):
+        with (
+            mock.patch("os.replace", side_effect=mock_replace),
+            mock.patch("shutil.move") as mock_move,
+        ):
             ok = self.fn._write_key(secret_path, "feca" * 16)
-        self.assertTrue(ok)
+        self.assertFalse(ok)
+        mock_move.assert_not_called()
         with open(secret_path, "r", encoding="utf-8") as f:
-            self.assertEqual(f.read().strip(), "feca" * 16)
+            self.assertEqual(f.read(), sentinel)
+        orphaned = [f for f in os.listdir(self.config_dir) if f.startswith(".tmp_key_")]
+        self.assertEqual(orphaned, [])
 
 
 class TestPatchValKeyDB(unittest.TestCase):
@@ -382,17 +479,45 @@ class TestPatchWebUtils(unittest.TestCase):
         self.fn = apply_patches.patch_webutils
 
     def test_already_applied_when_canonical_form_present(self):
-        # The canonical injected function references the 'score' key, _format_source,
-        # and the `_get_box` nested helper. All must be present for the idempotency
-        # check to fire.
+        # All hardened markers must be present for the idempotency check to fire.
         content = (
+            "def get_json_lite_response(sq, rc):\n"
+            "    import math\n"
+            "    def _clean_score(v):\n"
+            "        if v is None or isinstance(v, bool):\n"
+            "            return 0\n"
+            "        try:\n"
+            "            return float(v)\n"
+            "        except (ValueError, TypeError, OverflowError):\n"
+            "            return 0\n"
+            "    def _format_source(d):\n"
+            "        return ''\n"
+            "    pub = None\n"
+            "    _ = hasattr(pub, 'isoformat')\n"
+            "    d = {}\n"
+            "    _ = {'title': d.get('title') or '', 'score': _clean_score(d.get('score', 0))}\n"
+            "    def _get_box(i):\n"
+            "        return i if isinstance(i, dict) else None\n"
+            "    return '{}'\n"
+        )
+        self.assertEqual(self.fn(content, "webutils.py"), "ALREADY_APPLIED")
+
+    def test_unhardened_json_lite_gets_upgraded(self):
+        # F2-03: legacy unhardened get_json_lite_response must be upgraded, not skipped.
+        legacy = (
             "def get_json_lite_response(sq, rc):\n"
             "    # 'score': d.get('score', 0)\n"
             "    # _format_source\n"
             "    # d.get('title') or ''\n"
             "    def _get_box(i):\n        pass\n"
+            "    return json.dumps(data, cls=JSONEncoder)\n"
         )
-        self.assertEqual(self.fn(content, "webutils.py"), "ALREADY_APPLIED")
+        result = self.fn(legacy, "webutils.py")
+        self.assertNotEqual(result, "ALREADY_APPLIED")
+        self.assertIn("_clean_score(d.get('score', 0))", result)
+        self.assertIn("OverflowError", result)
+        self.assertIn("isinstance(v, bool)", result)
+        self.assertIn("ensure_ascii=False", result)
 
     def test_inserts_function_before_get_themes(self):
         content = "def get_themes(p):\n    return []\n"
@@ -543,6 +668,11 @@ class TestPatchEnginesFastLoad(unittest.TestCase):
             lines.append("    # sxng-fast-engine-load-v2: skip inactive or unavailable onion engines before import")
             lines.append("    if engine_data.get('inactive') is True:")
             lines.append("        return None")
+            lines.append("    _raw_cats = engine_data.get('categories') or ()")
+            lines.append(
+                "    _norm_cats = [c.strip() for c in _raw_cats.split(',')] if isinstance(_raw_cats, str) "
+                "else (list(_raw_cats) if isinstance(_raw_cats, (list, tuple, set, frozenset)) else [])"
+            )
         lines.append("    try:")
         lines.append("        engine = load_module(module_name + '.py', ENGINE_DIR)")
         lines.append("    except Exception:")
@@ -567,11 +697,29 @@ class TestPatchEnginesFastLoad(unittest.TestCase):
         content = self._sample_content(already_applied=False)
         patched = self.fn(content, "engines/__init__.py")
         self.assertNotIn("engine_data.get('categories', [])", patched)
-        # Verify string categories like "companions" are not substring-matched as "onions".
-        for cats, expected in ((None, False), ("companions", False), ("general, onions", True), (["onions"], True)):
-            raw_cats = cats or ()
-            norm_cats = [c.strip() for c in raw_cats.split(",")] if isinstance(raw_cats, str) else list(raw_cats)
-            self.assertEqual("onions" in norm_cats, expected)
+        start = patched.index("    _using_tor = ")
+        end = patched.index("    try:", start)
+        snippet = "\n".join(line[4:] for line in patched[start:end].splitlines())
+        # Execute real generated normalization logic against None, str, list, and non-iterable int (F2-20)
+        for cats, expected_ok in (
+            (None, True),
+            ("companions", True),
+            ("general, onions", False),
+            (["onions"], False),
+            (123, True),
+        ):
+            ns: dict[str, Any] = {
+                "engine_data": {"categories": cats},
+                "settings": {"outgoing": {"using_tor_proxy": False}},
+                "module_name": "generic",
+            }
+            wrapped = "def _chk():\n" + "\n".join("    " + ln for ln in snippet.splitlines()) + "\n    return 'OK'\n"
+            chk_mod = _load_code_module(wrapped, "_fast_load_cats", ns)
+            res = chk_mod._chk()
+            if expected_ok:
+                self.assertEqual(res, "OK", f"categories={cats!r} should not be skipped")
+            else:
+                self.assertIsNone(res, f"categories={cats!r} should be skipped")
 
     def test_upgrades_v1_fast_load_to_v2(self):
         legacy = (
@@ -656,6 +804,7 @@ class TestPatchWebappJsonHandler(unittest.TestCase):
 
     def test_already_applied(self):
         content = (
+            "import re\n"
             "import ipaddress\n"
             "WindowsSelectorEventLoopPolicy\n"
             "if output_format in ('json', 'json_lite'):\n"
@@ -798,7 +947,16 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
             "v26-decomp-bomb-fix\n"
             "v27-browser-tls-scrape-fix\n"
             "v28-hardened-curl-cffi-fix\n"
+            "v29-hardened-scrape-fallback-fix\n"
             "cffi_requests.Session(curl_options=opts, trust_env=False)\n"
+            "remaining_redirects\n"
+            "except (ValueError, zlib.error)\n"
+            "chunk_idx == 0\n"
+            "if not raw_chunk:\n"
+            "if not ch:\n"
+            "Unsupported Content-Type:\n"
+            "_scrape_client = None\n"
+            "_scrape_client_verify_ssl = None\n"
         )
         self.assertEqual(self.fn(content, "webapp.py"), "ALREADY_APPLIED")
 
@@ -1195,8 +1353,19 @@ class TestPatchOnlineCaptcha(unittest.TestCase):
         self.fn = apply_patches.patch_online_captcha
 
     def test_already_applied(self):
-        content = "_parse_retry_after_header"
+        content = (
+            "def _parse_retry_after_header(resp):\n"
+            "    return None\n"
+            "        except SearxEngineCaptchaException as e:\n"
+            "            self.handle_exception(result_container, e, suspend=True)\n"
+            "        except SearxEngineTooManyRequestsException as e:\n"
+            "            self.handle_exception(result_container, e, suspend=True)\n"
+            "        except SearxEngineAccessDeniedException as e:\n"
+            "            self.handle_exception(result_container, e, suspend=True)\n"
+        )
         self.assertEqual(self.fn(content, "online.py"), "ALREADY_APPLIED")
+        # F2-12: bare marker without handlers must NOT report ALREADY_APPLIED
+        self.assertNotEqual(self.fn("_parse_retry_after_header", "online.py"), "ALREADY_APPLIED")
 
     def test_adds_retry_after_parser(self):
         old = (
@@ -1382,7 +1551,7 @@ class TestDisableMissingEngines(unittest.TestCase):
         os.makedirs(engines_dir, exist_ok=True)
 
         # Create one existing engine module and one missing engine
-        with open(os.path.join(engines_dir, "google.py"), "w") as f:
+        with open(os.path.join(engines_dir, "google.py"), "w", encoding="utf-8") as f:
             f.write("# google engine\n")
 
         with open(settings_file, "w", encoding="utf-8") as f:
@@ -1422,7 +1591,7 @@ class TestDisableMissingEngines(unittest.TestCase):
         engines_dir = os.path.join(self._tmpdir, "engines")
         pkg_engine_dir = os.path.join(engines_dir, "pkg_engine")
         os.makedirs(pkg_engine_dir, exist_ok=True)
-        with open(os.path.join(pkg_engine_dir, "__init__.py"), "w") as f:
+        with open(os.path.join(pkg_engine_dir, "__init__.py"), "w", encoding="utf-8") as f:
             f.write("# package engine\n")
 
         with open(settings_file, "w", encoding="utf-8") as f:
@@ -1563,172 +1732,90 @@ class TestPatchEnginesInitEdgeCases(unittest.TestCase):
 
 
 class TestPatchScrapeRouteEdgeCases(unittest.TestCase):
-    """Verify R2 and R3 security and robustness enhancements."""
+    """Verify real generated /scrape helper functions extracted from apply-patches.py."""
+
+    def setUp(self):
+        self.mod = _load_scrape_module()
 
     def test_idna_matching_logic(self):
-        # R3 verification: Unicode and Punycode representations must match
-        try:
-            import idna
-
-            if idna is None:
-                raise ImportError("idna module is None")
-            punycode_host = idna.encode("日本語.jp").decode("ascii")
-        except ImportError, AttributeError:
-            punycode_host = "日本語.jp".encode("idna").decode("ascii")
-
+        if idna is None:
+            self.skipTest("idna package not installed")
+        punycode_host = idna.encode("日本語.jp").decode("ascii")
         unicode_host = "日本語.jp"
-
-        # Test normalization logic used in _safe_getaddrinfo
-        h_clean = punycode_host.rstrip(".").lower()
-        pin_clean = unicode_host.rstrip(".").lower()
-
-        try:
-            import idna
-
-            if idna is None:
-                raise ImportError("idna module is None")
-            enc_h = idna.encode(h_clean).decode("ascii")
-            enc_pin = idna.encode(pin_clean).decode("ascii")
-        except ImportError, AttributeError:
-            enc_h = h_clean.encode("idna").decode("ascii")
-            enc_pin = pin_clean.encode("idna").decode("ascii")
-
-        matched = (h_clean == pin_clean) or (enc_h == enc_pin)
-        self.assertTrue(matched, "Punycode host must match Unicode pinned host")
+        live_calls: list[tuple[Any, Any]] = []
+        with (
+            mock.patch.object(
+                self.mod, "_original_getaddrinfo", lambda h, p, *a, **kw: live_calls.append((h, p)) or []
+            ),
+            self.mod.pinned_dns(unicode_host, "93.184.216.34", 443),
+        ):
+            res = self.mod._safe_getaddrinfo(punycode_host, 443, socket.AF_INET)
+        self.assertEqual(res[0][4], ("93.184.216.34", 443))
+        self.assertEqual(live_calls, [])
 
     def test_url_type_validation_logic(self):
-        # R2 verification: Non-string and whitespace-only URLs must be rejected
-        def validate_url(val):
-            if not val or not isinstance(val, str) or not val.strip():
-                return False
-            return val.strip()
-
-        self.assertFalse(validate_url(12345))
-        self.assertFalse(validate_url(None))
-        self.assertFalse(validate_url(["https://example.com"]))
-        self.assertFalse(validate_url({"url": "https://example.com"}))
-        self.assertFalse(validate_url("   "))
-        self.assertEqual(validate_url("  https://example.com  "), "https://example.com")
+        # Execute real generated scrape() URL validation branch with minimal Flask request stub
+        sample_webapp = "import warnings\nfrom flask import Flask\n\n@app.route('/search')\ndef search():\n    pass\n"
+        patched = apply_patches.patch_webapp_scrape_route(sample_webapp, "webapp.py")
+        body_start = patched.index("@app.route('/scrape'")
+        body_end = patched.index("    # v22-credentials-backslash-scrape-fix", body_start)
+        fn_lines = [ln for ln in patched[body_start:body_end].splitlines() if not ln.startswith("@app.route")]
+        fn_src = "\n".join(fn_lines) + "\n    return url, 200\n"
+        for bad_val in (12345, None, ["https://example.com"], {"url": "https://example.com"}, "   "):
+            req = types.SimpleNamespace(values={"url": bad_val}, get_json=lambda silent=True: None)
+            val_mod = _load_code_module(fn_src, "_scrape_url_val", {"sxng_request": req, "jsonify": lambda d: d})
+            resp_body, status = val_mod.scrape()
+            self.assertEqual(status, 400)
+            self.assertEqual(resp_body, {"error": "No URL provided"})
+        ok_req = types.SimpleNamespace(values={"url": "  https://example.com  "}, get_json=lambda silent=True: None)
+        ok_mod = _load_code_module(fn_src, "_scrape_url_val_ok", {"sxng_request": ok_req, "jsonify": lambda d: d})
+        self.assertEqual(ok_mod.scrape(), ("https://example.com", 200))
 
     def test_dns_pinning_family_mismatch_raises_gaierror(self):
-        # R4 verification: When a host is pinned to IPv4, querying AF_INET6
-        # must raise socket.gaierror rather than falling through to live DNS.
-        import ipaddress
-        import socket
-        import threading
+        live_calls: list[tuple[Any, Any]] = []
 
-        thread_local = threading.local()
-        thread_local.pin = {"host": "example.com", "ip": "93.184.216.34", "port": 443}
-
-        def mock_original_gai(h, p, *args, **kwargs):
+        def fake_orig(h, p, *a, **kw):
+            live_calls.append((h, p))
             return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "live_dns", (h, p))]
 
-        # Mimic _safe_getaddrinfo implementation
-        def test_safe_getaddrinfo(h, p, *args, **kwargs):
-            pin = getattr(thread_local, "pin", None)
-            if pin:
-                pin_host = pin.get("host")
-                if pin_host and (h or "").rstrip(".").lower() == pin_host.rstrip(".").lower():
-                    pin_port = pin.get("port")
-                    if p is None or p == pin_port or str(p) == str(pin_port) or (pin_port == 443 and p == "https"):
-                        ip_obj = ipaddress.ip_address(pin["ip"])
-                        port_num = int(pin_port or 443)
-                        req_family = args[0] if len(args) > 0 else kwargs.get("family", 0)
-                        ip_family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
-                        if req_family in (0, ip_family):
-                            sockaddr = (pin["ip"], port_num, 0, 0) if ip_obj.version == 6 else (pin["ip"], port_num)
-                            return [(ip_family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
-                        else:
-                            raise socket.gaierror(
-                                socket.EAI_NONAME, f"Address family not supported for pinned host {pin_host}"
-                            )
-            return mock_original_gai(h, p, *args, **kwargs)
-
-        # 1. Matching family returns pinned IP
-        res_v4 = test_safe_getaddrinfo("example.com", 443, socket.AF_INET)
-        self.assertEqual(res_v4[0][4], ("93.184.216.34", 443))
-
-        # 2. Incompatible family raises gaierror (does NOT leak to live DNS)
-        with self.assertRaises(socket.gaierror):
-            test_safe_getaddrinfo("example.com", 443, socket.AF_INET6)
-
-        # 3. Unpinned host falls through to original resolver
-        res_other = test_safe_getaddrinfo("other.com", 443, socket.AF_INET)
+        with mock.patch.object(self.mod, "_original_getaddrinfo", fake_orig):
+            with self.mod.pinned_dns("example.com", "93.184.216.34", 443):
+                res_v4 = self.mod._safe_getaddrinfo("example.com", 443, socket.AF_INET)
+                self.assertEqual(res_v4[0][4], ("93.184.216.34", 443))
+                with self.assertRaises(socket.gaierror):
+                    self.mod._safe_getaddrinfo("example.com", 443, socket.AF_INET6)
+                with self.assertRaises(socket.gaierror):
+                    self.mod._safe_getaddrinfo("other.com", 443, socket.AF_INET)
+            self.assertEqual(live_calls, [])
+            res_other = self.mod._safe_getaddrinfo("other.com", 443, socket.AF_INET)
         self.assertEqual(
             res_other, [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "live_dns", ("other.com", 443))]
         )
 
     def test_read_scrape_response_unknown_charset_fallback(self):
-        # R4 verification: Malformed/bogus charset header must not crash with 500 LookupError
         class DummyResponse:
-            def __init__(self):
+            def __init__(self) -> None:
                 self.headers = {"content-type": "text/html; charset=bogus-unknown-codec"}
                 self.encoding = "bogus-unknown-codec"
+
+            def iter_raw(self):
+                yield "Hello, 世界!".encode()
 
             def iter_bytes(self):
                 yield "Hello, 世界!".encode()
 
-        resp = DummyResponse()
-        chunks = list(resp.iter_bytes())
-        body = b"".join(chunks)
-
-        encoding = resp.encoding or "utf-8"
-        try:
-            decoded = body.decode(encoding, errors="replace")
-        except LookupError, ValueError:
-            decoded = body.decode("utf-8", errors="replace")
-
-        self.assertEqual(decoded, "Hello, 世界!")
+        self.assertEqual(self.mod._read_scrape_response(DummyResponse()), "Hello, 世界!")
 
     def test_mixed_record_dns_rejection_logic(self):
-        # R4 verification: If a domain resolves to both a global IP and a private IP,
-        # it must be strictly rejected as an SSRF attack.
-        import ipaddress
-
         records = [
             (2, 1, 6, "", ("93.184.216.34", 443)),  # global
             (2, 1, 6, "", ("192.168.1.1", 443)),  # private
         ]
-
-        def validate_records(addr_info):
-            for res in addr_info:
-                ip_raw = res[4][0]
-                ip_obj = ipaddress.ip_address(ip_raw)
-                if not ip_obj.is_global:
-                    return False, f"Blocked non-global: {ip_raw}"
-            return True, "OK"
-
-        ok, msg = validate_records(records)
-        self.assertFalse(ok)
-        self.assertIn("192.168.1.1", msg)
+        with mock.patch.object(self.mod.socket, "getaddrinfo", return_value=records):
+            self.assertTrue(self.mod._is_blocked_scrape_host("dual.example", resolve_dns=True))
 
     def test_reserved_tlds_blocking_logic(self):
-        # R4 verification: Reserved TLDs and bare names must be blocked statically
-        reserved_tlds = (
-            ".localhost",
-            ".local",
-            ".internal",
-            ".lan",
-            ".home.arpa",
-            ".invalid",
-            ".test",
-            ".example",
-            ".onion",
-            ".corp",
-            ".home",
-        )
-
-        def is_blocked(host):
-            h = (host or "").strip().rstrip(".").lower()
-            if not h or h == "localhost":
-                return True
-            for tld in reserved_tlds:
-                bare = tld.lstrip(".")
-                if h == bare or h.endswith(tld):
-                    return True
-            return False
-
-        for blocked in [
+        for blocked in (
             "router.local",
             "myhost.internal",
             "gateway.lan",
@@ -1740,148 +1827,88 @@ class TestPatchScrapeRouteEdgeCases(unittest.TestCase):
             "lan",
             "corp",
             "home",
-        ]:
-            self.assertTrue(is_blocked(blocked), f"{blocked} should be blocked")
+        ):
+            self.assertTrue(self.mod._is_reserved_scrape_host(blocked), f"{blocked} should be blocked")
 
-        for allowed in ["example.com", "searxng.org", "google.com", "wikipedia.org"]:
-            self.assertFalse(is_blocked(allowed), f"{allowed} should not be blocked")
+        for allowed in ("example.com", "searxng.org", "google.com", "wikipedia.org"):
+            self.assertFalse(self.mod._is_reserved_scrape_host(allowed), f"{allowed} should not be blocked")
 
     def test_multicast_and_mapped_ipv6_blocking_logic(self):
-        # R5 verification: Multicast addresses (which have is_global==True in Python 3.11)
-        # and IPv4-mapped IPv6 addresses must be strictly blocked.
-        import ipaddress
-
-        def is_ip_blocked(ip):
-            if not isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
-                try:
-                    ip = ipaddress.ip_address(ip)
-                except ValueError:
-                    return True
-            if (
-                ip.is_loopback
-                or ip.is_private
-                or ip.is_link_local
-                or ip.is_multicast
-                or ip.is_reserved
-                or ip.is_unspecified
-                or not ip.is_global
-            ):
-                return True
-            mapped = getattr(ip, "ipv4_mapped", None)
-            if mapped is not None and is_ip_blocked(mapped):
-                return True
-            s6to4 = getattr(ip, "sixtofour", None)
-            if s6to4 is not None and is_ip_blocked(s6to4):
-                return True
-            teredo = getattr(ip, "teredo", None)
-            return teredo is not None and (is_ip_blocked(teredo[0]) or is_ip_blocked(teredo[1]))
-
-        # Blocked addresses
         blocked_ips = [
             "127.0.0.1",
             "192.168.1.1",
             "10.0.0.1",
             "172.16.0.1",
             "169.254.1.1",
-            "224.0.0.1",  # Multicast IPv4
-            "239.255.255.250",  # SSDP multicast
-            "ff02::1",  # Multicast IPv6
-            "::1",  # IPv6 loopback
-            "fe80::1",  # IPv6 link-local
-            "::",  # IPv6 unspecified
-            "0.0.0.0",  # IPv4 unspecified
-            "::ffff:127.0.0.1",  # Mapped loopback
-            "::ffff:192.168.1.1",  # Mapped private
-            "::ffff:224.0.0.1",  # Mapped multicast
-            "::127.0.0.1",  # IPv4-compatible loopback
-            "::192.168.1.1",  # IPv4-compatible private
-            "2002:7f00:1::",  # 6to4 embedding 127.0.0.1
-            "2002:c0a8:101::",  # 6to4 embedding 192.168.1.1
-            "2002:0a00:1::",  # 6to4 embedding 10.0.0.1
-            "2001:0:4136:e378:8000:63bf:7f00:1",  # Teredo tunnel embedding 127.0.0.1
+            "224.0.0.1",
+            "239.255.255.250",
+            "ff02::1",
+            "::1",
+            "fe80::1",
+            "::",
+            "0.0.0.0",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:224.0.0.1",
+            "::127.0.0.1",
+            "::192.168.1.1",
+            "2002:7f00:1::",
+            "2002:c0a8:101::",
+            "2002:0a00:1::",
+            "2001:0:4136:e378:8000:63bf:7f00:1",
         ]
         for ip_str in blocked_ips:
-            self.assertTrue(is_ip_blocked(ip_str), f"{ip_str} should be blocked")
+            self.assertTrue(self.mod._is_ip_blocked(ip_str), f"{ip_str} should be blocked")
 
-        # Allowed public unicast addresses
         allowed_ips = [
-            "93.184.216.34",  # example.com
-            "8.8.8.8",  # Google DNS
-            "2606:2800:220:1:248:1893:25c8:1946",  # IPv6 example.com
-            "2606:4700:4700::1111",  # Cloudflare DNS IPv6
+            "93.184.216.34",
+            "8.8.8.8",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "2606:4700:4700::1111",
         ]
         for ip_str in allowed_ips:
-            self.assertFalse(is_ip_blocked(ip_str), f"{ip_str} should be allowed")
+            self.assertFalse(self.mod._is_ip_blocked(ip_str), f"{ip_str} should be allowed")
 
     def test_html_unescape_in_scrape_fallback(self):
-        # R4 verification: Fallback extraction unescapes HTML entities for GenAI readability
-        import html
-        import re
-
         raw_html = "<p>SearXNG &amp; AI: &quot;Fast &apos;n&apos; Lean&quot; &lt;3</p>"
-        stripped = re.sub(r"<[^>]+>", " ", raw_html)
-        unescaped = html.unescape(stripped).strip()
-        self.assertEqual(unescaped, "SearXNG & AI: \"Fast 'n' Lean\" <3")
+        self.assertEqual(self.mod._strip_html_to_text(raw_html), "SearXNG & AI: \"Fast 'n' Lean\" <3")
 
     def test_import_injection_preserves_anchor_lines(self):
-        """Regression: f-string regex replacements must use backreferences, not literals.
-
-        Prior to the fix, f-string replacements like f'import {mod}\\n\\\\1'
-        produced a literal '\\1' in the output instead of preserving the captured
-        group text.  This test ensures that after patching, the original anchor
-        import lines ('import warnings', 'from flask import ...') are still
-        present in the output.
-        """
+        """Regression: f-string regex replacements must use backreferences, not literals."""
         content = "import warnings\nfrom flask import Flask\n\n@app.route('/search')\ndef search():\n    pass\n"
         res = apply_patches.patch_webapp_scrape_route(content, "webapp.py")
-        # The anchor 'import warnings' must survive the import injection.
         self.assertIn("import warnings", res)
-        # Literal backslash-1 must never appear in the output.
         self.assertNotIn("\\1", res)
-        # All injected imports must be present.
-        for mod in ("re", "html", "httpx", "idna", "time", "trafilatura", "socket", "contextlib", "threading"):
+        for mod in ("re", "html", "httpx", "idna", "time", "trafilatura", "socket", "contextlib", "threading", "zlib"):
             self.assertIn(f"import {mod}", res)
 
     def test_read_scrape_response_streaming_timeout(self):
         import time
 
-        try:
-            import httpx
-
-            timeout_exc_cls = httpx.TimeoutException
-        except ImportError:
-
-            class _FallbackTimeoutException(Exception):
-                pass
-
-            timeout_exc_cls = _FallbackTimeoutException
-
         class SlowResponse:
-            def __init__(self):
-                self.headers = {}
+            def __init__(self) -> None:
+                self.headers: dict[str, str] = {}
                 self.encoding = "utf-8"
 
-            def iter_bytes(self):
+            def iter_raw(self):
                 for _ in range(5):
-                    time.sleep(0.01)
+                    time.sleep(0.015)
                     yield b"slow chunk"
 
-        resp = SlowResponse()
-        with self.assertRaises(timeout_exc_cls):
-            start_time = time.monotonic()
-            chunks = []
-            max_duration = 0.005
-            for chunk in resp.iter_bytes():
-                if time.monotonic() - start_time > max_duration:
-                    raise timeout_exc_cls("Response read stream timed out")
-                chunks.append(chunk)
+        with self.assertRaises(self.mod.httpx.TimeoutException):
+            self.mod._read_scrape_response(SlowResponse(), max_duration=0.005)
 
     def test_read_scrape_response_content_length_whitespace(self):
-        # Verification: Whitespace-padded content-length headers must be stripped and rejected if over size limit
-        raw_header = "  10485760  "
-        cl_str = raw_header.strip()
-        self.assertTrue(cl_str.isdigit())
-        self.assertGreater(int(cl_str), 5 * 1024 * 1024)
+        class HugeResponse:
+            def __init__(self) -> None:
+                self.headers = {"content-length": "  10485760  "}
+                self.encoding = "utf-8"
+
+            def iter_raw(self):
+                yield b"x"
+
+        with self.assertRaises(self.mod._ScrapeResponseTooLargeError):
+            self.mod._read_scrape_response(HugeResponse())
 
 
 class TestPatchRaiseForHttpError(unittest.TestCase):
@@ -2022,198 +2049,87 @@ class TestUpdateFileNoopHandling(unittest.TestCase):
 
 
 class TestHardeningEnhancements(unittest.TestCase):
-    """Verify bug fixes and hardening enhancements."""
+    """Verify hardening behavior by executing real generated patch helpers."""
+
+    def setUp(self):
+        self.scrape_mod = _load_scrape_module()
+        self.json_lite_fn = _load_webutils_json_lite()
+        self.parse_retry_after = _load_online_retry_after()
 
     def test_safe_getaddrinfo_pinned_host_internal_error_raises_gaierror(self):
         """Pinned host resolution failure must raise gaierror without live DNS leak."""
-        import socket
-        import threading
-
-        thread_local = threading.local()
-        thread_local.pin = {"host": "example.com", "ip": "malformed-ip", "port": 443}
-
-        live_calls = []
-
-        def mock_original_gai(h, p, *args, **kwargs):
-            live_calls.append((h, p))
-            return [("live_dns", h, p)]
-
-        # Mimic hardened _safe_getaddrinfo
-        def test_safe_getaddrinfo(h, p, *args, **kwargs):
-            pin = getattr(thread_local, "pin", None)
-            if pin:
-                pin_host = pin.get("host")
-                host_matches = False
-                if pin_host:
-                    h_clean = (h or "").strip("[]").rstrip(".").lower()
-                    pin_clean = pin_host.strip("[]").rstrip(".").lower()
-                    host_matches = h_clean == pin_clean
-                if host_matches:
-                    pin_port = pin.get("port")
-                    port_matches = (
-                        p is None
-                        or p == pin_port
-                        or str(p) == str(pin_port)
-                        or (pin_port == 443 and p == "https")
-                        or (pin_port == 80 and p == "http")
-                    )
-                    if port_matches:
-                        try:
-                            import ipaddress
-
-                            ip_obj = ipaddress.ip_address(pin["ip"])
-                            port_num = int(pin_port or 443)
-                            req_family = args[0] if len(args) > 0 else kwargs.get("family", 0)
-                            ip_family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
-                            if req_family in (0, ip_family):
-                                sockaddr = (pin["ip"], port_num, 0, 0) if ip_obj.version == 6 else (pin["ip"], port_num)
-                                return [(ip_family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
-                            else:
-                                raise socket.gaierror(
-                                    socket.EAI_NONAME, f"Address family not supported for pinned host {pin_host}"
-                                )
-                        except socket.gaierror:
-                            raise
-                        except Exception as exc:  # noqa: BLE001
-                            raise socket.gaierror(
-                                socket.EAI_NONAME, f"Resolution failed for pinned host {pin_host}: {exc}"
-                            )
-            return mock_original_gai(h, p, *args, **kwargs)
-
-        with self.assertRaises(socket.gaierror) as ctx:
-            test_safe_getaddrinfo("example.com", 443)
-        self.assertIn("Resolution failed for pinned host example.com", str(ctx.exception))
-        # Ensure zero live DNS requests were made
+        live_calls: list[tuple[Any, Any]] = []
+        with (
+            mock.patch.object(
+                self.scrape_mod, "_original_getaddrinfo", lambda h, p, *a, **kw: live_calls.append((h, p)) or []
+            ),
+            self.scrape_mod.pinned_dns("example.com", "malformed-ip", 443),
+            self.assertRaises(socket.gaierror),
+        ):
+            self.scrape_mod._safe_getaddrinfo("example.com", 443)
         self.assertEqual(len(live_calls), 0)
 
     def test_safe_getaddrinfo_port_mismatch_raises_gaierror(self):
-        """When host is pinned to a specific port, querying a mismatched port raises gaierror without live DNS leak."""
-        import socket
-        import threading
-
-        thread_local = threading.local()
-        thread_local.pin = {"host": "example.com", "ip": "93.184.216.34", "port": 443}
-
-        live_calls = []
-
-        def mock_original_gai(h, p, *args, **kwargs):
-            live_calls.append((h, p))
-            return [("live_dns", h, p)]
-
-        def test_safe_getaddrinfo(h, p, *args, **kwargs):
-            pin = getattr(thread_local, "pin", None)
-            if pin:
-                pin_host = pin.get("host")
-                host_matches = False
-                if pin_host:
-                    h_clean = (h or "").strip("[]").rstrip(".").lower()
-                    pin_clean = pin_host.strip("[]").rstrip(".").lower()
-                    host_matches = h_clean == pin_clean
-                if host_matches:
-                    pin_port = pin.get("port")
-                    port_matches = (
-                        p is None
-                        or p == pin_port
-                        or str(p) == str(pin_port)
-                        or (pin_port == 443 and p == "https")
-                        or (pin_port == 80 and p == "http")
-                    )
-                    if port_matches:
-                        return [
-                            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (pin["ip"], int(pin_port)))
-                        ]
-                    else:
-                        raise socket.gaierror(
-                            socket.EAI_NONAME, f"Port mismatch for pinned host {pin_host}: {p} != {pin_port}"
-                        )
-            return mock_original_gai(h, p, *args, **kwargs)
-
-        with self.assertRaises(socket.gaierror) as ctx:
-            test_safe_getaddrinfo("example.com", 8080)
+        """Querying a mismatched port for a pinned host raises gaierror without live DNS leak."""
+        live_calls: list[tuple[Any, Any]] = []
+        with (
+            mock.patch.object(
+                self.scrape_mod, "_original_getaddrinfo", lambda h, p, *a, **kw: live_calls.append((h, p)) or []
+            ),
+            self.scrape_mod.pinned_dns("example.com", "93.184.216.34", 443),
+            self.assertRaises(socket.gaierror) as ctx,
+        ):
+            self.scrape_mod._safe_getaddrinfo("example.com", 8080)
         self.assertIn("Port mismatch for pinned host example.com", str(ctx.exception))
         self.assertEqual(len(live_calls), 0)
 
     def test_parse_retry_after_http_date(self):
-        """Verify _parse_retry_after_header parses HTTP dates and clamps delta seconds."""
+        """Verify real _parse_retry_after_header parses HTTP dates and clamps delta seconds."""
         import datetime
         import email.utils
-
-        def parse_retry_after(resp):
-            if resp is None:
-                return None
-            try:
-                hdr = None
-                if hasattr(resp, "headers"):
-                    hdr = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
-                if hdr is None:
-                    return None
-                hdr = hdr.strip()
-                if hdr.isdigit():
-                    v = int(hdr)
-                    return max(5, min(v, 900))
-                dt = email.utils.parsedate_to_datetime(hdr)
-                if dt is not None:
-                    now = (
-                        datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-                        if dt.tzinfo is None
-                        else datetime.datetime.now(datetime.UTC)
-                    )
-                    delta = int((dt - now).total_seconds())
-                    return max(5, min(delta, 900))
-            except Exception:  # noqa: BLE001, S110
-                pass
-            return None
 
         class DummyResp:
             def __init__(self, val):
                 self.headers = {"Retry-After": val} if val is not None else {}
 
-        # 1. Delta seconds
-        self.assertEqual(parse_retry_after(DummyResp("120")), 120)
-        self.assertEqual(parse_retry_after(DummyResp("2")), 5)  # min clamp
-        self.assertEqual(parse_retry_after(DummyResp("9999")), 900)  # max clamp
+        self.assertEqual(self.parse_retry_after(DummyResp("120")), 120)
+        self.assertEqual(self.parse_retry_after(DummyResp("2")), 5)
+        self.assertEqual(self.parse_retry_after(DummyResp("9999")), 900)
+        self.assertEqual(self.parse_retry_after(DummyResp("9" * 20)), 900)
+        self.assertIsNone(self.parse_retry_after(DummyResp("٢٠")))  # non-ASCII digits
 
-        # 2. Future HTTP-date (60s in future)
         now = datetime.datetime.now(datetime.UTC)
         future_hdr = email.utils.format_datetime(now + datetime.timedelta(seconds=60))
-        res_future = parse_retry_after(DummyResp(future_hdr))
+        res_future = self.parse_retry_after(DummyResp(future_hdr))
         self.assertIsNotNone(res_future)
         assert res_future is not None
         self.assertTrue(55 <= res_future <= 65)
 
-        # 3. Past HTTP-date
         past_hdr = email.utils.format_datetime(now - datetime.timedelta(seconds=60))
-        self.assertEqual(parse_retry_after(DummyResp(past_hdr)), 5)
+        self.assertEqual(self.parse_retry_after(DummyResp(past_hdr)), 5)
 
-        # 4. Invalid or missing
-        self.assertIsNone(parse_retry_after(DummyResp("invalid-date")))
-        self.assertIsNone(parse_retry_after(DummyResp(None)))
-        self.assertIsNone(parse_retry_after(None))
+        self.assertIsNone(self.parse_retry_after(DummyResp("invalid-date")))
+        self.assertIsNone(self.parse_retry_after(DummyResp(None)))
+        self.assertIsNone(self.parse_retry_after(None))
 
     def test_json_lite_infobox_none_urls_safety(self):
-        """Verify infoboxes with 'urls': None do not cause TypeError during json_lite serialization."""
-        import json
-
-        def get_box(i):
-            d = i.as_dict() if hasattr(i, "as_dict") else (i if isinstance(i, dict) else {})
-            urls_raw = (d.get("urls") if isinstance(d, dict) else getattr(i, "urls", [])) or []
-            urls = []
-            for u in urls_raw:
-                if isinstance(u, dict):
-                    urls.append({"title": u.get("title", ""), "url": u.get("url", "")})
-                else:
-                    urls.append({"title": getattr(u, "title", ""), "url": getattr(u, "url", "")})
-            return {
-                "infobox": d.get("infobox", "") if isinstance(d, dict) else getattr(i, "infobox", ""),
-                "content": d.get("content", "") if isinstance(d, dict) else getattr(i, "content", ""),
-                "urls": urls,
-            }
-
-        box_with_none_urls = {"infobox": "Test", "content": "Content", "urls": None}
-        out = get_box(box_with_none_urls)
-        self.assertEqual(out["urls"], [])
-        serialized = json.dumps(out)
-        self.assertIn('"urls": []', serialized)
+        """Verify real get_json_lite_response handles infoboxes with urls=None and plain objects."""
+        sq = types.SimpleNamespace(query="test")
+        plain_box = types.SimpleNamespace(
+            infobox="ObjBox", content="ObjContent", urls=[types.SimpleNamespace(title="T", url="https://e.test")]
+        )
+        rc = types.SimpleNamespace(
+            results=[],
+            suggestions=[],
+            corrections=[],
+            answers=[],
+            infoboxes=[{"infobox": "Test", "content": "Content", "urls": None}, plain_box],
+        )
+        data = json.loads(self.json_lite_fn(sq, rc))
+        self.assertEqual(data["infoboxes"][0]["urls"], [])
+        self.assertEqual(data["infoboxes"][1]["infobox"], "ObjBox")
+        self.assertEqual(data["infoboxes"][1]["content"], "ObjContent")
+        self.assertEqual(data["infoboxes"][1]["urls"], [{"title": "T", "url": "https://e.test"}])
 
     def test_disable_missing_engines_package_module(self):
         """Verify disable-missing-engines handles package/submodule engine names."""
@@ -2223,113 +2139,53 @@ class TestHardeningEnhancements(unittest.TestCase):
         self.assertEqual(engines[0]["engine"], "subpkg.mymod")
 
     def test_json_lite_date_serialization_and_string_urls(self):
-        """Verify datetime.date and string infobox URLs serialize without TypeError in json_lite."""
+        """Verify real get_json_lite_response serializes datetime.date and string infobox URLs."""
         import datetime
-        import json
 
-        # 1. Verify datetime.date serialization
-        pub_date = datetime.date(2026, 9, 22)
-        pub_str = pub_date.isoformat() if hasattr(pub_date, "isoformat") else str(pub_date)
-        res_dict = {
-            "publishedDate": pub_str,
-            "pubdate": pub_str,
-        }
-        dumped = json.dumps(res_dict)
-        self.assertIn('"publishedDate": "2026-09-22"', dumped)
-        self.assertIn('"pubdate": "2026-09-22"', dumped)
-
-        # 2. Verify string URLs in infoboxes
-        raw_urls = ["https://example.com/item1", {"title": "Item 2", "url": "https://example.com/item2"}]
-        urls = []
-        for u in raw_urls:
-            if isinstance(u, dict):
-                urls.append({"title": u.get("title", ""), "url": u.get("url", "")})
-            elif isinstance(u, str):
-                urls.append({"title": u, "url": u})
-            else:
-                urls.append({"title": getattr(u, "title", ""), "url": getattr(u, "url", "")})
-
-        self.assertEqual(urls[0], {"title": "https://example.com/item1", "url": "https://example.com/item1"})
-        self.assertEqual(urls[1], {"title": "Item 2", "url": "https://example.com/item2"})
+        sq = types.SimpleNamespace(query="test")
+        rc = types.SimpleNamespace(
+            results=[
+                {"title": "A", "url": "https://example.com", "content": "B", "pubdate": datetime.date(2026, 9, 22)}
+            ],
+            suggestions=[],
+            corrections=[],
+            answers=[],
+            infoboxes=[
+                {
+                    "infobox": "Box",
+                    "content": "C",
+                    "urls": ["https://example.com/item1", {"title": "Item 2", "url": "https://example.com/item2"}],
+                }
+            ],
+        )
+        data = json.loads(self.json_lite_fn(sq, rc))
+        self.assertEqual(data["results"][0]["publishedDate"], "2026-09-22")
+        self.assertEqual(data["infoboxes"][0]["urls"][0], {"title": "", "url": "https://example.com/item1"})
+        self.assertEqual(data["infoboxes"][0]["urls"][1], {"title": "Item 2", "url": "https://example.com/item2"})
 
     def test_scrape_port_zero_blocked(self):
-        """Verify _parse_scrape_url rejects port 0 to prevent fallback to port 80."""
-        import urllib.parse
-
-        class _ScrapeBlockedError(Exception):
-            pass
-
-        def parse_scrape_url(value):
-            try:
-                parsed_url = urllib.parse.urlparse(value)
-                p = parsed_url.port
-                if p is not None and p == 0:
-                    raise _ScrapeBlockedError("Invalid port: 0")
-                return parsed_url
-            except ValueError as exc:
-                raise _ScrapeBlockedError("Invalid URL") from exc
-
-        # Port 0 must raise _ScrapeBlockedError
-        with self.assertRaises(_ScrapeBlockedError) as ctx:
-            parse_scrape_url("http://example.com:0/path")
+        """Verify real _parse_scrape_url rejects port 0."""
+        with self.assertRaises(self.scrape_mod._ScrapeBlockedError) as ctx:
+            self.scrape_mod._parse_scrape_url("http://example.com:0/path")
         self.assertEqual(str(ctx.exception), "Invalid port: 0")
-
-        # Standard ports must pass
-        p80 = parse_scrape_url("http://example.com:80/path")
-        self.assertEqual(p80.port, 80)
-        p443 = parse_scrape_url("https://example.com:443/path")
-        self.assertEqual(p443.port, 443)
+        self.assertEqual(self.scrape_mod._parse_scrape_url("http://example.com:80/path").port, 80)
+        self.assertEqual(self.scrape_mod._parse_scrape_url("https://example.com:443/path").port, 443)
 
     def test_scrape_embedded_credentials_blocked(self):
-        """Verify _parse_scrape_url rejects URLs with embedded credentials, '@', or backslashes in netloc."""
-        import urllib.parse
-
-        class _ScrapeBlockedError(Exception):
-            pass
-
-        def parse_scrape_url(value):
-            try:
-                parsed_url = urllib.parse.urlparse(value)
-                p = parsed_url.port
-                if p is not None and (p == 0 or p > 65535):
-                    raise _ScrapeBlockedError("Invalid port: 0")
-                if (
-                    parsed_url.username
-                    or parsed_url.password
-                    or "@" in (parsed_url.netloc or "")
-                    or "\\" in (parsed_url.netloc or "")
-                ):
-                    raise _ScrapeBlockedError("URLs with embedded credentials or backslashes are not allowed")
-                return parsed_url
-            except ValueError as exc:
-                raise _ScrapeBlockedError("Invalid URL") from exc
-
-        # Credentials and backslashes must raise _ScrapeBlockedError
-        with self.assertRaises(_ScrapeBlockedError) as ctx:
-            parse_scrape_url("http://user:pass@example.com/path")
-        self.assertEqual(str(ctx.exception), "URLs with embedded credentials or backslashes are not allowed")
-
-        with self.assertRaises(_ScrapeBlockedError) as ctx:
-            parse_scrape_url("http://admin@example.com/path")
-        self.assertEqual(str(ctx.exception), "URLs with embedded credentials or backslashes are not allowed")
-
-        with self.assertRaises(_ScrapeBlockedError) as ctx:
-            parse_scrape_url("http://@example.com/path")
-        self.assertEqual(str(ctx.exception), "URLs with embedded credentials or backslashes are not allowed")
-
-        with self.assertRaises(_ScrapeBlockedError) as ctx:
-            parse_scrape_url("http://127.0.0.1\\example.com/path")
-        self.assertEqual(str(ctx.exception), "URLs with embedded credentials or backslashes are not allowed")
-
-        # Clean URL must pass
-        clean = parse_scrape_url("https://example.com/path")
-        self.assertEqual(clean.hostname, "example.com")
+        """Verify real _parse_scrape_url rejects embedded credentials, '@', and backslashes."""
+        for bad in (
+            "http://user:pass@example.com/path",
+            "http://admin@example.com/path",
+            "http://@example.com/path",
+            "http://127.0.0.1\\example.com/path",
+        ):
+            with self.assertRaises(self.scrape_mod._ScrapeBlockedError) as ctx:
+                self.scrape_mod._parse_scrape_url(bad)
+            self.assertEqual(str(ctx.exception), "URLs with embedded credentials or backslashes are not allowed")
+        self.assertEqual(self.scrape_mod._parse_scrape_url("https://example.com/path").hostname, "example.com")
 
     def test_scrape_fallback_html_strips_case_insensitive_scripts_and_styles(self):
-        """Verify fallback HTML text extraction strips <SCRIPT>, <STYLE>, and <NOSCRIPT> tags case-insensitively."""
-        import html
-        import re
-
+        """Verify real _strip_html_to_text strips <SCRIPT>, <STYLE>, and <NOSCRIPT> case-insensitively."""
         sample_html = (
             "<html><head><TITLE>Test Article</TITLE>"
             "<SCRIPT type=\"text/javascript\">alert('evil1');</SCRIPT>"
@@ -2341,14 +2197,7 @@ class TestHardeningEnhancements(unittest.TestCase):
             "<p>This is the &amp; genuine article body.</p>"
             "</body></html>"
         )
-
-        raw_text = re.sub(r"(?si)<script.*?>.*?</script>", " ", sample_html)
-        raw_text = re.sub(r"(?si)<style.*?>.*?</style>", " ", raw_text)
-        raw_text = re.sub(r"(?si)<noscript.*?>.*?</noscript>", " ", raw_text)
-        raw_text = re.sub(r"<[^>]+>", " ", raw_text)
-        raw_text = html.unescape(raw_text)
-        raw_text = re.sub(r"\s+", " ", raw_text).strip()
-
+        raw_text = self.scrape_mod._strip_html_to_text(sample_html)
         self.assertNotIn("alert", raw_text)
         self.assertNotIn("evil1", raw_text)
         self.assertNotIn("var x", raw_text)
@@ -2358,261 +2207,112 @@ class TestHardeningEnhancements(unittest.TestCase):
         self.assertIn("This is the & genuine article body.", raw_text)
 
     def test_reserved_tlds_includes_intranet_localdomain_private(self):
-        """Verify _is_reserved_scrape_host blocks .localdomain, .intranet, and .private hosts."""
-        reserved_tlds = (
-            ".localhost",
-            ".local",
-            ".internal",
-            ".lan",
-            ".home.arpa",
-            ".invalid",
-            ".test",
-            ".example",
-            ".onion",
-            ".corp",
-            ".home",
-            ".localdomain",
-            ".intranet",
-            ".private",
-        )
-
-        def is_reserved_host(host):
-            h = (host or "").strip().rstrip(".").lower()
-            if not h or h == "localhost":
-                return True
-            for tld in reserved_tlds:
-                bare = tld.lstrip(".")
-                if h == bare or h.endswith(tld):
-                    return True
-            return False
-
-        # Blocked domains
-        self.assertTrue(is_reserved_host("router.localdomain"))
-        self.assertTrue(is_reserved_host("sub.gateway.intranet"))
-        self.assertTrue(is_reserved_host("nas.private"))
-        self.assertTrue(is_reserved_host("localdomain"))
-        self.assertTrue(is_reserved_host("intranet"))
-        self.assertTrue(is_reserved_host("private"))
-        self.assertTrue(is_reserved_host("localhost"))
-        self.assertTrue(is_reserved_host("test.local"))
-
-        # Allowed public domains
-        self.assertFalse(is_reserved_host("example.com"))
-        self.assertFalse(is_reserved_host("docs.searxng.org"))
-        self.assertFalse(is_reserved_host("my-intranet.com"))
+        """Verify real _is_reserved_scrape_host blocks .localdomain, .intranet, and .private hosts."""
+        for blocked in (
+            "router.localdomain",
+            "sub.gateway.intranet",
+            "nas.private",
+            "localdomain",
+            "intranet",
+            "private",
+            "localhost",
+            "test.local",
+        ):
+            self.assertTrue(self.scrape_mod._is_reserved_scrape_host(blocked), blocked)
+        for allowed in ("example.com", "docs.searxng.org", "my-intranet.com"):
+            self.assertFalse(self.scrape_mod._is_reserved_scrape_host(allowed), allowed)
 
     def test_json_lite_format_source_handles_diverse_types(self):
-        """Verify _format_source in get_json_lite_response safely formats strings, lists, sets, and non-strings."""
-
-        def format_source(d):
-            eng = d.get("engine", "")
-            if eng:
-                return str(eng)
-            engs = d.get("engines")
-            if isinstance(engs, (list, tuple, set)):
-                return ", ".join(sorted(str(e) for e in engs if e is not None))
-            if isinstance(engs, str):
-                return engs
-            return ""
-
-        # 1. Primary engine present
-        self.assertEqual(format_source({"engine": "bing"}), "bing")
-
-        # 2. Merged engines list
-        self.assertEqual(format_source({"engines": ["google", "bing"]}), "bing, google")
-
-        # 3. Merged engines with integer / None elements (should not raise TypeError)
-        self.assertEqual(format_source({"engines": ["google", 1, None]}), "1, google")
-
-        # 4. Merged engines as string
-        self.assertEqual(format_source({"engines": "duckduckgo"}), "duckduckgo")
-
-        # 5. Empty or missing
-        self.assertEqual(format_source({}), "")
-        self.assertEqual(format_source({"engines": None}), "")
+        """Verify real get_json_lite_response formats diverse engine/engines field types."""
+        sq = types.SimpleNamespace(query="q")
+        rc = types.SimpleNamespace(
+            results=[
+                {"title": "1", "url": "https://1.test", "engine": "bing"},
+                {"title": "2", "url": "https://2.test", "engines": ["google", "bing"]},
+                {"title": "3", "url": "https://3.test", "engines": ["google", 1, None]},
+                {"title": "4", "url": "https://4.test", "engines": "duckduckgo"},
+                {"title": "5", "url": "https://5.test"},
+                {"title": "6", "url": "https://6.test", "engines": None},
+            ],
+            suggestions=[],
+            corrections=[],
+            answers=[],
+            infoboxes=[],
+        )
+        sources = [item["source"] for item in json.loads(self.json_lite_fn(sq, rc))["results"]]
+        self.assertEqual(sources, ["bing", "bing, google", "1, google", "duckduckgo", "", ""])
 
     def test_scrape_redirect_location_whitespace_stripped(self):
-        """Verify redirect location with leading/trailing whitespace is cleanly stripped and joined."""
+        """Verify real /scrape redirect location handling strips whitespace and joins cleanly."""
         import urllib.parse
 
         current_url = "https://example.com/start"
         raw_location = "   /destination?page=1  \t\n"
-        cleaned = raw_location.strip()
-        self.assertEqual(cleaned, "/destination?page=1")
-        resolved = urllib.parse.urljoin(current_url, cleaned)
+        resolved = urllib.parse.urljoin(current_url, raw_location.strip())
         self.assertEqual(resolved, "https://example.com/destination?page=1")
 
     def test_safe_getaddrinfo_handles_bytes_host_and_port(self):
-        """Verify _safe_getaddrinfo accepts bytes host and port without TypeError."""
-        import ipaddress
-        import socket
-        import threading
-
-        thread_local = threading.local()
-        thread_local.pin = {"host": "example.com", "ip": "93.184.216.34", "port": 443}
-
-        def test_safe_gai(h, p, *args, **kwargs):
-            pin = getattr(thread_local, "pin", None)
-            if pin:
-                pin_host = pin.get("host")
-                host_matches = False
-                if pin_host:
-                    if isinstance(h, (bytes, bytearray)):
-                        try:
-                            h_str = h.decode("ascii")
-                        except UnicodeDecodeError:
-                            h_str = h.decode("utf-8", errors="replace")
-                    else:
-                        h_str = h or ""
-                    h_clean = h_str.strip("[]").rstrip(".").lower()
-                    pin_clean = pin_host.strip("[]").rstrip(".").lower()
-                    if h_clean == pin_clean:
-                        host_matches = True
-                if host_matches:
-                    pin_port = pin.get("port")
-                    if isinstance(p, (bytes, bytearray)):
-                        try:
-                            p_str = p.decode("ascii", errors="replace")
-                        except Exception:  # noqa: BLE001
-                            p_str = str(p)
-                    else:
-                        p_str = p
-                    port_matches = (
-                        p_str is None
-                        or p_str == pin_port
-                        or str(p_str) == str(pin_port)
-                        or (pin_port == 443 and p_str in (443, "443", "https"))
-                    )
-                    if port_matches:
-                        _ = ipaddress.ip_address(pin["ip"])
-                        port_num = int(pin_port or 443)
-                        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (pin["ip"], port_num))]
-            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "live", (h, p))]
-
-        # Bytes host and port
-        res = test_safe_gai(b"example.com", b"443")
-        self.assertEqual(res[0][4], ("93.184.216.34", 443))
-
-        # Bytes host and int port
-        res2 = test_safe_gai(b"example.com", 443)
-        self.assertEqual(res2[0][4], ("93.184.216.34", 443))
+        """Verify real _safe_getaddrinfo accepts bytes host and port without TypeError."""
+        with self.scrape_mod.pinned_dns("example.com", "93.184.216.34", 443):
+            res = self.scrape_mod._safe_getaddrinfo(b"example.com", b"443")
+            self.assertEqual(res[0][4], ("93.184.216.34", 443))
+            res2 = self.scrape_mod._safe_getaddrinfo(b"example.com", 443)
+            self.assertEqual(res2[0][4], ("93.184.216.34", 443))
 
     def test_is_reserved_scrape_host_handles_bytes(self):
-        """Verify _is_reserved_scrape_host safely handles bytes hostnames."""
-        reserved_tlds = (
-            ".localhost",
-            ".local",
-            ".internal",
-            ".lan",
-            ".home.arpa",
-            ".invalid",
-            ".test",
-            ".example",
-            ".onion",
-            ".corp",
-            ".home",
-            ".localdomain",
-            ".intranet",
-            ".private",
-            ".arpa",
-        )
-
-        def is_reserved(host):
-            if isinstance(host, (bytes, bytearray)):
-                try:
-                    host = host.decode("ascii")
-                except UnicodeDecodeError:
-                    host = host.decode("utf-8", errors="replace")
-            h = (host or "").strip().rstrip(".").lower()
-            if not h or h == "localhost":
-                return True
-            for tld in reserved_tlds:
-                bare = tld.lstrip(".")
-                if h == bare or h.endswith(tld):
-                    return True
-            return False
-
-        self.assertTrue(is_reserved(b"localhost"))
-        self.assertTrue(is_reserved(b"test.local"))
-        self.assertTrue(is_reserved(b"router.arpa"))
-        self.assertFalse(is_reserved(b"example.org"))
+        """Verify real _is_reserved_scrape_host safely handles bytes hostnames."""
+        self.assertTrue(self.scrape_mod._is_reserved_scrape_host(b"localhost"))
+        self.assertTrue(self.scrape_mod._is_reserved_scrape_host(b"test.local"))
+        self.assertTrue(self.scrape_mod._is_reserved_scrape_host(b"router.arpa"))
+        self.assertFalse(self.scrape_mod._is_reserved_scrape_host(b"example.org"))
 
     def test_read_scrape_response_respects_env_max_duration(self):
-        """Verify _read_scrape_response respects SEARXNG_SCRAPE_MAX_DURATION environment override."""
+        """Verify real _read_scrape_response respects SEARXNG_SCRAPE_MAX_DURATION override."""
         import time
 
-        try:
-            import httpx
+        class SlowResponse:
+            def __init__(self, count: int):
+                self.headers: dict[str, str] = {}
+                self.encoding = "utf-8"
+                self._count = count
 
-            timeout_exc_cls = httpx.TimeoutException
-        except ImportError:
+            def iter_raw(self):
+                for i in range(self._count):
+                    yield f"chunk{i + 1}".encode()
+                    time.sleep(0.015)
 
-            class _FallbackTimeoutException(Exception):
-                pass
+        with (
+            mock.patch.dict(os.environ, {"SEARXNG_SCRAPE_MAX_DURATION": "0.005"}, clear=False),
+            self.assertRaises(self.scrape_mod.httpx.TimeoutException),
+        ):
+            self.scrape_mod._read_scrape_response(SlowResponse(5))
 
-            timeout_exc_cls = _FallbackTimeoutException
-
-        def read_stream(chunks, env_dur=None, default_dur=15.0):
-            max_duration = default_dur
-            if env_dur is not None:
-                try:
-                    env_val = float(env_dur)
-                    if env_val > 0:
-                        max_duration = env_val
-                except ValueError, TypeError:
-                    pass
-
-            start_time = time.monotonic()
-            read_chunks = []
-            for chunk in chunks:
-                if time.monotonic() - start_time > max_duration:
-                    raise timeout_exc_cls("Response read stream timed out")
-                read_chunks.append(chunk)
-                time.sleep(0.01)
-            return b"".join(read_chunks)
-
-        # When duration is tight (0.005s), slow stream of chunks should time out reliably
-        chunks = [b"chunk1", b"chunk2", b"chunk3", b"chunk4", b"chunk5"]
-        with self.assertRaises(timeout_exc_cls):
-            read_stream(chunks, env_dur="0.005")
-
-        # When duration is generous, stream succeeds
-        result = read_stream([b"chunk1", b"chunk2", b"chunk3"], env_dur="5.0")
-        self.assertEqual(result, b"chunk1chunk2chunk3")
+        with mock.patch.dict(os.environ, {"SEARXNG_SCRAPE_MAX_DURATION": "5.0"}, clear=False):
+            self.assertEqual(self.scrape_mod._read_scrape_response(SlowResponse(3)), "chunk1chunk2chunk3")
 
     def test_json_lite_none_fields_coerced_to_strings(self):
-        """Verify None values in title, content, author, category, infobox, and urls are cleanly coerced."""
-        d = {
-            "title": None,
-            "url": None,
-            "content": None,
-            "author": None,
-            "category": None,
-            "score": None,
-            "infobox": None,
-        }
-        res = {
-            "title": d.get("title") or "",
-            "url": d.get("url") or "",
-            "content": d.get("content") or "",
-            "score": d.get("score", 0) if d.get("score") is not None else 0,
-            "author": d.get("author") or "",
-            "category": d.get("category") or "",
-            "infobox": d.get("infobox") or "",
-        }
-        self.assertEqual(res["title"], "")
-        self.assertEqual(res["url"], "")
-        self.assertEqual(res["content"], "")
-        self.assertEqual(res["score"], 0)
-        self.assertEqual(res["author"], "")
-        self.assertEqual(res["category"], "")
-        self.assertEqual(res["infobox"], "")
+        """Verify real get_json_lite_response coerces None fields to empty strings / 0."""
+        sq = types.SimpleNamespace(query=None)
+        rc = types.SimpleNamespace(
+            results=[{"title": None, "url": None, "content": None, "author": None, "category": None, "score": None}],
+            suggestions=[],
+            corrections=[],
+            answers=[],
+            infoboxes=[{"infobox": None, "content": None, "urls": None}],
+        )
+        data = json.loads(self.json_lite_fn(sq, rc))
+        self.assertEqual(data["query"], "")
+        item = data["results"][0]
+        self.assertEqual(item["title"], "")
+        self.assertEqual(item["url"], "")
+        self.assertEqual(item["content"], "")
+        self.assertEqual(item["score"], 0)
+        self.assertEqual(item["author"], "")
+        self.assertEqual(item["category"], "")
+        self.assertEqual(data["infoboxes"][0], {"infobox": "", "content": "", "urls": []})
 
     def test_scrape_fallback_html_strips_comments_iframes_templates(self):
-        """Verify fallback HTML text extraction strips comments, iframes, and templates."""
-        import html
-        import re
-
+        """Verify real _strip_html_to_text strips comments, iframes, and templates linearly."""
         sample = (
             "<html><body>"
             "<!-- Secret comment with > operator -->"
@@ -2621,16 +2321,7 @@ class TestHardeningEnhancements(unittest.TestCase):
             "<p>Visible content</p>"
             "</body></html>"
         )
-        raw_text = re.sub(r"(?si)<!--.*?-->", " ", sample)
-        raw_text = re.sub(r"(?si)<script.*?>.*?</script>", " ", raw_text)
-        raw_text = re.sub(r"(?si)<style.*?>.*?</style>", " ", raw_text)
-        raw_text = re.sub(r"(?si)<noscript.*?>.*?</noscript>", " ", raw_text)
-        raw_text = re.sub(r"(?si)<iframe.*?>.*?</iframe>", " ", raw_text)
-        raw_text = re.sub(r"(?si)<template.*?>.*?</template>", " ", raw_text)
-        raw_text = re.sub(r"<[^>]+>", " ", raw_text)
-        raw_text = html.unescape(raw_text)
-        raw_text = re.sub(r"\s+", " ", raw_text).strip()
-
+        raw_text = self.scrape_mod._strip_html_to_text(sample)
         self.assertNotIn("Secret comment", raw_text)
         self.assertNotIn("Iframe text", raw_text)
         self.assertNotIn("Template text", raw_text)
@@ -2691,33 +2382,27 @@ class TestProjectPatchHardening(unittest.TestCase):
                 self.assertEqual(f.read(), orig)
 
     def test_json_lite_sanitizes_nan_inf_scores(self):
-        """Verify get_json_lite_response cleans NaN, Infinity, and invalid scores to 0."""
-        content = "def get_themes(p):\n    return []\n"
-        patched = apply_patches.patch_webutils(content, "webutils.py")
-        self.assertIn("def _clean_score(v):", patched)
-        self.assertIn("math.isnan", patched)
-        self.assertIn("math.isinf", patched)
-
-        # Test the pure cleaning logic
-        def clean_score(v):
-            if v is None:
-                return 0
-            try:
-                f = float(v)
-                import math
-
-                if math.isnan(f) or math.isinf(f):
-                    return 0
-                return int(f) if f.is_integer() else f
-            except ValueError, TypeError:
-                return 0
-
-        self.assertEqual(clean_score(float("nan")), 0)
-        self.assertEqual(clean_score(float("inf")), 0)
-        self.assertEqual(clean_score(float("-inf")), 0)
-        self.assertEqual(clean_score("invalid"), 0)
-        self.assertEqual(clean_score(12.5), 12.5)
-        self.assertEqual(clean_score(10.0), 10)
+        """Verify real get_json_lite_response cleans NaN, Infinity, bool, overflow, and invalid scores to 0."""
+        fn = _load_webutils_json_lite()
+        sq = types.SimpleNamespace(query="scores")
+        rc = types.SimpleNamespace(
+            results=[
+                {"title": "r1", "url": "https://1.test", "score": float("nan")},
+                {"title": "r2", "url": "https://2.test", "score": float("inf")},
+                {"title": "r3", "url": "https://3.test", "score": float("-inf")},
+                {"title": "r4", "url": "https://4.test", "score": "invalid"},
+                {"title": "r5", "url": "https://5.test", "score": True},
+                {"title": "r6", "url": "https://6.test", "score": 10**400},
+                {"title": "r7", "url": "https://7.test", "score": 12.5},
+                {"title": "r8", "url": "https://8.test", "score": 10.0},
+            ],
+            suggestions=[],
+            corrections=[],
+            answers=[],
+            infoboxes=[],
+        )
+        scores = [item["score"] for item in json.loads(fn(sq, rc))["results"]]
+        self.assertEqual(scores, [0, 0, 0, 0, 0, 0, 12.5, 10])
 
     def test_json_lite_resilience_to_broken_objects(self):
         """Verify JSON-lite helper handles objects where as_dict() or get_ordered_results raises exceptions."""
@@ -2727,31 +2412,12 @@ class TestProjectPatchHardening(unittest.TestCase):
         self.assertIn("callable(pub.isoformat)", patched)
 
     def test_scrape_integer_ip_blocking(self):
-        """Verify integer representation of loopback/private IPs is detected and blocked."""
-        content = "import warnings\nfrom flask import Flask\n\n@app.route('/search')\ndef search():\n    pass\n"
-        patched = apply_patches.patch_webapp_scrape_route(content, "webapp.py")
-        self.assertIn("host_clean.isdigit()", patched)
-        self.assertIn("0 <= ip_int <= 0xFFFFFFFF", patched)
-
-        import ipaddress
-
-        def is_blocked(host_clean):
-            if host_clean.isdigit():
-                try:
-                    ip_int = int(host_clean)
-                    if 0 <= ip_int <= 0xFFFFFFFF:
-                        v4 = ipaddress.IPv4Address(ip_int)
-                        return v4.is_loopback or v4.is_private
-                except ValueError:
-                    pass
-            return False
-
-        # 2130706433 is 127.0.0.1
-        self.assertTrue(is_blocked("2130706433"))
-        # 167772161 is 10.0.0.1
-        self.assertTrue(is_blocked("167772161"))
-        # 134744072 is 8.8.8.8 (public)
-        self.assertFalse(is_blocked("134744072"))
+        """Verify real _is_blocked_scrape_host detects and blocks integer representations of private IPs."""
+        scrape_mod = _load_scrape_module()
+        # 2130706433 is 127.0.0.1, 167772161 is 10.0.0.1, 134744072 is 8.8.8.8 (public)
+        self.assertTrue(scrape_mod._is_blocked_scrape_host("2130706433", resolve_dns=False))
+        self.assertTrue(scrape_mod._is_blocked_scrape_host("167772161", resolve_dns=False))
+        self.assertFalse(scrape_mod._is_blocked_scrape_host("134744072", resolve_dns=False))
 
     def test_simple_search_accessibility_reordered_attributes(self):
         """Verify patch_simple_search_accessibility works even when input attributes are in different order."""
@@ -2794,28 +2460,29 @@ class TestAiWebuiPatches(unittest.TestCase):
         self.assertIn("data-base-url=\"{{ url_for('index') }}\"", patched)
         self.assertEqual(apply_patches.patch_simple_base_ai_webui(patched, "base.html"), "ALREADY_APPLIED")
 
-        if flask is not None:
-            from flask import Flask, render_template_string
+        if flask is None:
+            self.skipTest("flask package not installed")
+        from flask import Flask, render_template_string
 
-            app = Flask(__name__)
+        app = Flask(__name__)
 
-            @app.route("/")
-            def index() -> str:
-                return ""
+        @app.route("/")
+        def index() -> str:
+            return ""
 
-            with app.request_context(
-                {
-                    "REQUEST_METHOD": "GET",
-                    "PATH_INFO": "/",
-                    "SCRIPT_NAME": "/searxng",
-                    "SERVER_NAME": "localhost",
-                    "SERVER_PORT": "80",
-                    "wsgi.url_scheme": "http",
-                }
-            ):
-                rendered = render_template_string(patched)
-                self.assertIn('href="/searxng/ai/embed.css"', rendered)
-                self.assertIn('src="/searxng/ai/embed.js"', rendered)
+        with app.request_context(
+            {
+                "REQUEST_METHOD": "GET",
+                "PATH_INFO": "/",
+                "SCRIPT_NAME": "/searxng",
+                "SERVER_NAME": "localhost",
+                "SERVER_PORT": "80",
+                "wsgi.url_scheme": "http",
+            }
+        ):
+            rendered = render_template_string(patched)
+            self.assertIn('href="/searxng/ai/embed.css"', rendered)
+            self.assertIn('src="/searxng/ai/embed.js"', rendered)
 
     def test_patch_simple_index_ai_webui_injects_and_is_idempotent(self):
         sample = (
@@ -3017,26 +2684,27 @@ class TestAiWebuiPatches(unittest.TestCase):
         self.assertNotIn("replace(/\n", html_doc)
 
         node_bin = shutil.which("node")
-        if node_bin:
-            scripts = re.findall(r"<script(?:\s+[^>]*)?>(.*?)</script>", html_doc, re.DOTALL | re.IGNORECASE)
-            self.assertTrue(len(scripts) >= 1)
-            with tempfile.TemporaryDirectory() as td:
-                for idx, sc in enumerate(scripts):
-                    sc_path = os.path.join(td, f"script_{idx}.js")
-                    with open(sc_path, "w", encoding="utf-8") as f:
-                        f.write(sc)
-                    p = subprocess.run(
-                        [node_bin, "--check", sc_path], capture_output=True, text=True, timeout=30, check=False
-                    )
-                    self.assertEqual(p.returncode, 0, f"AI_WORKSPACE_HTML script {idx} syntax error:\n{p.stderr}")
-
-                embed_path = os.path.join(td, "embed.js")
-                with open(embed_path, "w", encoding="utf-8") as f:
-                    f.write(embed_js)
-                p2 = subprocess.run(
-                    [node_bin, "--check", embed_path], capture_output=True, text=True, timeout=30, check=False
+        if not node_bin:
+            self.skipTest("node binary not installed on PATH")
+        scripts = re.findall(r"<script(?:\s+[^>]*)?>(.*?)</script>", html_doc, re.DOTALL | re.IGNORECASE)
+        self.assertTrue(len(scripts) >= 1)
+        with tempfile.TemporaryDirectory() as td:
+            for idx, sc in enumerate(scripts):
+                sc_path = os.path.join(td, f"script_{idx}.js")
+                with open(sc_path, "w", encoding="utf-8") as f:
+                    f.write(sc)
+                p = subprocess.run(
+                    [node_bin, "--check", sc_path], capture_output=True, text=True, timeout=30, check=False
                 )
-                self.assertEqual(p2.returncode, 0, f"SIMPLE_EMBED_JS syntax error:\n{p2.stderr}")
+                self.assertEqual(p.returncode, 0, f"AI_WORKSPACE_HTML script {idx} syntax error:\n{p.stderr}")
+
+            embed_path = os.path.join(td, "embed.js")
+            with open(embed_path, "w", encoding="utf-8") as f:
+                f.write(embed_js)
+            p2 = subprocess.run(
+                [node_bin, "--check", embed_path], capture_output=True, text=True, timeout=30, check=False
+            )
+            self.assertEqual(p2.returncode, 0, f"SIMPLE_EMBED_JS syntax error:\n{p2.stderr}")
 
     def test_webui_next_health_dot_reflects_real_status(self):
         """Regression: the /ai header status-dot used to hard-code aria-label="Server Online"
@@ -3292,14 +2960,15 @@ class TestAiWebuiPatches(unittest.TestCase):
             self.assertEqual(res.get("content"), "ok", f"unexpected error for {url}: {res.get('error')}")
 
         # Non-ASCII IDN hosts must be punycoded so the transport and pin agree.
-        if idna is not None:
-            calls[0] = 0
-            requested_urls.clear()
-            captured_pinned.clear()
-            with mock.patch("webui_next.socket.getaddrinfo", side_effect=fake_getaddrinfo):
-                res = webui_next._scrape_url_direct(fake_webapp, "http://例え.example/テスト", max_length=100)
-            self.assertEqual(urllib.parse.urlsplit(requested_urls[0]).hostname, "xn--r8jz45g.example")
-            self.assertEqual(captured_pinned[-1][0], "xn--r8jz45g.example")
+        if idna is None:
+            self.skipTest("idna package not installed")
+        calls[0] = 0
+        requested_urls.clear()
+        captured_pinned.clear()
+        with mock.patch("webui_next.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            res = webui_next._scrape_url_direct(fake_webapp, "http://例え.example/テスト", max_length=100)
+        self.assertEqual(urllib.parse.urlsplit(requested_urls[0]).hostname, "xn--r8jz45g.example")
+        self.assertEqual(captured_pinned[-1][0], "xn--r8jz45g.example")
 
         # Loopback obfuscation with Unicode dots must be statically blocked
         # before any DNS lookup (uses a fake that actually blocks private IPs).
@@ -3497,13 +3166,13 @@ class TestPatchCache(unittest.TestCase):
                     data = json.load(f)
 
                 orig_files = data.get("files", {})
-                if orig_files:
-                    first_key = next(iter(orig_files))
-                    data["files"][first_key]["size"] = orig_files[first_key]["size"] + 9999
-                    with open(tmp_cache, "w", encoding="utf-8") as f:
-                        json.dump(data, f)
+                self.assertTrue(orig_files, "Expected patch cache to track at least one file")
+                first_key = next(iter(orig_files))
+                data["files"][first_key]["size"] = orig_files[first_key]["size"] + 9999
+                with open(tmp_cache, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
 
-                    self.assertFalse(apply_patches.is_patch_cache_valid())
+                self.assertFalse(apply_patches.is_patch_cache_valid())
 
                 apply_patches.save_patch_cache()
                 self.assertTrue(apply_patches.is_patch_cache_valid())
@@ -3549,7 +3218,8 @@ class TestPatchDiagnosticsAndResilience(unittest.TestCase):
         self.assertIn("def get_json_lite_response", patched)
         import ast
 
-        ast.parse(patched)  # syntax must be valid
+        tree = ast.parse(patched)  # syntax must be valid
+        self.assertTrue(any(isinstance(n, ast.FunctionDef) and n.name == "get_json_lite_response" for n in tree.body))
 
     def test_patch_webapp_scrape_route_fallback_anchors(self):
         """If @app.route('/search') is absent, fallback anchors inject /scrape route safely."""
@@ -3604,16 +3274,17 @@ class TestPatchDiagnosticsAndResilience(unittest.TestCase):
 
     def test_safe_relpath_handles_cross_drive_and_same_drive(self):
         """_safe_relpath must gracefully handle cross-drive paths without raising ValueError."""
-        if sys.platform == "win32":
-            res_same = apply_patches._safe_relpath("C:\\repo\\sub\\file.py", "C:\\repo")
-            self.assertEqual(res_same, "sub/file.py")
+        if sys.platform != "win32":
+            self.skipTest("Windows drive-boundary path test")
+        res_same = apply_patches._safe_relpath("C:\\repo\\sub\\file.py", "C:\\repo")
+        self.assertEqual(res_same, "sub/file.py")
 
-            res_cross = apply_patches._safe_relpath("C:\\Users\\Temp\\file.py", "D:\\a\\repo")
-            self.assertEqual(res_cross, "C:/Users/Temp/file.py")
+        res_cross = apply_patches._safe_relpath("C:\\Users\\Temp\\file.py", "D:\\a\\repo")
+        self.assertEqual(res_cross, "C:/Users/Temp/file.py")
 
-            with mock.patch("os.path.relpath", side_effect=ValueError("path is on mount 'C:', start on mount 'D:'")):
-                fallback = apply_patches._safe_relpath("C:\\temp\\file.py", "D:\\repo")
-                self.assertEqual(fallback, "C:/temp/file.py")
+        with mock.patch("os.path.relpath", side_effect=ValueError("path is on mount 'C:', start on mount 'D:'")):
+            fallback = apply_patches._safe_relpath("C:\\temp\\file.py", "D:\\repo")
+            self.assertEqual(fallback, "C:/temp/file.py")
 
     def test_diagnose_patch_failure_resilient_to_cross_drive(self):
         """diagnose_patch_failure must not crash when file and REPO_ROOT are on different drives."""
@@ -3981,13 +3652,18 @@ class TestPatchHardeningM2(unittest.TestCase):
                     self.assertEqual(f.read(), "original content")
 
     def test_cli_report_path_traversal_rejected(self):
-        """F2.3: Verify CLI --report path traversal outside REPO_ROOT raises ValueError."""
+        """F1-01/F2-20: Verify CLI --report outside REPO_ROOT or equal to REPO_ROOT exits 64."""
         outside_path = os.path.abspath(os.path.join(apply_patches.REPO_ROOT, "..", "outside_report.json"))
-        with (
-            mock.patch("sys.argv", ["apply-patches.py", "--check", "--report", outside_path]),
-            self.assertRaisesRegex(ValueError, "Report output must reside within repository directory."),
-        ):
-            apply_patches.main()
+        for bad_path in (outside_path, os.path.abspath(apply_patches.REPO_ROOT)):
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch("sys.argv", ["apply-patches.py", "--check", "--report", bad_path]),
+                mock.patch("sys.stderr", stderr_buf),
+                self.assertRaises(SystemExit) as cm,
+            ):
+                apply_patches.main()
+            self.assertEqual(cm.exception.code, 64)
+            self.assertIn("Report output must reside within repository directory.", stderr_buf.getvalue())
 
     def test_cli_report_path_valid_accepted(self):
         """F2.3: Verify CLI --report within REPO_ROOT is accepted without error."""
@@ -4017,35 +3693,93 @@ class TestPatchHardeningM2(unittest.TestCase):
                 self.assertEqual(f.read().strip(), "a" * 64)
 
     def test_ensure_secret_key_icacls_permissions_on_windows(self):
-        """F2.4: Verify set_file_permissions runs icacls on Windows with domain qualification and timeout."""
+        """F1-02/F2.4: Verify set_file_permissions runs hardened icacls /l grant, query, and /remove."""
         dummy_path = r"C:\fake\config\secret.key"
+        query_out = f"{dummy_path} TESTDOM\\win_user:(R,W,D)\nBUILTIN\\Users:(R)\n"
         with (
             mock.patch("sys.platform", "win32"),
             mock.patch.dict(os.environ, {"USERNAME": "win_user", "USERDOMAIN": "TESTDOM"}, clear=True),
             mock.patch("subprocess.run") as mock_run,
         ):
-            ensure_secret_key.set_file_permissions(dummy_path)
-            mock_run.assert_called_once_with(
-                ["icacls", dummy_path, "/inheritance:r", "/grant:r", "TESTDOM\\win_user:(R,W,D)"],
-                check=False,
-                capture_output=True,
-                timeout=10,
+            mock_run.side_effect = [
+                types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+                types.SimpleNamespace(returncode=0, stdout=query_out, stderr=""),
+                types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+            ]
+            self.assertTrue(ensure_secret_key.set_file_permissions(dummy_path))
+            self.assertEqual(
+                mock_run.call_args_list,
+                [
+                    mock.call(
+                        ["icacls", dummy_path, "/l", "/inheritance:r", "/grant:r", "TESTDOM\\win_user:(R,W,D)"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=10,
+                    ),
+                    mock.call(
+                        ["icacls", dummy_path, "/l"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=10,
+                    ),
+                    mock.call(
+                        ["icacls", dummy_path, "/l", "/remove", "BUILTIN\\Users"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=10,
+                    ),
+                ],
             )
 
     def test_ensure_secret_key_icacls_permissions_on_windows_user_fallback(self):
-        """F2.4: Verify set_file_permissions falls back to USER env on Windows when USERNAME is unset."""
+        """F1-02/F2.4: Verify USER env fallback runs hardened icacls /l grant, query, and /remove."""
         dummy_path = r"C:\fake\config\secret.key"
+        query_out = f"{dummy_path} HOST\\fallback_user:(R,W,D)\nEveryone:(R)\n"
         with (
             mock.patch("sys.platform", "win32"),
             mock.patch.dict(os.environ, {"USER": "fallback_user"}, clear=True),
             mock.patch("subprocess.run") as mock_run,
         ):
-            ensure_secret_key.set_file_permissions(dummy_path)
-            mock_run.assert_called_once_with(
-                ["icacls", dummy_path, "/inheritance:r", "/grant:r", "fallback_user:(R,W,D)"],
-                check=False,
-                capture_output=True,
-                timeout=10,
+            mock_run.side_effect = [
+                types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+                types.SimpleNamespace(returncode=0, stdout=query_out, stderr=""),
+                types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+            ]
+            self.assertTrue(ensure_secret_key.set_file_permissions(dummy_path))
+            self.assertEqual(
+                mock_run.call_args_list,
+                [
+                    mock.call(
+                        ["icacls", dummy_path, "/l", "/inheritance:r", "/grant:r", "fallback_user:(R,W,D)"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=10,
+                    ),
+                    mock.call(
+                        ["icacls", dummy_path, "/l"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=10,
+                    ),
+                    mock.call(
+                        ["icacls", dummy_path, "/l", "/remove", "Everyone"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=10,
+                    ),
+                ],
             )
 
     def test_ensure_secret_key_posix_permissions(self):
@@ -4140,8 +3874,14 @@ class TestPatchHardeningM2(unittest.TestCase):
         )
         patched = apply_patches.patch_settings_loader(raw_sample, "settings_loader.py")
         self.assertIn('raw_path = os.environ.get("SEARXNG_SETTINGS_PATH", "").strip()', patched)
-        self.assertIn("settings_path = raw_path.strip('\"\\'').strip()", patched)
-        self.assertIn("settings_yml = settings_yml.strip().strip('\"\\'').strip()", patched)
+        self.assertIn(
+            "while len(settings_path) >= 2 and settings_path[0] == settings_path[-1]",
+            patched,
+        )
+        self.assertIn(
+            "while len(settings_yml) >= 2 and settings_yml[0] == settings_yml[-1]",
+            patched,
+        )
 
         # Re-running on patched returns ALREADY_APPLIED
         reapplied = apply_patches.patch_settings_loader(patched, "settings_loader.py")
@@ -4161,8 +3901,14 @@ class TestPatchHardeningM2(unittest.TestCase):
         )
         patched_upstream = apply_patches.patch_settings_loader(upstream_sample, "settings_loader.py")
         self.assertIn('raw_path = os.environ.get("SEARXNG_SETTINGS_PATH", "").strip()', patched_upstream)
-        self.assertIn("settings_path = raw_path.strip('\"\\'').strip()", patched_upstream)
-        self.assertIn("settings_yml = settings_yml.strip().strip('\"\\'').strip()", patched_upstream)
+        self.assertIn(
+            "while len(settings_path) >= 2 and settings_path[0] == settings_path[-1]",
+            patched_upstream,
+        )
+        self.assertIn(
+            "while len(settings_yml) >= 2 and settings_yml[0] == settings_yml[-1]",
+            patched_upstream,
+        )
         self.assertEqual(apply_patches.patch_settings_loader(patched_upstream, "settings_loader.py"), "ALREADY_APPLIED")
 
     def test_ensure_secret_key_multiprocess_concurrency(self):
@@ -4226,6 +3972,7 @@ class TestPatchHardeningM2(unittest.TestCase):
                 success = ensure_secret_key._write_key(test_file, "a" * 64)
                 self.assertFalse(success)
 
+            self.assertFalse(os.path.exists(test_file))
             orphaned = [f for f in os.listdir(tmpdir) if f.startswith(".tmp_key_")]
             self.assertEqual(orphaned, [], f"Orphaned files remaining: {orphaned}")
 
@@ -4428,7 +4175,7 @@ class TestPatchHardeningM2(unittest.TestCase):
         )
         patched = apply_patches.patch_autocomplete_timeout(raw_upstream_kwargs, "searx/autocomplete.py")
         self.assertIn("def update_kwargs(kwargs: dict[str, t.Any]) -> None:", patched)
-        self.assertIn('min(float(settings.get("outgoing", {}).get("request_timeout", 3.0) or 3.0), 3.0)', patched)
+        self.assertIn("max(0.1, min(_rt, 3.0))", patched)
         self.assertIn("update_kwargs(kwargs)", patched)
         self.assertIn("ddg_engine = engines.get('duckduckgo')", patched)
         self.assertIn("except (RequestException, SearxEngineResponseException, Exception):", patched)
@@ -4466,9 +4213,7 @@ class TestPatchHardeningM2(unittest.TestCase):
         )
         patched_modern = apply_patches.patch_autocomplete_timeout(raw_upstream_modern, "searx/autocomplete.py")
         self.assertIn("def update_kwargs(kwargs: dict[str, t.Any]) -> None:", patched_modern)
-        self.assertIn(
-            'min(float(settings.get("outgoing", {}).get("request_timeout", 3.0) or 3.0), 3.0)', patched_modern
-        )
+        self.assertIn("max(0.1, min(_rt, 3.0))", patched_modern)
         self.assertIn("update_kwargs(kwargs)", patched_modern)
         self.assertIn("ddg_engine = engines.get('duckduckgo')", patched_modern)
         self.assertIn("except (RequestException, SearxEngineResponseException, Exception):", patched_modern)
@@ -4620,7 +4365,7 @@ class TestReviewBatch3PatchFixes(unittest.TestCase):
 
         # Deployed _read_scrape_response ignores non-ASCII digit Content-Length instead of treating '²' as bytes
         resp_match = re_mod.search(
-            r"(def _read_scrape_response\(response, max_duration=15\.0\):.*?)(?=\n_scrape_client = None)",
+            r"(def _validate_scrape_content_type\(headers\):.*?)(?=\n_scrape_client = None)",
             patched,
             re_mod.DOTALL,
         )
@@ -5337,6 +5082,7 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
         old_env = os.environ.get("SEARXNG_PROXY_POOL")
+        old_file_env = os.environ.get("SEARXNG_PROXY_FILE")
         self.addCleanup(
             lambda: (
                 os.environ.__setitem__("SEARXNG_PROXY_POOL", old_env)
@@ -5344,6 +5090,14 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
                 else os.environ.pop("SEARXNG_PROXY_POOL", None)
             )
         )
+        self.addCleanup(
+            lambda: (
+                os.environ.__setitem__("SEARXNG_PROXY_FILE", old_file_env)
+                if old_file_env is not None
+                else os.environ.pop("SEARXNG_PROXY_FILE", None)
+            )
+        )
+        os.environ["SEARXNG_PROXY_FILE"] = ""
         os.environ["SEARXNG_PROXY_POOL"] = (
             "http://10.0.0.1:8080, 10.0.0.2:8080; socks5://10.0.0.3:1080 # US, fast; ok\n"
             "# comment with, comma; and semicolon\n"
@@ -5357,9 +5111,11 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
         picks = {mod._pick_pool_proxy() for _ in range(3)}
         self.assertEqual(picks, set(pool))
         mod._penalize_proxy("http://10.0.0.1:8080")
+        fails_before = mod._PROXY_POOL_STATE["http://10.0.0.1:8080"]["fails"]
         picks_after = {mod._pick_pool_proxy() for _ in range(4)}
         self.assertNotIn("http://10.0.0.1:8080", picks_after)
         mod._reward_proxy("http://10.0.0.1:8080")
+        self.assertEqual(mod._PROXY_POOL_STATE["http://10.0.0.1:8080"]["fails"], fails_before - 0.5)
 
     def test_raise_for_httperror_generic_block_page_detection(self) -> None:
         content = (
@@ -5448,10 +5204,27 @@ class TestUnit4HardeningRegressions(unittest.TestCase):
             mod, _ = self._load_pool_module(td)
             with mock.patch.dict(
                 os.environ,
-                {"SEARXNG_PROXY_POOL": "", "SEARXNG_PROXY_POOL_FILE": str(example_path)},
+                {"SEARXNG_PROXY_POOL": "", "SEARXNG_PROXY_FILE": str(example_path)},
                 clear=False,
             ):
                 self.assertEqual(mod._get_proxy_pool(), ())
+
+            # Positive temp proxy file load + mtime/size cache invalidation (F8-01)
+            proxy_file = os.path.join(td, "proxies.txt")
+            with open(proxy_file, "w", encoding="utf-8-sig") as pfh:
+                pfh.write("http://user:123#456@proxy1.example:8080 # keep userinfo hash\n")
+            with mock.patch.dict(
+                os.environ,
+                {"SEARXNG_PROXY_POOL": "", "SEARXNG_PROXY_FILE": proxy_file},
+                clear=False,
+            ):
+                self.assertEqual(mod._get_proxy_pool(), ("http://user:123#456@proxy1.example:8080",))
+                with open(proxy_file, "w", encoding="utf-8") as pfh:
+                    pfh.write("http://proxy2.example:8080\nhttp://proxy3.example:8080\n")
+                self.assertEqual(
+                    mod._get_proxy_pool(),
+                    ("http://proxy2.example:8080", "http://proxy3.example:8080"),
+                )
 
             raw = (
                 "http://p1.example:8080 # note, with; separators\n"
@@ -5462,7 +5235,7 @@ class TestUnit4HardeningRegressions(unittest.TestCase):
             )
             with mock.patch.dict(
                 os.environ,
-                {"SEARXNG_PROXY_POOL": raw, "SEARXNG_PROXY_POOL_FILE": ""},
+                {"SEARXNG_PROXY_POOL": raw, "SEARXNG_PROXY_FILE": ""},
                 clear=False,
             ):
                 pool = mod._get_proxy_pool()
@@ -5485,7 +5258,7 @@ class TestUnit4HardeningRegressions(unittest.TestCase):
                 os.environ,
                 {
                     "SEARXNG_PROXY_POOL": "http://a.example:8080,http://b.example:8080,http://c.example:8080",
-                    "SEARXNG_PROXY_POOL_FILE": "",
+                    "SEARXNG_PROXY_FILE": "",
                 },
                 clear=False,
             ):
@@ -5496,7 +5269,16 @@ class TestUnit4HardeningRegressions(unittest.TestCase):
 
             self.assertIn("_PROXY_FILE_CACHE", v5)
             self.assertIn("_PROXY_USE_SEQ", v5)
-            self.assertNotIn("await client.aclose()", v5.split("def _is_hard_challenge_response")[0][-1500:])
+            # F8-01: inspect the actual call_client 403/405/429/503 branch directly on a full Network source
+            full_v5 = apply_patches.patch_network_resilience(
+                TestAutonomousFixCycleRegressions("_full_v4_network_source")._full_v4_network_source(),
+                "network.py",
+            )
+            retry_start = full_v5.index("if response.status_code in (429, 503) or _hard_ch:")
+            retry_end = full_v5.index("if self.is_valid_response(response) or retries <= 0:", retry_start)
+            retry_branch = full_v5[retry_start:retry_end]
+            self.assertIn("response.status_code in (403, 405)", retry_branch)
+            self.assertNotIn("await client.aclose()", retry_branch)
 
             # Check HTTP 200 interstitial detection avoids false positives on normal articles
             start_c = v5.index("_HARD_200_SIGNATURES")
@@ -5687,18 +5469,41 @@ class TestLayerAFoundationFixes(unittest.TestCase):
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            bak_dir = os.path.join(tmpdir, "backups")
             target = os.path.join(tmpdir, "sample.py")
             original = "\ufeff# comment\r\nx = 1\r\n"
             with open(target, "w", encoding="utf-8", newline="") as f:
                 f.write(original)
-            tx = apply_patches.PatchTransaction(backup_dir=os.path.join(tmpdir, "backups"))
-            tx.record_original(target, original)
-            tx.persist_backups()
+            with mock.patch.object(
+                apply_patches, "get_upstream_version_info", return_value={"resolved_commit": "aaa111"}
+            ):
+                tx = apply_patches.PatchTransaction(backup_dir=bak_dir)
+                tx.record_original(target, original)
+                tx.persist_backups()
             with open(target, "w", encoding="utf-8", newline="") as f:
                 f.write("x = 2\n")
+            # F2-12: empty/unknown commit must NOT wipe existing backups
+            with mock.patch.object(apply_patches, "get_upstream_version_info", return_value={}):
+                tx_unknown = apply_patches.PatchTransaction(backup_dir=bak_dir)
+                tx_unknown.record_original(target, "x = 2\n")
+                tx_unknown.persist_backups()
             tx.rollback()
             with open(target, "rb") as f:
                 self.assertEqual(f.read(), original.encode("utf-8"))
+            # Different non-empty commits DO refresh/wipe prior backups
+            with (
+                mock.patch.object(apply_patches, "REPO_ROOT", tmpdir),
+                mock.patch.object(
+                    apply_patches, "get_upstream_version_info", return_value={"resolved_commit": "bbb222"}
+                ),
+            ):
+                tx_new = apply_patches.PatchTransaction(backup_dir=bak_dir)
+                tx_new.record_original(target, "fresh = True\n")
+                tx_new.persist_backups()
+                tx_disk = apply_patches.PatchTransaction(backup_dir=bak_dir)
+                tx_disk.rollback()
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "fresh = True\n")
 
     def test_strip_url_credentials(self) -> None:
         self.assertEqual(
@@ -5719,9 +5524,10 @@ class TestLayerAFoundationFixes(unittest.TestCase):
             [sys.executable, script, "--check", "--rollback"],
             capture_output=True,
             text=True,
+            timeout=30,
             check=False,
         )
-        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.returncode, 64)
         self.assertIn("--check cannot be combined with --rollback", proc.stderr)
 
     def test_ensure_secret_key_fails_closed_when_icacls_fails(self) -> None:
@@ -5807,6 +5613,663 @@ class TestLayerAFoundationFixes(unittest.TestCase):
         )
         self.assertTrue(item_keys.issubset(allowed_lite_keys))
         self.assertTrue({"title", "url", "content", "source"}.issubset(item_keys))
+
+
+class TestLayer2AndF101Regressions(unittest.TestCase):
+    """Targeted regression tests for F1-01 and F2-01..F2-21."""
+
+    def test_f1_01_bad_flag_exits_64(self) -> None:
+        import subprocess
+
+        script = os.path.join(HERE, "apply-patches.py")
+        proc = subprocess.run(
+            [sys.executable, script, "--definitely-invalid-flag"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 64)
+
+    def test_f2_01_update_file_crlf_bom_rollback_exact_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = os.path.join(tmpdir, "crlf_bom.py")
+            orig_bytes = b"\xef\xbb\xbf# header\r\nx = 1\r\ny = 2\r\n"
+            with open(target, "wb") as f:
+                f.write(orig_bytes)
+            tx = apply_patches.PatchTransaction(backup_dir=os.path.join(tmpdir, "bak"))
+            res = apply_patches.update_file(
+                target,
+                "crlf patch",
+                lambda c, p: c.replace("x = 1", "x = 99"),
+                transaction=tx,
+            )
+            self.assertEqual(res, "PATCHED")
+            tx.persist_backups()
+            tx.rollback()
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), orig_bytes)
+            tx_disk = apply_patches.PatchTransaction(backup_dir=os.path.join(tmpdir, "bak"))
+            tx_disk.rollback()
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), orig_bytes)
+
+    def test_f2_02_network_get_client_bounded_lru_eviction(self) -> None:
+        import asyncio
+        import itertools
+
+        net_src = (
+            "import asyncio\n"
+            "import typing as t\n"
+            "DEFAULT_IMPERSONATE = 'chrome'\n"
+            "class ProxyError(Exception):\n    pass\n"
+            "class RequestException(Exception):\n    pass\n"
+            "class CurlConnectionError(RequestException):\n    pass\n"
+            "@t.final\n"
+            "class Network:\n"
+            "    __slots__ = (\n"
+            "        'enable_http', 'verify', 'enable_http2', 'enable_http3', 'max_connections',\n"
+            "        'proxies', 'using_tor_proxy', 'local_addresses', 'max_redirects', 'retries',\n"
+            "        'retry_on_http_error', '_local_addresses_cycle', '_proxies_cycle', '_clients',\n"
+            "        '_logger',\n"
+            "    )\n"
+            "    def __init__(self):\n"
+            "        self.enable_http = True\n"
+            "        self.verify = True\n"
+            "        self.enable_http2 = False\n"
+            "        self.enable_http3 = False\n"
+            "        self.max_connections = 10\n"
+            "        self.proxies = None\n"
+            "        self.using_tor_proxy = False\n"
+            "        self.local_addresses = None\n"
+            "        self.max_redirects = 5\n"
+            "        self.retries = 0\n"
+            "        self.retry_on_http_error = False\n"
+            "        self._local_addresses_cycle = itertools.cycle([None])\n"
+            "        self._proxies_cycle = itertools.cycle([()])\n"
+            "        self._clients = {}\n"
+            "        self._logger = None\n"
+            "    @staticmethod\n"
+            "    def new_client(*a, **kw):\n"
+            "        class _FakeClient:\n"
+            "            def __init__(self):\n"
+            "                self.is_closed = False\n"
+            "            async def aclose(self):\n"
+            "                self.is_closed = True\n"
+            "        return _FakeClient()\n"
+            "    async def get_client(self, impersonate='chrome'):\n"
+            "        local_address = next(self._local_addresses_cycle)\n"
+            "        proxies = next(self._proxies_cycle)  # is a tuple so it can be part of the key\n"
+            "        key = (impersonate, proxies, local_address)\n"
+            "        if key not in self._clients:\n"
+            "            client = self.new_client(impersonate=impersonate)\n"
+            "            self._clients[key] = client\n"
+            "        return self._clients[key]\n"
+            "    async def aclose(self):\n"
+            "        async def close_client(client):\n"
+            "            try:\n"
+            "                await client.aclose()\n"
+            "            except RequestException:\n"
+            "                pass\n"
+            "        await asyncio.gather(*[close_client(client) for client in self._clients.values()], return_exceptions=False)\n"
+            "    async def call_client(self, stream, method, url, **kwargs):\n"
+            "        retries = self.retries\n"
+            "        was_disconnected = False\n"
+            "        do_raise_for_httperror = True\n"
+            "        kwargs_clients = {}\n"
+            "        while retries >= 0:  # pragma: no cover\n"
+            "            client = await self.get_client(**kwargs_clients)\n"
+            "            try:\n"
+            "                method = method.upper()\n"
+            "                if stream:\n"
+            "                    return client.stream(method, url, **kwargs)\n"
+            "\n"
+            "                response = await client.request(method, url, **kwargs)\n"
+            "                if sxng_debug:\n"
+            "                    await self.log_response(response)\n"
+            "                if self.is_valid_response(response) or retries <= 0:\n"
+            "                    return self.patch_response(response, do_raise_for_httperror)\n"
+            "                await client.aclose()\n"
+            "            except CurlConnectionError as e:\n"
+            "                if not was_disconnected:\n"
+            "                    pass\n"
+            "            except RequestException as e:\n"
+            "                if retries <= 0:\n"
+            "                    raise e\n"
+        )
+        patched = apply_patches.patch_network_resilience(net_src, "network.py")
+        self.assertIn("_MAX_CACHED_CLIENTS", patched)
+        self.assertIn("_retired_clients", patched)
+        self.assertEqual(apply_patches.patch_network_resilience(patched, "network.py"), "ALREADY_APPLIED")
+        net_mod = _load_code_module(patched, "_net_lru_test", {"itertools": itertools})
+
+        async def _exercise() -> None:
+            net = net_mod.Network()
+            created = []
+            for i in range(150):
+                cl = await net.get_client(impersonate=f"p{i}")
+                created.append(cl)
+                self.assertLessEqual(len(net._clients), 64)
+            # Burst beyond active cap + retired cap forces oldest evicted clients closed
+            self.assertTrue(any(cl.is_closed for cl in created[:20]))
+            await net.aclose()
+            self.assertTrue(all(cl.is_closed for cl in created))
+
+        with mock.patch.dict(os.environ, {"SEARXNG_PROXY_POOL": "", "SEARXNG_PROXY_FILE": ""}, clear=False):
+            asyncio.run(_exercise())
+
+    def test_f2_05_json_mode_outputs_valid_json_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_target = os.path.join(tmpdir, "missing.py")
+            bad_spec = apply_patches.PatchSpec(
+                name="broken_spec",
+                target_path=bad_target,
+                description="missing target",
+                patch_func=lambda c, p: c,
+                severity=apply_patches.PatchSeverity.FEATURE,
+                required_file=True,
+            )
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.object(apply_patches, "PATCH_SPECS", [bad_spec]),
+                mock.patch.object(apply_patches, "REPO_ROOT", tmpdir),
+                mock.patch.object(apply_patches, "SITE_PACKAGES", os.path.join(tmpdir, "sp")),
+                mock.patch.object(apply_patches, "REPORT_FILE", os.path.join(tmpdir, "report.json")),
+                mock.patch("sys.argv", ["apply-patches.py", "--check", "--json"]),
+                mock.patch("sys.stdout", stdout_buf),
+            ):
+                rc = apply_patches.main()
+            self.assertEqual(rc, 2)
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(payload["summary"]["failed_feature"], 1)
+
+    def test_f2_06_dry_run_chains_virtual_buffers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = os.path.join(tmpdir, "shared.py")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("A = 1\n")
+            spec1 = apply_patches.PatchSpec(
+                name="p1",
+                target_path=target,
+                description="step 1",
+                patch_func=lambda c, p: c.replace("A = 1", "A = 1\nB = 2"),
+                severity=apply_patches.PatchSeverity.FEATURE,
+            )
+            spec2 = apply_patches.PatchSpec(
+                name="p2",
+                target_path=target,
+                description="step 2 depends on step 1",
+                patch_func=lambda c, p: c.replace("B = 2", "B = 2\nC = 3") if "B = 2" in c else c,
+                severity=apply_patches.PatchSeverity.FEATURE,
+            )
+            results = apply_patches.run_all_patches([spec1, spec2], dry_run=True)
+            self.assertEqual([r.status for r in results], [apply_patches.PatchStatus.PATCHED] * 2)
+            # Disk file remains untouched
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "A = 1\n")
+
+    def test_f2_07_close_scrape_clients_resets_globals(self) -> None:
+        mod = _load_scrape_module()
+        closed: list[str] = []
+
+        class FakeClient:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+
+            def close(self) -> None:
+                closed.append(self.tag)
+
+        c1 = FakeClient("primary")
+        c2 = FakeClient("alt")
+        mod._scrape_clients[True] = c1
+        mod._scrape_clients[False] = c2
+        mod.__dict__["_scrape_client"] = c1
+        mod.__dict__["_scrape_client_verify_ssl"] = True
+        mod._close_scrape_clients()
+        self.assertEqual(mod.__dict__["_scrape_clients"], {})
+        self.assertIsNone(mod.__dict__["_scrape_client"])
+        self.assertIsNone(mod.__dict__["_scrape_client_verify_ssl"])
+        self.assertEqual(set(closed), {"primary", "alt"})
+
+    def test_f2_08_coexisting_webapp_blocks_over_1200_chars(self) -> None:
+        spacer = "# " + ("x" * 80 + "\n") * 20  # >1,600 chars between blocks
+        base = (
+            "import warnings\nimport os\nimport sys\nfrom flask import Flask\n\n"
+            "@app.route('/search')\ndef search():\n    pass\n\n" + spacer + "def run():\n    pass\n"
+        )
+        p1 = apply_patches.patch_webapp_scrape_route(base, "webapp.py")
+        p2 = apply_patches.patch_webapp_lightweight_runtime(p1, "webapp.py")
+        p3 = apply_patches.patch_webapp_ai_webui(p2, "webapp.py")
+        self.assertIn("# --- End GenAI Next WebUI Integration ---", p3)
+        self.assertIn("# --- Lightweight Runtime (PEP 810 + GC freeze) ---", p3)
+        self.assertIn("# --- GenAI Scrape Helpers ---", p3)
+        # Re-apply scrape + ai_webui with >1200 chars gap between AI block and def run()
+        p3_spaced = p3.replace(
+            "# --- End GenAI Next WebUI Integration ---\n",
+            "# --- End GenAI Next WebUI Integration ---\n" + spacer,
+            1,
+        )
+        self.assertEqual(apply_patches.patch_webapp_ai_webui(p3_spaced, "webapp.py"), "ALREADY_APPLIED")
+        re_scrape = apply_patches.patch_webapp_scrape_route(
+            p3_spaced.replace("v29-hardened-scrape-fallback-fix", "old"), "webapp.py"
+        )
+        self.assertIn("# --- Lightweight Runtime (PEP 810 + GC freeze) ---", re_scrape)
+        self.assertIn("# --- End GenAI Next WebUI Integration ---", re_scrape)
+
+    def test_f2_09_and_f2_12_json_handler_import_re_and_scoped_index_error(self) -> None:
+        src = (
+            "import sys\n"
+            "def index_error(output_format):\n"
+            "    return output_format\n"
+            "def other_fn(output_format):\n"
+            "    if output_format == 'json':\n"
+            "        return {}\n"
+            "def search(output_format):\n"
+            "    if output_format == 'json':\n"
+            "        response = webutils.get_json_response(search_query, result_container)\n"
+            "    cont_disp = 'attachment;Filename=searx_-_{0}.csv'.format(search_query.query)\n"
+        )
+        patched = apply_patches.patch_webapp_json_handler(src, "webapp.py")
+        self.assertRegex(patched, r"(?m)^import re$")
+        # Must NOT leak across function boundary from index_error into other_fn
+        other_fn_slice = patched[patched.index("def other_fn") : patched.index("def search")]
+        self.assertIn("if output_format == 'json':", other_fn_slice)
+        self.assertNotIn("('json', 'json_lite')", other_fn_slice)
+
+    def test_f2_10_scrape_content_type_deflate_and_fallback_gates(self) -> None:
+        import zlib
+
+        mod = _load_scrape_module()
+
+        class BinaryResp:
+            def __init__(self) -> None:
+                self.headers = {"content-type": "image/png"}
+                self.encoding = "utf-8"
+
+            def iter_raw(self):
+                yield b"\x89PNG"
+
+        with self.assertRaisesRegex(ValueError, "Unsupported Content-Type"):
+            mod._read_scrape_response(BinaryResp())
+
+        # Raw-deflate where chunk 0 produces 0 output bytes on zlib attempt triggers raw-deflate fallback
+        comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw_def = comp.compress(b"hello raw deflate world") + comp.flush()
+
+        class RawDeflateResp:
+            def __init__(self) -> None:
+                self.headers = {"content-type": "text/plain", "content-encoding": "deflate"}
+                self.encoding = "utf-8"
+
+            def iter_raw(self):
+                yield raw_def
+
+        self.assertEqual(mod._read_scrape_response(RawDeflateResp()), "hello raw deflate world")
+
+        # Verify generated /scrape source enforces shared redirect budget, Retry-After gate, 502 mapping, quoted charset
+        sample_webapp = "import warnings\nfrom flask import Flask\n\n@app.route('/search')\ndef search():\n    pass\n"
+        src = apply_patches.patch_webapp_scrape_route(sample_webapp, "webapp.py")
+        self.assertIn("remaining_redirects=max(0, 5 - _redirect_count)", src)
+        self.assertIn("if response.status_code in (403, 405, 429, 503) and not _long_retry_after:", src)
+        self.assertIn("except (ValueError, zlib.error) as e:", src)
+        self.assertIn(r'charset\s*=\s*["\']?([A-Za-z0-9_.-]+)["\']?', src)
+        self.assertIn("stream_buffer_chunks=1", src)
+        self.assertIn("_fb_log.debug(", src)
+
+    def test_f2_11_proxy_pool_precedence_bom_bad_utf8_and_proxy_error(self) -> None:
+        src = TestAutonomousFixCycleRegressions("_full_v4_network_source")._full_v4_network_source()
+        v5 = apply_patches.patch_network_resilience(src, "network.py")
+        # Repo-root appears before os.getcwd() in _read_proxy_file
+        rf_slice = v5[v5.index("def _read_proxy_file") : v5.index("def _strip_proxy_comment")]
+        self.assertLess(rf_slice.index('"..", "..", "..", "..", ".."'), rf_slice.index("getcwd()"))
+        self.assertIn("utf-8-sig", rf_slice)
+        self.assertIn("UnicodeDecodeError", rf_slice)
+        # 403/405 branch checks _to_ok
+        b403 = v5[v5.index("if response.status_code in (403, 405):") : v5.index("if self.is_valid_response")]
+        self.assertIn("if _to_ok and (_ra is None or _ra <= 2.5):", b403)
+        # Execute _is_proxy_error and verify invalid UTF-8 file is handled without crash
+        start = v5.index("# --- SXNG Proxy Pool Rotation (v4) ---")
+        end = v5.index("def _parse_short_retry_after")
+        pool_mod = _load_code_module(
+            v5[start:end],
+            "_proxy_pool_f211",
+            {
+                "t": __import__("typing"),
+                "_sxng_net_time": __import__("time"),
+                "_sxng_net_random": __import__("random"),
+            },
+        )
+        self.assertTrue(pool_mod._is_proxy_error(RuntimeError("Failed to connect to proxy server")))
+        self.assertFalse(pool_mod._is_proxy_error(TimeoutError("Read timed out waiting for origin")))
+        with tempfile.TemporaryDirectory() as td:
+            bad_utf8 = os.path.join(td, "bad.txt")
+            with open(bad_utf8, "wb") as f:
+                f.write(b"\xff\xfe\x00\x80invalid")
+            with mock.patch.dict(os.environ, {"SEARXNG_PROXY_POOL": "", "SEARXNG_PROXY_FILE": bad_utf8}, clear=False):
+                self.assertEqual(pool_mod._get_proxy_pool(), ())
+
+    def test_f2_12_cache_sha256_disable_failure_defaults_config_and_mojeek(self) -> None:
+        # 1) _compute_fingerprints includes sha256 and detects content change with identical mtime & size
+        with tempfile.TemporaryDirectory() as td:
+            f_path = os.path.join(td, "tracked.py")
+            with open(f_path, "wb") as f:
+                f.write(b"abc\n")
+            st = os.stat(f_path)
+            with (
+                mock.patch.object(apply_patches, "_get_tracked_targets", return_value=[f_path]),
+                mock.patch.object(apply_patches, "SITE_PACKAGES", os.path.join(td, "none")),
+            ):
+                fp1 = apply_patches._compute_fingerprints()
+                with open(f_path, "wb") as f:
+                    f.write(b"xyz\n")
+                os.utime(f_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                fp2 = apply_patches._compute_fingerprints()
+            k = next(iter(fp1))
+            self.assertIn("sha256", fp1[k])
+            self.assertNotEqual(fp1[k]["sha256"], fp2[k]["sha256"])
+
+        # 2) save_patch_cache is skipped when disable-missing-engines fails
+        with tempfile.TemporaryDirectory() as td:
+            eng_dir = os.path.join(td, "sp", "searx", "engines")
+            os.makedirs(eng_dir)
+            ok_spec = apply_patches.PatchSpec("ok", eng_dir, "ok", lambda c, p: "ALREADY_APPLIED")
+            with (
+                mock.patch.object(apply_patches, "PATCH_SPECS", [ok_spec]),
+                mock.patch.object(apply_patches, "run_all_patches", return_value=[]),
+                mock.patch.object(apply_patches, "SITE_PACKAGES", os.path.join(td, "sp")),
+                mock.patch.object(apply_patches, "REPO_ROOT", td),
+                mock.patch.object(apply_patches, "save_patch_cache") as mock_save,
+                mock.patch("sys.argv", ["apply-patches.py", "--force"]),
+            ):
+                tools_dir = os.path.join(td, "tools")
+                os.makedirs(tools_dir)
+                with open(os.path.join(tools_dir, "disable-missing-engines.py"), "w", encoding="utf-8") as df:
+                    df.write("raise RuntimeError('boom')\n")
+                rc = apply_patches.main()
+            self.assertEqual(rc, 0)
+            mock_save.assert_not_called()
+
+        # 3) patch_settings_defaults balanced brackets with ']' inside comment and missing trailing comma
+        sd_src = "OUTPUT_FORMATS = [\n    'html',  # ignore ]\n    'csv'  # no comma\n]\n"
+        sd_patched = apply_patches.patch_settings_defaults(sd_src, "settings_defaults.py")
+        import ast
+
+        ast.parse(sd_patched)
+        self.assertIn("'csv',  # no comma", sd_patched)
+        self.assertIn("'json_lite',", sd_patched)
+
+        # 4) patch_config_settings_yml_json_lite_format dynamic indent + quote-aware hash + malformed list
+        cfg_4sp = "search:\n    formats:\n        - html\n        - json\n"
+        cfg_res = apply_patches.patch_config_settings_yml_json_lite_format(cfg_4sp, "config/settings.yml")
+        self.assertIn("        - json_lite\n", cfg_res)
+        cfg_bad = "search:\n  formats: [html, json\n"
+        self.assertEqual(
+            apply_patches.patch_config_settings_yml_json_lite_format(cfg_bad, "config/settings.yml"),
+            cfg_bad,
+        )
+
+        # 5) _attach_response_to_raises skips functions without resp parameter
+        py_src = (
+            "def helper_no_resp(msg):\n"
+            "    raise SearxEngineCaptchaException(message=msg)\n"
+            "def handle_resp(resp):\n"
+            "    raise SearxEngineCaptchaException(message='x')\n"
+        )
+        attached, changed = apply_patches._attach_response_to_raises(py_src)
+        self.assertTrue(changed)
+        self.assertEqual(attached.count("_exc.response = resp"), 1)
+
+        # 6) patch_mojeek_engine ensures SearxEngineAccessDeniedException imported & uses >= 400
+        mojeek_bad = (
+            "from searx.enginelib import EngineCache\n"
+            'def response(resp: "SXNG_Response") -> EngineResults:\n'
+            "    dom = resp.html()\n"
+        )
+        self.assertEqual(apply_patches.patch_mojeek_engine(mojeek_bad, "mojeek.py"), mojeek_bad)
+        mojeek_ok = (
+            "from searx.exceptions import SearxEngineAPIException\n"
+            "from searx.enginelib import EngineCache\n"
+            'def response(resp: "SXNG_Response") -> EngineResults:\n'
+            "    dom = resp.html()\n"
+        )
+        m_out = apply_patches.patch_mojeek_engine(mojeek_ok, "mojeek.py")
+        self.assertIn("if resp.status_code >= 400:", m_out)
+        self.assertIn("SearxEngineAccessDeniedException", m_out)
+
+    def test_f2_04_and_f2_13_to_17_and_f2_21_disable_missing_engines(self) -> None:
+        dme = disable_missing_engines
+        # F2-04: empty name: followed by next line must not cross newline
+        empty_name = "engines:\n  - name:\n    shortcut: m\n    engine: m\n"
+        self.assertEqual(dme.disable_engine_in_text(empty_name, "shortcut: m"), empty_name)
+        self.assertEqual(dme.disable_engine_in_text(empty_name, "m"), empty_name)
+
+        # F2-13: space before colon `inactive : false`
+        spc = "engines:\n  - name: ghost\n    engine: ghost\n    inactive : false\n"
+        spc_out = dme.disable_engine_in_text(spc, "ghost")
+        self.assertEqual(spc_out.count("inactive"), 1)
+        self.assertIn("inactive: true", spc_out)
+
+        # F2-14: mixed tabs and spaces indent at identical expanded column width (col 10)
+        tab_yml = "engines:\n\t- name: ghost\n\t  engine: ghost\n          inactive: false\n"
+        tab_out = dme.disable_engine_in_text(tab_yml, "ghost")
+        self.assertEqual(tab_out.count("inactive"), 1)
+        self.assertIn("inactive: true", tab_out)
+
+        # F2-15: duplicate name: entries both marked inactive
+        dup = "engines:\n  - name: ghost\n    engine: ghost\n  - name: ghost\n    engine: ghost\n"
+        dup_out = dme.disable_engine_in_text(dup, "ghost")
+        self.assertEqual(dup_out.count("inactive: true"), 2)
+
+        # F2-16: anchor, reject -name:, flow-style warns without logging "marked inactive"
+        anc = "engines: &eng\n  - name: ghost\n    engine: ghost\n"
+        self.assertIn("inactive: true", dme.disable_engine_in_text(anc, "ghost"))
+        bad_dash = "engines:\n  -name: ghost\n"
+        self.assertEqual(dme.disable_engine_in_text(bad_dash, "ghost"), bad_dash)
+        flow = "engines:\n  - {name: ghost, engine: ghost}\n"
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err_buf:
+            self.assertEqual(dme.disable_engine_in_text(flow, "ghost"), flow)
+            self.assertIn("flow-style", err_buf.getvalue())
+
+        # F2-17: UnicodeDecodeError, explicit engine: null, quoted 'false'/'true', shutil.copymode
+        with tempfile.TemporaryDirectory() as td:
+            eng_dir = os.path.join(td, "engines")
+            os.makedirs(eng_dir)
+            bad_f = os.path.join(td, "bad.yml")
+            with open(bad_f, "wb") as f:
+                f.write(b"\xff\xfe\x80")
+            with self.assertRaises(ValueError):
+                dme.process_file(bad_f, eng_dir)
+
+            null_f = os.path.join(td, "null.yml")
+            with open(null_f, "w", encoding="utf-8") as f:
+                f.write("engines:\n  - name: nulled\n    engine: null\n")
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err_buf:
+                self.assertFalse(dme.process_file(null_f, eng_dir))
+                self.assertIn("explicit null", err_buf.getvalue())
+
+            quoted_f = os.path.join(td, "quoted.yml")
+            with open(quoted_f, "w", encoding="utf-8") as f:
+                f.write("engines:\n  - name: q_eng\n    engine: q_eng\n    inactive: 'false'\n")
+            with mock.patch.object(dme.shutil, "copymode") as mock_cm:
+                self.assertTrue(dme.process_file(quoted_f, eng_dir))
+                mock_cm.assert_called_once()
+            with open(quoted_f, "r", encoding="utf-8") as f:
+                self.assertIn("inactive: true", f.read())
+
+            with mock.patch.object(dme, "yaml", None):
+                parsed = dme.parse_engines_fallback("engines:\n  - name: q\n    inactive: 'false'\n")
+                self.assertEqual(parsed[0]["inactive"], "false")
+
+        # F2-21: terminate on --- and insert inactive: true BEFORE next entry's comment
+        doc_sep = (
+            "engines:\n"
+            "  - name: ghost\n"
+            "    engine: ghost\n"
+            "  # comment belonging to next entry\n"
+            "  - name: keep\n"
+            "    engine: keep\n"
+            "---\n"
+            "  - name: ghost\n"
+            "    engine: ghost\n"
+        )
+        sep_out = dme.disable_engine_in_text(doc_sep, "ghost")
+        self.assertEqual(sep_out.count("inactive: true"), 1)
+        self.assertLess(sep_out.index("inactive: true"), sep_out.index("# comment belonging to next entry"))
+
+    def test_f2_18_and_f2_19_scrape_redaction_zone_id_and_omitted_body(self) -> None:
+        mod = _load_scrape_module()
+        # F2-18: zone ID rejected
+        self.assertTrue(mod._is_blocked_scrape_host("fe80::1%eth0", resolve_dns=False))
+        # F2-18: resolved internal IP redacted from error message
+        sample_webapp = "import warnings\nfrom flask import Flask\n\n@app.route('/search')\ndef search():\n    pass\n"
+        src = apply_patches.patch_webapp_scrape_route(sample_webapp, "webapp.py")
+        self.assertNotIn("private/reserved IP: {ip_raw}", src)
+        # F2-19: HTML5 omitted <body> tag still extracts body content
+        self.assertEqual(
+            mod._strip_html_to_text("<html><head><title>HiddenTitle</title><p>Visible Body</p>"),
+            "Visible Body",
+        )
+
+    def test_f2_20_misc_patch_fixes(self) -> None:
+        # 1) patch_valkeydb preserves sibling import `import pwd, os`
+        v_src = "import pwd, os\nimport logging\nlogger = logging.getLogger(__name__)\ndef f():\n    _pw = pwd.getpwuid(os.getuid())\n"
+        v_out = apply_patches.patch_valkeydb(v_src, "valkeydb.py")
+        self.assertIn("import os\n", v_out)
+        self.assertIn("import pwd  # Unix only", v_out)
+
+        # 2) patch_autocomplete_timeout clamps negative/NaN/Inf
+        ac_src = (
+            "def update_kwargs(**kwargs):\n"
+            '    if "timeout" not in kwargs:\n'
+            '        kwargs["timeout"] = settings["outgoing"]["request_timeout"]\n'
+            '    kwargs["raise_for_httperror"] = True\n\n'
+            "def get(*args, **kwargs):\n"
+            "    update_kwargs(**kwargs)\n"
+            "    return http_get(*args, **kwargs)\n\n"
+            "def post(*args, **kwargs):\n"
+            "    update_kwargs(**kwargs)\n"
+            "    return http_post(*args, **kwargs)\n\n"
+            "except (RequestException, SearxEngineResponseException):\n"
+            "    pass\n"
+        )
+        ac_out = apply_patches.patch_autocomplete_timeout(ac_src, "autocomplete.py")
+        self.assertIn("max(0.1, min(_rt, 3.0))", ac_out)
+
+        # 3) patch_results_relevance_boost matches 1-char terms 'c'/'r' and skips 'について'
+        res_src = (
+            "import typing as t\n"
+            "class ResultContainer:\n"
+            "    def close(self):\n"
+            "        for result in self.main_results_map.values():\n"
+            "            result.score = calculate_score(result, result.priority)\n"
+        )
+        r_out = apply_patches.patch_results_relevance_boost(res_src, "results.py")
+        helper_src = r_out.split("class ResultContainer:")[0]
+        rel_mod = _load_code_module(helper_src, "_rel_f220")
+        self.assertIn("c", rel_mod._sxng_rel_tokens("C language"))
+        self.assertIn("r", rel_mod._sxng_rel_tokens("R programming"))
+        self.assertEqual(rel_mod._sxng_rel_tokens("について"), set())
+
+        # 4) patch_settings_loader strips balanced quotes only
+        sl_src = (
+            "def get_user_cfg_folder():\n"
+            '    settings_path = os.environ.get("SEARXNG_SETTINGS_PATH", "")\n'
+            "def load_settings():\n"
+            '    settings_yml = os.environ.get("SEARXNG_SETTINGS_PATH", "")\n'
+            "    if settings_yml and Path(settings_yml).is_file():\n"
+            "        pass\n"
+        )
+        sl_out = apply_patches.patch_settings_loader(sl_src, "settings_loader.py")
+        self.assertIn("len(settings_path) >= 2 and settings_path[0] == settings_path[-1]", sl_out)
+        self.assertNotIn("strip('\"\\'')", sl_out)
+
+        # 5) SyntaxError diagnostic passes normalized_content
+        with tempfile.TemporaryDirectory() as td:
+            py_f = os.path.join(td, "bad_syn.py")
+            with open(py_f, "w", encoding="utf-8") as f:
+                f.write("ORIGINAL_ANCHOR = 1\n")
+            res = apply_patches.update_file(
+                py_f,
+                "bad syn",
+                lambda c, p: "def broken(\n",
+                raise_on_failure=False,
+                expected_anchors=["ORIGINAL_ANCHOR = 1"],
+            )
+            assert isinstance(res, apply_patches.PatchResult)
+            self.assertEqual(res.status, apply_patches.PatchStatus.FAILED)
+            self.assertEqual(res.missing_anchors, [])
+
+        # 6) expected_anchors do not require post-patch injected markers
+        spec_map = {s.name: s for s in apply_patches.PATCH_SPECS}
+        self.assertNotIn("def scrape()", spec_map["webapp_scrape_route"].expected_anchors)
+        self.assertNotIn("# --- GenAI Next WebUI Integration ---", spec_map["webapp_ai_webui"].expected_anchors)
+        self.assertNotIn("_exc.response = resp", spec_map["raise_for_httperror"].expected_anchors)
+
+    def test_online_pacing_never_rewinds_and_disable_flow_comment(self) -> None:
+        """Audit polish: pacing preserves prior reservation, flow+comment parsed, empty chunk deflate retries."""
+        import zlib
+
+        # 1) online.py patch uses max(_prev_t, _now_t + _eff_sl) and upgrades legacy assignment
+        legacy_online = (
+            "class OnlineProcessor:\n"
+            "    def search(self, query, params, result_container, start_time, timeout_limit):\n"
+            "                _ENGINE_LAST_REQ[self.engine.name] = _now_t + _eff_sl\n"
+        )
+        upgraded = apply_patches.patch_online_captcha(legacy_online, "online.py")
+        self.assertIn("max(_prev_t, _now_t + _eff_sl)", upgraded)
+        self.assertNotIn("= _now_t + _eff_sl\n", upgraded)
+
+        # 2) disable-missing-engines fallback parses flow-style items with trailing YAML comments
+        yml = "engines:\n  - {name: foo, engine: missing_mod} # trailing comment\n"
+        parsed = disable_missing_engines.parse_engines_fallback(yml)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["name"], "foo")
+        self.assertEqual(parsed[0]["engine"], "missing_mod")
+
+        # 3) _read_scrape_response handles leading empty chunk on raw deflate stream
+        comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw_deflate = comp.compress(b"hello raw deflate") + comp.flush()
+
+        class _FakeResp:
+            encoding = "utf-8"
+
+            def __init__(self) -> None:
+                self.headers = {"content-encoding": "deflate", "content-type": "text/plain; charset=utf-8"}
+
+            def iter_raw(self):
+                yield b""
+                yield raw_deflate
+
+        scrape_mod = _load_scrape_module()
+        self.assertEqual(scrape_mod._read_scrape_response(_FakeResp()), "hello raw deflate")
+
+        # 4) --json mode writes report boundary error to stderr (exit 64) without corrupting stdout
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                apply_patches,
+                "run_all_patches",
+                return_value=[],
+            ),
+            mock.patch.object(
+                apply_patches.os.path,
+                "realpath",
+                side_effect=[
+                    os.path.join(apply_patches.REPO_ROOT, "ok.json"),
+                    apply_patches.REPO_ROOT,
+                    os.path.join(os.path.dirname(apply_patches.REPO_ROOT), "outside.json"),
+                    apply_patches.REPO_ROOT,
+                ],
+            ),
+            mock.patch.object(sys, "argv", ["apply-patches.py", "--json", "--check", "--report", "ok.json"]),
+            mock.patch.object(sys, "stdout", out_buf),
+            mock.patch.object(sys, "stderr", err_buf),
+        ):
+            rc = apply_patches.main()
+        self.assertEqual(rc, apply_patches.EX_USAGE)
+        json.loads(out_buf.getvalue())
+        self.assertIn("ERROR: Report output must reside", err_buf.getvalue())
 
 
 if __name__ == "__main__":

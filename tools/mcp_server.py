@@ -12,9 +12,11 @@ Usage:
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -97,7 +99,7 @@ CONSOLIDATED_TOOLS_DEFINITIONS: list[dict[str, Any]] = [
         "name": "web_search",
         "description": (
             "Search the web with GenAI-grade ranking, vertical routing, and grounded evidence passages. "
-            "WHEN TO USE: Open-ended keyword/question search, code/docs lookup, news, papers, or multi-round research (mode='research'). "
+            "WHEN TO USE: Open-ended keyword/question search, code/docs lookup, news, papers, compare/comparison/benchmark/vs evaluations, or multi-round research (mode='research'). "
             "WHEN NOT TO USE: If you already have specific URL(s) to read (use web_extract) or want sites similar to a known URL (use find_similar)."
         ),
         "inputSchema": {
@@ -149,7 +151,7 @@ CONSOLIDATED_TOOLS_DEFINITIONS: list[dict[str, Any]] = [
         "name": "web_extract",
         "description": (
             "Extract clean Markdown/text and focused passages from one or more known URLs (HTML and PDF supported). "
-            "WHEN TO USE: You already know the target URL(s) and want their body or query-relevant highlights. "
+            "WHEN TO USE: You already know the target URL(s) and want to read contents, fetch page body text, or get query-relevant highlights. "
             "WHEN NOT TO USE: You don't have URLs yet (use web_search) or want to discover pages across an entire site (use web_crawl)."
         ),
         "inputSchema": {
@@ -500,11 +502,18 @@ def log_debug(msg: str) -> None:
 _sanitize_json_value = searxng_client.sanitize_json_value
 
 
-def send_response(response: dict[str, Any]) -> None:
-    """Serialize and write a JSON-RPC response to stdout followed by a newline."""
+def send_response(response: dict[str, Any]) -> bool:
+    """Serialize and write a JSON-RPC response to stdout followed by a newline.
+
+    Returns False if the output pipe is closed/broken so stdio loops can exit cleanly.
+    """
     body = json.dumps(_sanitize_json_value(response), ensure_ascii=False, allow_nan=False)
-    sys.stdout.write(body + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(body + "\n")
+        sys.stdout.flush()
+        return True
+    except BrokenPipeError, OSError:
+        return False
 
 
 def make_jsonrpc_error(msg_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
@@ -557,12 +566,16 @@ def handle_tools_list(msg_id: Any, params: dict[str, Any], *, consolidated: bool
 
 
 def _parse_bool(val: Any, default: bool = True) -> bool:
-    """Parse a boolean value supporting booleans, integers, and common string values."""
+    """Parse a boolean value supporting booleans, finite numbers, and common string values."""
     if val is None:
         return default
     if isinstance(val, bool):
         return val
-    if isinstance(val, (int, float)):
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return default
+        return bool(val)
+    if isinstance(val, int):
         return bool(val)
     if isinstance(val, str):
         s = val.strip().lower()
@@ -612,14 +625,19 @@ def _resolve_effective_mode(mode: str, search_depth: Any, query: str) -> str:
     fast even if a depth like ``"advanced"`` is also present, and
     ``mode="deep"`` stays deep even if ``search_depth="fast"`` is passed.
     URL inputs still resolve to ``"scrape"``. ``"auto"`` falls back to depth
-    (``"fast"`` depth implies fast, otherwise deep).
+    (``"fast"`` depth implies fast, ``"balanced"`` implies balanced, otherwise deep).
     """
-    norm = (mode or "auto").strip().lower()
+    norm = mode.strip().lower() if isinstance(mode, str) else "auto"
     if norm == "scrape" or _is_url_query(query):
         return "scrape"
-    if norm in ("fast", "deep"):
+    if norm in ("fast", "balanced", "deep"):
         return norm
-    return "fast" if search_depth == "fast" else "deep"
+    depth_norm = search_depth.strip().lower() if isinstance(search_depth, str) else ""
+    if depth_norm == "fast":
+        return "fast"
+    if depth_norm in ("balanced", "retrieval"):
+        return "balanced"
+    return "deep"
 
 
 def _clean_domain_list(raw: Any) -> list[str] | None:
@@ -628,6 +646,90 @@ def _clean_domain_list(raw: Any) -> list[str] | None:
         return None
     cleaned = [str(d).strip() for d in raw if d and str(d).strip()]
     return cleaned if cleaned else None
+
+
+_CONSOLIDATED_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in CONSOLIDATED_TOOLS_DEFINITIONS)
+_TOOL_SCHEMAS_BY_NAME: dict[str, dict[str, Any]] = {
+    t["name"]: t["inputSchema"] for t in TOOLS_DEFINITIONS if isinstance(t.get("inputSchema"), dict)
+}
+
+
+def _is_valid_iso_date(val: str) -> bool:
+    s = val.strip()
+    if not s:
+        return True
+    try:
+        datetime.date.fromisoformat(s)
+        return True
+    except ValueError:
+        pass
+    try:
+        iso_cand = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        datetime.datetime.fromisoformat(iso_cand)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_tool_arguments(tool_name: str, arguments: dict[str, Any]) -> str | None:
+    """Validate enum, type, date, and timeout constraints against tool inputSchema."""
+    schema = _TOOL_SCHEMAS_BY_NAME.get(tool_name)
+    if not schema:
+        return None
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return None
+    for key, val in arguments.items():
+        if val is None or key not in props:
+            continue
+        p_spec = props[key]
+        if not isinstance(p_spec, dict):
+            continue
+        p_type = p_spec.get("type")
+        if p_type == "string":
+            if not isinstance(val, str):
+                return f"Invalid params: '{key}' must be a string"
+            enum_vals = p_spec.get("enum")
+            if isinstance(enum_vals, list):
+                cleaned_val = val.strip().lower()
+                if cleaned_val and cleaned_val not in {str(ev).lower() for ev in enum_vals}:
+                    return f"Invalid params: '{key}' must be one of {enum_vals}"
+            if key in ("start_date", "end_date") and val.strip() and not _is_valid_iso_date(val):
+                return f"Invalid params: '{key}' must be a valid ISO date (YYYY-MM-DD)"
+        elif p_type == "integer":
+            if isinstance(val, (bool, dict, list)):
+                return f"Invalid params: '{key}' must be an integer"
+            if isinstance(val, float):
+                if not math.isfinite(val) or not val.is_integer():
+                    return f"Invalid params: '{key}' must be an integer"
+            elif isinstance(val, str):
+                try:
+                    int(val.strip())
+                except ValueError:
+                    return f"Invalid params: '{key}' must be an integer"
+            elif not isinstance(val, int):
+                return f"Invalid params: '{key}' must be an integer"
+        elif p_type == "number":
+            if isinstance(val, (bool, dict, list)):
+                return f"Invalid params: '{key}' must be a number"
+            try:
+                num_val = float(val)
+            except TypeError, ValueError, OverflowError:
+                return f"Invalid params: '{key}' must be a number"
+            if not math.isfinite(num_val):
+                return f"Invalid params: '{key}' must be a finite number"
+            min_v = p_spec.get("minimum")
+            max_v = p_spec.get("maximum")
+            if (isinstance(min_v, (int, float)) and num_val < float(min_v)) or (
+                isinstance(max_v, (int, float)) and num_val > float(max_v)
+            ):
+                return f"Invalid params: '{key}' must be between {min_v} and {max_v}"
+        elif p_type == "boolean":
+            if not isinstance(val, (bool, int, str)):
+                return f"Invalid params: '{key}' must be a boolean"
+        elif p_type == "array" and not isinstance(val, list):
+            return f"Invalid params: '{key}' must be an array"
+    return None
 
 
 def _validate_optional_str_list_arg(arguments: dict[str, Any], key: str) -> tuple[list[str] | None, str | None]:
@@ -693,15 +795,8 @@ def _build_inprocess_client(
             if include_answer and resp.results:
                 import llm_layer
 
-                raw_timeout = kwargs.get("timeout")
-                if raw_timeout is None:
-                    eff_timeout = searxng_client.get_timeout()
-                else:
-                    try:
-                        eff_timeout = float(raw_timeout)
-                    except TypeError, ValueError, OverflowError:
-                        eff_timeout = searxng_client.get_timeout()
-                rem_timeout = eff_timeout - (time.monotonic() - t0)
+                eff_timeout = searxng_client._resolve_timeout(kwargs.get("timeout"))
+                rem_timeout = max(0.0, eff_timeout - (time.monotonic() - t0))
                 synth = llm_layer.OptionalLLMLayer().synthesize_answer(
                     kwargs.get("query", ""), resp.results, depth="basic", timeout=rem_timeout
                 )
@@ -804,6 +899,7 @@ def handle_tools_call(
     msg_id: Any,
     params: dict[str, Any],
     *,
+    consolidated: bool | None = None,
     search_func: Callable[..., dict[str, Any]] | None = None,
     scrape_func: Callable[..., dict[str, Any]] | None = None,
     cache: Any = None,
@@ -812,6 +908,8 @@ def handle_tools_call(
     tool_name = params.get("name")
     if not isinstance(tool_name, str) or not tool_name:
         return make_jsonrpc_error(msg_id, -32602, "Invalid params: tool name must be a non-empty string")
+    if _use_consolidated_toolset(consolidated) and tool_name not in _CONSOLIDATED_TOOL_NAMES:
+        return make_jsonrpc_error(msg_id, -32602, f"Tool '{tool_name}' is not available in consolidated mode")
     raw_args = params.get("arguments")
     if "arguments" in params and raw_args is not None and not isinstance(raw_args, dict):
         return make_jsonrpc_error(msg_id, -32602, "Invalid params: arguments must be an object")
@@ -825,6 +923,10 @@ def handle_tools_call(
             _, f_err = _validate_optional_str_list_arg(arguments, filter_key)
             if f_err:
                 return make_jsonrpc_error(msg_id, -32602, f_err)
+
+    schema_err = _validate_tool_arguments(tool_name, arguments)
+    if schema_err:
+        return make_jsonrpc_error(msg_id, -32602, schema_err)
 
     # Log only the tool name: full arguments can contain sensitive user
     # queries/URLs and stderr is often captured by clients.
@@ -843,7 +945,7 @@ def handle_tools_call(
         include_domains = _clean_domain_list(arguments.get("include_domains"))
         exclude_domains = _clean_domain_list(arguments.get("exclude_domains"))
         page = _parse_bounded_int(
-            _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1
+            _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1, maximum=100
         )
 
         use_unified = (
@@ -930,7 +1032,7 @@ def handle_tools_call(
         exclude_domains = _clean_domain_list(arguments.get("exclude_domains"))
         out_format = str(arguments.get("format") or "markdown").strip().lower()
         page = _parse_bounded_int(
-            _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1
+            _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1, maximum=100
         )
 
         ret_kwargs = {
@@ -1003,7 +1105,7 @@ def handle_tools_call(
             _first_present(arguments.get("max_tokens"), 3000), default=3000, minimum=500, maximum=16000
         )
         page = _parse_bounded_int(
-            _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1
+            _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1, maximum=100
         )
 
         categories = str(_first_present(arguments.get("categories"), arguments.get("category"), "")).strip()
@@ -1041,16 +1143,17 @@ def handle_tools_call(
         }
 
     elif tool_name == "web_search":
+        t_ws = time.monotonic()
         raw_query = arguments.get("query")
         if not isinstance(raw_query, str) or not raw_query.strip():
             return make_jsonrpc_error(msg_id, -32602, "Invalid params: missing required field 'query'")
         query = raw_query
         w_mode = str(arguments.get("mode") or "balanced").strip().lower()
         count = _parse_bounded_int(_first_present(arguments.get("count"), 5), default=5, minimum=1, maximum=50)
-        topic = str(arguments.get("topic") or "").strip()
-        category = str(arguments.get("category") or "").strip()
+        topic = str(arguments.get("topic") or "").strip().lower()
+        category = str(arguments.get("category") or "").strip().lower()
         engines = str(arguments.get("engines") or "").strip()
-        time_range = str(arguments.get("time_range") or "").strip()
+        time_range = str(arguments.get("time_range") or "").strip().lower()
         start_date = arguments.get("start_date")
         end_date = arguments.get("end_date")
         include_domains = _clean_domain_list(arguments.get("include_domains"))
@@ -1058,7 +1161,7 @@ def handle_tools_call(
         include_answer = _parse_bool(arguments.get("include_answer"), default=False)
         max_tokens = _parse_bounded_int(arguments.get("max_tokens", 3000), default=3000, minimum=500, maximum=16000)
         page = _parse_bounded_int(
-            _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1
+            _first_present(arguments.get("page"), arguments.get("pageno"), 1), default=1, minimum=1, maximum=100
         )
         out_format = str(arguments.get("format") or "markdown").strip().lower()
         parsed_timeout: float | None = None
@@ -1098,12 +1201,14 @@ def handle_tools_call(
                 res_kwargs["timeout"] = parsed_timeout
             data = client.research_query(**res_kwargs)
             is_error = bool(data.get("error"))
+            raw_sources = data.get("sources") if isinstance(data, dict) else None
+            safe_sources = [s for s in raw_sources if isinstance(s, dict)] if isinstance(raw_sources, list) else []
             structured_research = _build_structured_content(
                 data,
                 {
                     "query": query,
                     "mode": "research",
-                    "results": (data.get("sources") or []) if isinstance(data, dict) else [],
+                    "results": safe_sources,
                 },
             )
             if out_format == "json_ai":
@@ -1112,6 +1217,16 @@ def handle_tools_call(
                 formatted_text = f"Error: {data.get('error') or 'Research request failed'}"
             else:
                 formatted_text = f"## Research Report: `{query}`\n\n{data.get('report') or data.get('answer') or ''}"
+                if safe_sources:
+                    src_lines: list[str] = []
+                    for s in safe_sources:
+                        sid = str(s.get("id") or "")
+                        s_url = str(s.get("url") or "")
+                        s_title = str(s.get("title") or s_url or sid)
+                        st, su = searxng_client._escape_markdown_link(s_title, s_url)
+                        prefix = f"[{sid}] " if sid else ""
+                        src_lines.append(f"- {prefix}[{st}]({su})" if su else f"- {prefix}{st}")
+                    formatted_text += "\n\n## Sources\n" + "\n".join(src_lines)
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -1205,9 +1320,13 @@ def handle_tools_call(
                     )
                 )
             if r_items:
-                synth = llm_layer.OptionalLLMLayer().synthesize_answer(query, r_items, depth="basic")
+                budget_ws = parsed_timeout if parsed_timeout is not None else searxng_client.get_timeout()
+                rem_ws = max(0.0, budget_ws - (time.monotonic() - t_ws))
+                synth = llm_layer.OptionalLLMLayer().synthesize_answer(query, r_items, depth="basic", timeout=rem_ws)
+                data["answer_mode"] = synth.get("answer_mode") or "none"
                 if synth.get("answer"):
                     data["answer"] = synth["answer"]
+                    data["answer_mode"] = synth.get("answer_mode", "extractive")
                     data["citations"] = synth.get("citations", [])
 
         is_error = bool(data.get("error"))
@@ -1232,9 +1351,16 @@ def handle_tools_call(
 
     elif tool_name == "web_extract":
         raw_urls = arguments.get("urls")
-        single_u = str(arguments.get("url") or "").strip()
+        raw_single_u = arguments.get("url")
+        if raw_urls is not None and not isinstance(raw_urls, (list, str)):
+            return make_jsonrpc_error(msg_id, -32602, "Invalid params: 'urls' must be an array or string")
+        if raw_single_u is not None and not isinstance(raw_single_u, str):
+            return make_jsonrpc_error(msg_id, -32602, "Invalid params: 'url' must be a string")
+        single_u = (raw_single_u or "").strip()
         if isinstance(raw_urls, list):
-            url_list = [str(u).strip() for u in raw_urls if u and str(u).strip()]
+            if any(not isinstance(u, str) for u in raw_urls):
+                return make_jsonrpc_error(msg_id, -32602, "Invalid params: 'urls' elements must be strings")
+            url_list = [u.strip() for u in raw_urls if u.strip()]
         elif isinstance(raw_urls, str) and raw_urls.strip():
             url_list = split_url_argument(raw_urls)
         elif single_u:
@@ -1242,44 +1368,16 @@ def handle_tools_call(
         else:
             url_list = []
 
+        if not url_list:
+            return make_jsonrpc_error(msg_id, -32602, "Invalid params: missing required field 'urls' or 'url'")
+
         focus_q = str(arguments.get("query") or "").strip()
         fmt = "text" if str(arguments.get("format") or "markdown").strip().lower() == "text" else "markdown"
         max_length = _parse_bounded_int(arguments.get("max_length", 6000), default=6000, minimum=500, maximum=50000)
         chunks_per_source = _parse_bounded_int(arguments.get("chunks_per_source", 3), default=3, minimum=1, maximum=8)
 
-        if len(url_list) == 1 and not focus_q and fmt == "markdown":
-            single_res = client.scrape(url=url_list[0], max_length=max_length)
-            if single_res.get("error"):
-                err_msg = str(single_res.get("error") or "Scrape failed")
-                err_data: dict[str, Any] = {
-                    "results": [],
-                    "failed_results": [{"url": url_list[0], "error": err_msg}],
-                    "error": err_msg,
-                }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "content": [{"type": "text", "text": f"### Extract Error\n\n- {url_list[0]}: {err_msg}"}],
-                        "structuredContent": _build_structured_content(err_data, {"results": [], "failed_results": []}),
-                        "isError": True,
-                    },
-                }
-            data = {
-                "results": [{"url": url_list[0], "raw_content": single_res.get("content", "")}],
-                "failed_results": [],
-            }
-            text_out = client.format_scrape_markdown(single_res)
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "content": [{"type": "text", "text": text_out}],
-                    "structuredContent": _sanitize_json_value(data),
-                    "isError": False,
-                },
-            }
-
+        # Route all web_extract requests (including single URLs) through extract_urls()
+        # so caching, Markdown extraction, and prompt-injection scanning always run uniformly.
         data = client.extract_urls(
             url_list,
             output_format=fmt,
@@ -1287,18 +1385,18 @@ def handle_tools_call(
             chunks_per_source=chunks_per_source,
             max_length=max_length,
         )
-        is_error = bool(data.get("error") or (not data.get("results") and data.get("failed_results")))
+        raw_res_list = data.get("results") if isinstance(data, dict) else None
+        ok_rows = [r for r in raw_res_list if isinstance(r, dict)] if isinstance(raw_res_list, list) else []
+        raw_fail_list = data.get("failed_results") if isinstance(data, dict) else None
+        fail_rows = [f for f in raw_fail_list if isinstance(f, dict)] if isinstance(raw_fail_list, list) else []
+        is_error = bool(data.get("error") or (not ok_rows and fail_rows))
         structured_extract = _build_structured_content(
             data,
             {"results": [], "failed_results": []},
         )
-        parts = [
-            f"## {r.get('url')}\n\n{str(r.get('raw_content') or '')[:max_length]}" for r in data.get("results") or []
-        ]
-        if data.get("failed_results"):
-            parts.append(
-                "### Failed\n" + "\n".join(f"- {f.get('url')}: {f.get('error')}" for f in data["failed_results"])
-            )
+        parts = [f"## {r.get('url')}\n\n{str(r.get('raw_content') or '')[:max_length]}" for r in ok_rows]
+        if fail_rows:
+            parts.append("### Failed\n" + "\n".join(f"- {f.get('url')}: {f.get('error')}" for f in fail_rows))
         if data.get("error") and not parts:
             parts.append(f"### Extract Error\n\n{data['error']}")
         return {
@@ -1335,7 +1433,8 @@ def handle_tools_call(
                 exclude_paths=exclude_paths,
                 allow_external=allow_external,
             )
-            urls_found = data.get("results") or []
+            raw_urls_found = data.get("results")
+            urls_found = [u for u in raw_urls_found if isinstance(u, str)] if isinstance(raw_urls_found, list) else []
             md_out = f"## Site Map: `{url}` ({len(urls_found)} URLs)\n\n" + "\n".join(f"- {u}" for u in urls_found)
         else:
             data = client.crawl_url(
@@ -1348,7 +1447,8 @@ def handle_tools_call(
                 allow_external=allow_external,
                 output_format=fmt,
             )
-            crawled = data.get("results") or []
+            raw_crawled = data.get("results")
+            crawled = [r for r in raw_crawled if isinstance(r, dict)] if isinstance(raw_crawled, list) else []
             md_blocks = [f"### {r.get('url')}\n\n{str(r.get('raw_content') or '')[:2000]}" for r in crawled]
             md_out = f"## Site Crawl: `{url}` ({len(crawled)} pages)\n\n" + "\n\n---\n\n".join(md_blocks)
 
@@ -1391,11 +1491,10 @@ def handle_tools_call(
         if is_error:
             md_out = f"### Similar Search Error\n\n{data.get('error')}"
         else:
-            rows = data.get("results") or []
+            raw_rows = data.get("results")
+            rows = [r for r in raw_rows if isinstance(r, dict)] if isinstance(raw_rows, list) else []
             lines = []
             for r in rows:
-                if not isinstance(r, dict):
-                    continue
                 st, su = searxng_client._escape_markdown_link(
                     str(r.get("title") or r.get("url") or ""), str(r.get("url") or "")
                 )
@@ -1447,6 +1546,8 @@ def process_message(
 
     try:
         req = json.loads(clean_line, parse_constant=_reject_json_constant)
+    except RecursionError:
+        return make_jsonrpc_error(None, -32700, "Parse error: JSON nesting too deep")
     except (json.JSONDecodeError, ValueError) as e:
         return make_jsonrpc_error(None, -32700, f"Parse error: {e}")
 
@@ -1495,12 +1596,13 @@ def process_message(
             return handle_tools_call(
                 msg_id,
                 params,
+                consolidated=consolidated,
                 search_func=search_func,
                 scrape_func=scrape_func,
                 cache=cache,
             )
         except Exception as exc:  # noqa: BLE001 - keep stdio loop alive
-            log_debug(f"tools/call handler failed: {exc}")
+            log_debug(f"tools/call handler failed: {searxng_client.sanitize_error_text(exc)}")
             return make_jsonrpc_error(msg_id, -32603, "Internal error")
     elif method == "resources/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"resources": []}}
@@ -1512,8 +1614,27 @@ def process_message(
 
 _MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 _MAX_HTTP_CONCURRENCY = 32
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_extract_host_port = searxng_client.extract_host_port
+_MAX_CONTENT_LENGTH_DIGITS = 10
+
+
+def _can_bind_http_host(host: str, *, allow_unauthenticated: bool = False) -> tuple[bool, str]:
+    """Refuse non-loopback HTTP binds unless API key auth is validly configured or explicitly opted out."""
+    clean_host = (host or "").strip().strip("[]")
+    if searxng_client._is_loopback_host(clean_host):
+        return True, ""
+    if searxng_client.get_configured_api_keys():
+        return True, ""
+    if searxng_client.is_api_key_auth_configured():
+        return False, "Refusing non-loopback HTTP bind: SEARXNG_API_KEY/SEARXNG_API_KEYS is misconfigured (empty)."
+    if allow_unauthenticated:
+        return True, ""
+    return (
+        False,
+        (
+            f"Refusing to bind MCP HTTP server to non-loopback host '{clean_host}' without "
+            "SEARXNG_API_KEY/SEARXNG_API_KEYS configured. Set an API key or pass --allow-unauthenticated."
+        ),
+    )
 
 
 def _validate_mcp_http_headers(
@@ -1522,11 +1643,20 @@ def _validate_mcp_http_headers(
     require_json_ct: bool = False,
     bind_host: str | None = None,
     bind_port: int | None = None,
+    client_ip: str | None = None,
 ) -> tuple[int, str] | None:
-    """Validate Host, Origin, Sec-Fetch-Site, optional API key, and Content-Type for MCP HTTP."""
+    """Validate Host, Origin, Sec-Fetch-Site, optional API key, peer loopback, and Content-Type for MCP HTTP."""
     host_err = searxng_client.validate_host_and_origin(headers, bind_host=bind_host, bind_port=bind_port)
     if host_err is not None:
         return host_err
+
+    # When bound to a non-loopback interface, reject loopback Host headers spoofed by remote peers.
+    if bind_host and not searxng_client._is_loopback_host(bind_host) and client_ip is not None:
+        host_vals = searxng_client._header_get_all_ci(headers, "Host")
+        if host_vals:
+            host_name, _ = searxng_client.extract_host_port(host_vals[0])
+            if searxng_client._is_loopback_host(host_name) and not searxng_client._is_loopback_host(client_ip):
+                return 403, "Forbidden: Loopback Host header from non-loopback peer rejected"
 
     # Fail closed using stdlib-only auth helpers (zero risk of ImportError disabling auth).
     if searxng_client.is_api_key_auth_configured() or searxng_client.get_configured_api_keys():
@@ -1585,20 +1715,28 @@ def _create_mcp_http_handler(
                     self.send_response(404)
                     self.end_headers()
                     return
+                peer_ip = self.client_address[0] if self.client_address else None
                 header_err = _validate_mcp_http_headers(
-                    self.headers, require_json_ct=False, bind_host=bind_host, bind_port=bind_port
+                    self.headers,
+                    require_json_ct=False,
+                    bind_host=bind_host,
+                    bind_port=bind_port,
+                    client_ip=peer_ip,
                 )
                 if header_err is not None:
                     self._send_json_error(header_err[0], header_err[1])
                     return
-                qs = urllib.parse.parse_qs(parsed_path.query)
-                req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
-                if req_toolset == "legacy":
-                    req_consolidated_get: bool | None = False
-                elif req_toolset == "consolidated":
-                    req_consolidated_get = True
+                if use_consolidated is not None:
+                    req_consolidated_get: bool | None = use_consolidated
                 else:
-                    req_consolidated_get = use_consolidated
+                    qs = urllib.parse.parse_qs(parsed_path.query)
+                    req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
+                    if req_toolset == "legacy":
+                        req_consolidated_get = False
+                    elif req_toolset == "consolidated":
+                        req_consolidated_get = True
+                    else:
+                        req_consolidated_get = None
                 effective_consolidated = _use_consolidated_toolset(req_consolidated_get)
                 out_bytes = json.dumps(
                     {
@@ -1628,8 +1766,13 @@ def _create_mcp_http_handler(
                     self.end_headers()
                     return
 
+                peer_ip = self.client_address[0] if self.client_address else None
                 header_err = _validate_mcp_http_headers(
-                    self.headers, require_json_ct=True, bind_host=bind_host, bind_port=bind_port
+                    self.headers,
+                    require_json_ct=True,
+                    bind_host=bind_host,
+                    bind_port=bind_port,
+                    client_ip=peer_ip,
                 )
                 if header_err is not None:
                     self._send_json_error(header_err[0], header_err[1])
@@ -1649,6 +1792,9 @@ def _create_mcp_http_handler(
                     cl_s = raw_cl.strip()
                     if not (cl_s.isascii() and cl_s.isdigit()):
                         self._send_json_error(400, "Invalid Content-Length header")
+                        return
+                    if len(cl_s) > _MAX_CONTENT_LENGTH_DIGITS:
+                        self._send_json_error(413, "Request body too large")
                         return
                     length = int(cl_s)
                     if length > _MAX_HTTP_BODY_BYTES:
@@ -1690,14 +1836,17 @@ def _create_mcp_http_handler(
                     self._send_json_error(400, "Empty JSON-RPC body", rpc_code=-32700)
                     return
 
-                qs = urllib.parse.parse_qs(parsed_path.query)
-                req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
-                if req_toolset == "legacy":
-                    req_consolidated: bool | None = False
-                elif req_toolset == "consolidated":
-                    req_consolidated = True
+                if use_consolidated is not None:
+                    req_consolidated: bool | None = use_consolidated
                 else:
-                    req_consolidated = use_consolidated
+                    qs = urllib.parse.parse_qs(parsed_path.query)
+                    req_toolset = (qs.get("toolset") or [""])[0].strip().lower()
+                    if req_toolset == "legacy":
+                        req_consolidated = False
+                    elif req_toolset == "consolidated":
+                        req_consolidated = True
+                    else:
+                        req_consolidated = None
 
                 resp = process_message(raw_body, consolidated=req_consolidated)
                 if resp is None:
@@ -1714,7 +1863,9 @@ def _create_mcp_http_handler(
                 conn_sem.release()
 
         def log_message(self, format: str, *log_args: Any) -> None:
-            log_debug(format % log_args)
+            rendered = format % log_args
+            rendered = re.sub(r"(\s(?:/[^\s?]*))\?[^\s]*", r"\1", rendered)
+            log_debug(searxng_client.sanitize_error_text(rendered))
 
     return _MCPHandler
 
@@ -1732,6 +1883,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--transport", choices=["stdio", "http"], default="stdio", help="MCP transport mode")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8899, help="HTTP port when --transport http")
+    parser.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="Explicitly allow binding --transport http to a non-loopback host without API key auth",
+    )
     args = parser.parse_args(argv)
     if not (1 <= args.port <= 65535):
         parser.error("--port must be between 1 and 65535")
@@ -1740,6 +1896,11 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.transport == "http":
         from http.server import ThreadingHTTPServer
+
+        ok_bind, bind_err = _can_bind_http_host(args.host, allow_unauthenticated=args.allow_unauthenticated)
+        if not ok_bind:
+            log_debug(bind_err)
+            sys.exit(2)
 
         handler_cls = _create_mcp_http_handler(use_consolidated, bind_host=args.host, bind_port=args.port)
         log_debug(
@@ -1752,10 +1913,12 @@ def main(argv: list[str] | None = None) -> None:
 
             class _ThreadingHTTPServerV6(ThreadingHTTPServer):
                 address_family = _socket.AF_INET6
+                daemon_threads = True
 
             srv = _ThreadingHTTPServerV6((bind_host, args.port), handler_cls)
         else:
             srv = ThreadingHTTPServer((bind_host, args.port), handler_cls)
+            srv.daemon_threads = True
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
@@ -1764,36 +1927,59 @@ def main(argv: list[str] | None = None) -> None:
             srv.server_close()
         return
 
-    # Ensure Windows stdio uses UTF-8
+    # Ensure Windows stdio uses UTF-8 with LF newlines (no CRLF translation)
     with contextlib.suppress(Exception):
         if hasattr(sys.stdin, "reconfigure"):
             sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     with contextlib.suppress(Exception):
         if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
     with contextlib.suppress(Exception):
         if hasattr(sys.stderr, "reconfigure"):
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     log_debug(f"Starting {SERVER_NAME} v{SERVER_VERSION} (stdio mode)...")
 
+    stdin_buf = getattr(sys.stdin, "buffer", None)
     try:
         while True:
-            line = sys.stdin.readline(_MAX_HTTP_BODY_BYTES + 1)
-            if not line:
-                break
-            if len(line) > _MAX_HTTP_BODY_BYTES:
-                send_response(make_jsonrpc_error(None, -32600, "Invalid Request: line exceeds maximum size"))
-                while line and not line.endswith("\n"):
-                    line = sys.stdin.readline(_MAX_HTTP_BODY_BYTES)
-                continue
+            if stdin_buf is not None:
+                raw_line = stdin_buf.readline(_MAX_HTTP_BODY_BYTES + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > _MAX_HTTP_BODY_BYTES:
+                    if not send_response(
+                        make_jsonrpc_error(None, -32600, "Invalid Request: line exceeds maximum size")
+                    ):
+                        break
+                    while raw_line and not raw_line.endswith(b"\n"):
+                        raw_line = stdin_buf.readline(_MAX_HTTP_BODY_BYTES)
+                    continue
+                try:
+                    line = raw_line.decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    if not send_response(make_jsonrpc_error(None, -32700, "Parse error: invalid UTF-8 sequence")):
+                        break
+                    continue
+            else:
+                line = sys.stdin.readline(_MAX_HTTP_BODY_BYTES + 1)
+                if not line:
+                    break
+                if len(line.encode("utf-8", errors="replace")) > _MAX_HTTP_BODY_BYTES:
+                    if not send_response(
+                        make_jsonrpc_error(None, -32600, "Invalid Request: line exceeds maximum size")
+                    ):
+                        break
+                    while line and not line.endswith("\n"):
+                        line = sys.stdin.readline(_MAX_HTTP_BODY_BYTES)
+                    continue
             resp = process_message(line, consolidated=use_consolidated)
-            if resp is not None:
-                send_response(resp)
+            if resp is not None and not send_response(resp):
+                break
     except KeyboardInterrupt:
         log_debug("Server stopped by user interrupt.")
     except (OSError, UnicodeDecodeError, ValueError) as e:
-        log_debug(f"Fatal error in stdio loop: {e}")
+        log_debug(f"Fatal error in stdio loop: {searxng_client.sanitize_error_text(e)}")
         sys.exit(1)
 
 

@@ -121,7 +121,7 @@ _VERTICAL_SPECS: dict[str, VerticalRoute] = {
         vertical="github",
         searx_categories="it",
         boost_domains=frozenset({"github.com", "gist.github.com", "raw.githubusercontent.com"}),
-        include_domains_hint=("github.com",),
+        include_domains_hint=("github.com", "gist.github.com", "raw.githubusercontent.com"),
     ),
     "academic": VerticalRoute(
         vertical="academic",
@@ -215,7 +215,7 @@ _VERTICAL_SPECS: dict[str, VerticalRoute] = {
 
 
 _ACADEMIC_ASCII_RE = re.compile(
-    r"\b(?:arxiv|research\s+papers?|white\s?papers?|academic\s+papers?|scientific\s+papers?|paper\s+pdf|citations?\s+needed)\b|doi:",
+    r"\b(?:arxiv|research\s+papers?|white\s?papers?|academic\s+papers?|scientific\s+papers?|paper\s+pdf|citations?\s+needed)\b|\bdoi:",
     re.IGNORECASE,
 )
 _FINANCE_ASCII_RE = re.compile(r"\b(?:10-[kq]|earnings|sec\s+filing)\b", re.IGNORECASE)

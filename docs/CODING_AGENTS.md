@@ -62,8 +62,8 @@ SearXNG for Windows Next は、ローカル環境で動作するプライバシ�
 }
 ```
 
-> 💡 **Windows 環境での注意**:
-> パスを通していない環境の場合は `"command"` 内の `"python"` を `"python/python.exe"` または絶対パスに書き換えてください。
+> 💡 **Windows 環境・別ディレクトリ起動時の注意**:
+> パスを通していない環境や PEP 758 構文非対応のシステム Python (≤3.13) 環境では、必ず同梱の `"python\\python.exe"` または Python 3.14+ を指定してください。リポジトリルート以外から起動する場合は実行ファイル・スクリプト双方を絶対パスで記述してください。
 
 ---
 
@@ -97,7 +97,7 @@ claude mcp add searxng -- "C:/path/to/SearXNGforWindowsNext/python/python.exe" "
 {
   "mcpServers": {
     "searxng": {
-      "command": "python",
+      "command": "python\\python.exe",
       "args": ["tools/mcp_server.py"],
       "env": {
         "SEARXNG_BASE_URL": "http://127.0.0.1:8888"
@@ -106,6 +106,8 @@ claude mcp add searxng -- "C:/path/to/SearXNGforWindowsNext/python/python.exe" "
   }
 }
 ```
+
+> 💡 PEP 758 構文のため、同梱の `python\python.exe`（または Python 3.14+）が必須です。別ディレクトリから起動する場合は `command` / `args` に絶対パスを指定してください。
 
 Cursor の設定画面で `searxng` の横に緑色のランプが表示されれば準備完了です。
 
@@ -119,7 +121,7 @@ Windsurf の MCP 設定ファイル（`~/.codeium/windsurf/mcp_config.json`）�
 {
   "mcpServers": {
     "searxng": {
-      "command": "python",
+      "command": "C:/path/to/SearXNGforWindowsNext/python/python.exe",
       "args": ["C:/path/to/SearXNGforWindowsNext/tools/mcp_server.py"],
       "env": {
         "SEARXNG_BASE_URL": "http://127.0.0.1:8888"

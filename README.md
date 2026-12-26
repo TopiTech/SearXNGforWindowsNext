@@ -118,7 +118,7 @@ SearXNG for Windows Next は、AI モデル自身が回答を生成するため�
 
 ### MCP (Model Context Protocol) ツール
 - `searxng_retrieval`: 構造化された根拠パッセージを返す推奨ツール
-- `searxng_search`: `mode="balanced"` に対応した汎用検索ツール
+- `searxng_search`: 既定 (`mode="auto"`) は高速な `json_lite` スニペット検索（URL 入力時は自動本文抽出）、明示指定で `fast` / `balanced` / `deep` / `scrape` に対応した統合検索ツール
 - `searxng_scrape`: SSRF 保護付き本文抽出ツール
 
 ---
@@ -278,12 +278,13 @@ LangChain, LlamaIndex, Dify, CrewAI, n8n 等の既存クライアントから ba
     "mcp": {
       "searxng": {
         "type": "local",
-        "command": ["python", "tools/mcp_server.py"],
+        "command": ["python\\python.exe", "tools/mcp_server.py"],
         "enabled": true
       }
     }
   }
   ```
+  ※ PEP 758 構文のため同梱 `python\python.exe`（または Python 3.14+）を使用してください。別ディレクトリから起動する場合は絶対パスを指定してください。
 
 - **Claude Code (CLI):**
   ```bash
@@ -551,4 +552,4 @@ git push --force --tags --all
 
 > [!WARNING]
 > **共同作業者への周知**
-> 強制プッシュ（`git push --force`）を行うと、既存のコミットハッシュ（SHA）がすべて変更されます。リポジトリをクローンしている他のメンバーは、`git fetch origin && git reset --hard origin/main` などでローカル環境を再同期する必要があります。
+> 強制プッシュ（`git push --force`）を行うと、既存のコミットハッシュ（SHA）がすべて変更されます。リポジトリをクローンしている他のメンバーは、`git fetch origin && git reset --hard origin/master`（デフォルトブランチが `main` の場合は `origin/main`）などでローカル環境を再同期する必要があります。

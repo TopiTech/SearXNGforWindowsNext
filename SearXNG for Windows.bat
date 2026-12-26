@@ -65,7 +65,7 @@ set "PATCH_EXIT=%ERRORLEVEL%"
 if "%PATCH_EXIT%"=="2" (
   echo [WARN] Some non-critical patches could not be applied. Starting server with available patches...
 ) else if not "%PATCH_EXIT%"=="0" (
-  echo [ERROR] Failed to apply Windows compatibility patches.
+  echo [ERROR] Failed to apply Windows compatibility patches ^(exit code: %PATCH_EXIT%^).
   pause
   exit /b 1
 )

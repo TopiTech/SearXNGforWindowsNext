@@ -1,12 +1,17 @@
-param(
+﻿param(
     [string]$UpstreamUrl = "https://github.com/searxng/searxng.git",
     [string]$Ref = "master",
     [string]$TempDir = ".upstream-tmp",
     [switch]$CleanTemp,
-    [switch]$AllowInsecureUrl
+    [switch]$AllowInsecureUrl,
+    [switch]$Dev
 )
 
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+} catch [System.IO.IOException] {
+    # Ignore when stdout/console handle is redirected or unavailable.
+}
 $OutputEncoding = [System.Text.UTF8Encoding]::new()
 $ErrorActionPreference = "Stop"
 
@@ -195,9 +200,61 @@ Assert-UpstreamUrl -Url $UpstreamUrl -AllowInsecure:$AllowInsecureUrl
 Write-Host "[OK] All required commands found" -ForegroundColor Green
 Write-Host ""
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $tempRoot = Resolve-WorkspaceChildPath -Root $repoRoot -RelativePath $TempDir -Label "TempDir"
 $safeUpstreamUrl = Remove-UrlCredentials $UpstreamUrl
+$syncBackupDir = Join-Path $tempRoot ".sync-backup"
+$backupEntries = [System.Collections.Generic.List[hashtable]]::new()
+$syncMutated = $false
+$syncCommitted = $false
+$rollbackFailed = $false
+
+function Backup-SyncTarget {
+    param([string]$TargetPath, [string]$BackupName)
+    $existed = Test-Path -LiteralPath $TargetPath
+    $isDir = $false
+    $backupPath = Join-Path $syncBackupDir $BackupName
+    if ($existed) {
+        $item = Get-Item -LiteralPath $TargetPath -Force
+        $isDir = $item.PSIsContainer
+        Initialize-Directory (Split-Path -Parent $backupPath)
+        Copy-Item -LiteralPath $TargetPath -Destination $backupPath -Recurse -Force -ErrorAction Stop
+    }
+    $backupEntries.Add(@{
+        TargetPath = $TargetPath
+        BackupPath = $backupPath
+        Existed    = $existed
+        IsDir      = $isDir
+    }) | Out-Null
+}
+
+function Restore-SyncBackups {
+    $hadError = $false
+    for ($i = $backupEntries.Count - 1; $i -ge 0; $i--) {
+        $entry = $backupEntries[$i]
+        $target = [string]$entry.TargetPath
+        $backup = [string]$entry.BackupPath
+        $existed = [bool]$entry.Existed
+        try {
+            if ($existed -and (Test-Path -LiteralPath $backup)) {
+                if ($entry.IsDir) {
+                    Sync-MirrorItem -Src $backup -Dst $target
+                } else {
+                    Initialize-Directory (Split-Path -Parent $target)
+                    Copy-Item -LiteralPath $backup -Destination $target -Force -ErrorAction Stop
+                }
+            } elseif (-not $existed -and (Test-Path -LiteralPath $target)) {
+                Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
+            }
+        }
+        catch {
+            $hadError = $true
+            Write-Host "  [ERROR] Failed to restore $target from backup: $_" -ForegroundColor Red
+        }
+    }
+    return (-not $hadError)
+}
+
 Push-Location $repoRoot
 
 try {
@@ -233,7 +290,20 @@ try {
     $scFile = Join-Path $tempRoot ".git\info\sparse-checkout"
     [System.IO.File]::WriteAllLines($scFile, $sparsePatterns, (New-Object System.Text.UTF8Encoding($false)))
 
-    Invoke-GitAction -GitArgs @("fetch", "--depth", "1", "upstream", $Ref) -WorkingDirectory $tempRoot
+    $isShortSha = $Ref -match '^[0-9a-fA-F]{7,39}$'
+    if ($isShortSha) {
+        Write-Host "[WARN] '$Ref' looks like an abbreviated commit SHA. Shallow fetch (--depth 1) often fails for short SHAs on GitHub; prefer a full 40-character commit SHA or branch/tag ref." -ForegroundColor Yellow
+    }
+
+    try {
+        Invoke-GitAction -GitArgs @("fetch", "--depth", "1", "upstream", $Ref) -WorkingDirectory $tempRoot
+    }
+    catch {
+        if ($isShortSha) {
+            throw "Shallow fetch (--depth 1) failed for abbreviated SHA '$Ref'. GitHub typically rejects short SHAs on shallow fetches; pass the full 40-character commit SHA or a branch/tag ref. Original error: $_"
+        }
+        throw
+    }
     Invoke-GitAction -GitArgs @("checkout", "FETCH_HEAD") -WorkingDirectory $tempRoot
 
     $commitSha = (git -C $tempRoot rev-parse HEAD)
@@ -260,7 +330,41 @@ try {
     if (-not (Test-Path -LiteralPath $srcSearx)) {
         throw "ERROR: Upstream searx/ directory not found. Upstream structure may have changed."
     }
-    Sync-MirrorItem -Src $srcSearx -Dst (Join-Path $sitePackages "searx")
+    $srcReqPath = Join-Path $tempRoot "requirements.txt"
+    if (-not (Test-Path -LiteralPath $srcReqPath)) {
+        throw "ERROR: Upstream requirements.txt not found at $srcReqPath. Upstream structure may have changed."
+    }
+
+    # Snapshot all files/directories we are about to mutate so failures leave a consistent state.
+    if (Test-Path -LiteralPath $syncBackupDir) {
+        Remove-Item -LiteralPath $syncBackupDir -Recurse -Force -ErrorAction Stop
+    }
+    Initialize-Directory $syncBackupDir
+    $dstSearx = Join-Path $sitePackages "searx"
+    $srcExtra = Join-Path $tempRoot "searxng_extra"
+    $dstExtra = Join-Path $sitePackages "searxng_extra"
+    $oldReqPath = Join-Path $repoRoot "config\requirements.upstream.txt"
+    $oldSrvReqPath = Join-Path $repoRoot "config\requirements-server.upstream.txt"
+    $setupUpstreamPath = Join-Path $repoRoot "config\setup.upstream.py"
+    $readmeUpstreamPath = Join-Path $repoRoot "config\README.upstream.rst"
+    $versionPath = Join-Path $repoRoot "UPSTREAM_VERSION.txt"
+    $settingsExampleCfg = Join-Path $repoRoot "config\settings.yml.example"
+    $settingsLocalCfg = Join-Path $repoRoot "config\settings.yml"
+
+    Backup-SyncTarget -TargetPath $dstSearx -BackupName "searx"
+    if (Test-Path -LiteralPath $srcExtra) {
+        Backup-SyncTarget -TargetPath $dstExtra -BackupName "searxng_extra"
+    }
+    Backup-SyncTarget -TargetPath $settingsExampleCfg -BackupName "config/settings.yml.example"
+    Backup-SyncTarget -TargetPath $settingsLocalCfg -BackupName "config/settings.yml"
+    Backup-SyncTarget -TargetPath $oldReqPath -BackupName "config/requirements.upstream.txt"
+    Backup-SyncTarget -TargetPath $oldSrvReqPath -BackupName "config/requirements-server.upstream.txt"
+    Backup-SyncTarget -TargetPath $setupUpstreamPath -BackupName "config/setup.upstream.py"
+    Backup-SyncTarget -TargetPath $readmeUpstreamPath -BackupName "config/README.upstream.rst"
+    Backup-SyncTarget -TargetPath $versionPath -BackupName "UPSTREAM_VERSION.txt"
+
+    $syncMutated = $true
+    Sync-MirrorItem -Src $srcSearx -Dst $dstSearx
     Write-Host "  -> searx/"
 
     # Validate engines referenced in configuration files: if an upstream sync removed
@@ -279,8 +383,8 @@ try {
     }
     $disableScript = Join-Path $repoRoot "tools\disable-missing-engines.py"
     $targetSettingsFiles = @(
-        (Join-Path $repoRoot "config\settings.yml.example"),
-        (Join-Path $repoRoot "config\settings.yml"),
+        $settingsExampleCfg,
+        $settingsLocalCfg,
         (Join-Path $sitePackages "searx\settings.yml")
     )
     foreach ($cfgPath in $targetSettingsFiles) {
@@ -301,21 +405,18 @@ try {
         }
     }
 
-    $srcExtra = Join-Path $tempRoot "searxng_extra"
     if (Test-Path -LiteralPath $srcExtra) {
-        Sync-MirrorItem -Src $srcExtra -Dst (Join-Path $sitePackages "searxng_extra")
+        Sync-MirrorItem -Src $srcExtra -Dst $dstExtra
         Write-Host "  -> searxng_extra/"
     }
 
     # Track requirements changes for user notification
-    $oldReqPath = Join-Path $repoRoot "config\requirements.upstream.txt"
-    $oldSrvReqPath = Join-Path $repoRoot "config\requirements-server.upstream.txt"
     $oldReqHash = if (Test-Path -LiteralPath $oldReqPath) { (Get-FileHash -LiteralPath $oldReqPath).Hash } else { "" }
     $oldSrvReqHash = if (Test-Path -LiteralPath $oldSrvReqPath) { (Get-FileHash -LiteralPath $oldSrvReqPath).Hash } else { "" }
 
     # Copy requirements and other metadata
     Write-Host "Syncing configuration files..." -ForegroundColor Green
-    Copy-Item -LiteralPath (Join-Path $tempRoot "requirements.txt") $oldReqPath -Force
+    Copy-Item -LiteralPath $srcReqPath $oldReqPath -Force
     Write-Host "  -> requirements.txt"
 
     if (Test-Path -LiteralPath (Join-Path $tempRoot "requirements-server.txt")) {
@@ -324,10 +425,10 @@ try {
         Remove-Item -LiteralPath $oldSrvReqPath -Force
     }
     if (Test-Path -LiteralPath (Join-Path $tempRoot "setup.py")) {
-        Copy-Item -LiteralPath (Join-Path $tempRoot "setup.py") (Join-Path $repoRoot "config\setup.upstream.py") -Force
+        Copy-Item -LiteralPath (Join-Path $tempRoot "setup.py") $setupUpstreamPath -Force
     }
     if (Test-Path -LiteralPath (Join-Path $tempRoot "README.rst")) {
-        Copy-Item -LiteralPath (Join-Path $tempRoot "README.rst") (Join-Path $repoRoot "config\README.upstream.rst") -Force
+        Copy-Item -LiteralPath (Join-Path $tempRoot "README.rst") $readmeUpstreamPath -Force
     }
 
     # Install updated dependencies when requirements or server requirements changed
@@ -337,7 +438,9 @@ try {
     if ($requirementsChanged) {
         Write-Host ""
         Write-Host "[WARN] NOTICE: Upstream requirements.txt has changed; updating dependencies..." -ForegroundColor Yellow
-        & (Join-Path $repoRoot "tools\install-requirements.ps1") -Dev
+        $installArgs = @{}
+        if ($Dev) { $installArgs["Dev"] = $true }
+        & (Join-Path $repoRoot "tools\install-requirements.ps1") @installArgs
         if ($LASTEXITCODE -ne 0) {
             throw "install-requirements.ps1 exited with code $LASTEXITCODE after upstream requirements change"
         }
@@ -353,7 +456,7 @@ synced_at=$(Get-Date -Format o)
 
 "@
     [System.IO.File]::WriteAllText(
-        (Join-Path $repoRoot "UPSTREAM_VERSION.txt"),
+        $versionPath,
         ($versionText -replace "`r`n", "`n"),
         [System.Text.UTF8Encoding]::new($false)
     )
@@ -365,7 +468,7 @@ synced_at=$(Get-Date -Format o)
     }
     catch {
         Write-Host ""
-        Write-Host "[ERROR] Upstream synchronization succeeded, but Windows patches failed to apply cleanly!" -ForegroundColor Red
+        Write-Host "[ERROR] Upstream synchronization failed: Windows patches did not apply cleanly!" -ForegroundColor Red
         Write-Host "  Upstream commit $commitSha may contain breaking structural changes." -ForegroundColor Red
         Write-Host "  To view the failure diagnostics report, run:" -ForegroundColor Yellow
         Write-Host "    .\python\python.exe tools\apply-patches.py --check" -ForegroundColor Yellow
@@ -381,7 +484,9 @@ synced_at=$(Get-Date -Format o)
         $depsExit = $LASTEXITCODE
         if ($depsExit -ne 0 -or $depsReady -ne "OK") {
             Write-Host "  Installing dependencies required for integrity verification..." -ForegroundColor Yellow
-            & (Join-Path $repoRoot "tools\install-requirements.ps1") -Dev
+            $installArgs = @{}
+            if ($Dev) { $installArgs["Dev"] = $true }
+            & (Join-Path $repoRoot "tools\install-requirements.ps1") @installArgs
             if ($LASTEXITCODE -ne 0) {
                 throw "install-requirements.ps1 exited with code $LASTEXITCODE"
             }
@@ -400,12 +505,34 @@ synced_at=$(Get-Date -Format o)
         throw
     }
 
+    $syncCommitted = $true
     Write-Host ""
     Write-Host "[OK] Upstream synchronization complete!" -ForegroundColor Green
 }
+catch {
+    if ($syncMutated -and -not $syncCommitted) {
+        Write-Host ""
+        Write-Host "[WARN] Rolling back synced files to pre-sync state..." -ForegroundColor Yellow
+        if (Restore-SyncBackups) {
+            Write-Host "  [OK] Pre-sync state restored." -ForegroundColor Green
+        } else {
+            $rollbackFailed = $true
+            Write-Host "  [ERROR] Partial rollback failure; backup retained at: $syncBackupDir" -ForegroundColor Red
+        }
+    }
+    throw
+}
 finally {
     Pop-Location
-    if ($CleanTemp -and (Test-Path -LiteralPath $tempRoot)) {
+    if (-not $rollbackFailed -and (Test-Path -LiteralPath $syncBackupDir)) {
+        try {
+            Remove-Item -LiteralPath $syncBackupDir -Recurse -Force
+        }
+        catch {
+            Write-Host "[WARN] Could not remove sync backup directory: $_" -ForegroundColor Yellow
+        }
+    }
+    if ($CleanTemp -and -not $rollbackFailed -and (Test-Path -LiteralPath $tempRoot)) {
         Write-Host "Cleaning temporary directory..." -ForegroundColor Gray
         try {
             Remove-Item -LiteralPath $tempRoot -Recurse -Force

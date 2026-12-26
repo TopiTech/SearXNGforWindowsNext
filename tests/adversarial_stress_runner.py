@@ -16,6 +16,7 @@ import concurrent.futures
 import json
 import os
 import sys
+import threading
 import time
 from typing import Any
 
@@ -64,27 +65,27 @@ def run_benchmark(output_path: str | None = None):
         ("Repetitive delimiter ('と'*N)", lambda n: "と" * n),
         ("Repetitive delimiter ('VS'*(N//2))", lambda n: "VS" * (n // 2)),
         ("Repetitive delimiter ('対'*N)", lambda n: "対" * n),
-        ("Repetitive delimiter combo ('とVS対'*(N//3))", lambda n: "とVS対" * (n // 3)),
-        ("Repetitive partial comparison prefix ('item と item '*(N//14))", lambda n: "item と item " * (n // 14)),
+        ("Repetitive delimiter combo ('とVS対'*(N//4))", lambda n: "とVS対" * (n // 4)),
+        ("Repetitive partial comparison prefix ('item と item '*(N//12))", lambda n: "item と item " * (n // 12)),
         (
-            "Repetitive partial comparison prefix + 'の ' ('item と item の '*(N//17))",
-            lambda n: "item と item の " * (n // 17),
+            "Repetitive partial comparison prefix + 'の ' ('item と item の '*(N//14))",
+            lambda n: "item と item の " * (n // 14),
         ),
         (
-            "Repetitive partial prefix with non-matching suffix ('item と item '*(N//14) + 'abc')",
-            lambda n: ("item と item " * (n // 14))[: n - 3] + "abc",
+            "Repetitive partial prefix with non-matching suffix ('item と item '*(N//12) + 'abc')",
+            lambda n: ("item と item " * (n // 12))[: n - 3] + "abc",
         ),
         (
-            "Repetitive partial prefix with comparison keyword at tail ('item と item '*(N//14) + '比較')",
-            lambda n: ("item と item " * (n // 14))[: n - 2] + "比較",
+            "Repetitive partial prefix with comparison keyword at tail ('item と item '*(N//12) + '比較')",
+            lambda n: ("item と item " * (n // 12))[: n - 2] + "比較",
         ),
         (
-            "Repetitive partial prefix with '違い' at tail ('item と item '*(N//14) + '違い')",
-            lambda n: ("item と item " * (n // 14))[: n - 2] + "違い",
+            "Repetitive partial prefix with '違い' at tail ('item と item '*(N//12) + '違い')",
+            lambda n: ("item と item " * (n // 12))[: n - 2] + "違い",
         ),
         (
-            "Repetitive partial prefix with 'どっち' at tail ('item と item '*(N//14) + 'どっち')",
-            lambda n: ("item と item " * (n // 14))[: n - 3] + "どっち",
+            "Repetitive partial prefix with 'どっち' at tail ('item と item '*(N//12) + 'どっち')",
+            lambda n: ("item と item " * (n // 12))[: n - 3] + "どっち",
         ),
         ("English partial prefix ('item vs '*(N//8))", lambda n: "item vs " * (n // 8)),
         ("English partial prefix ('item compared to '*(N//17))", lambda n: "item compared to " * (n // 17)),
@@ -93,8 +94,8 @@ def run_benchmark(output_path: str | None = None):
             lambda n: ("item vs " * (n // 8))[: n - 6] + "target",
         ),
         (
-            "Japanese natural text without spaces ('これは非常に長いテキストであり'*(N//16))",
-            lambda n: "これは非常に長いテキストであり" * (n // 16),
+            "Japanese natural text without spaces ('これは非常に長いテキストであり'*(N//15))",
+            lambda n: "これは非常に長いテキストであり" * (n // 15),
         ),
         ("Japanese natural text with embedded 'と' every 45 chars", lambda n: ("あ" * 44 + "と") * (n // 45)),
         ("Japanese natural text with embedded '対' every 45 chars", lambda n: ("あ" * 44 + "対") * (n // 45)),
@@ -143,8 +144,8 @@ def run_benchmark(output_path: str | None = None):
         ("Repetitive keyword ' 比較 ' every 100 chars", lambda n: ("a" * 96 + " 比較 ") * (n // 100)),
         ("Repetitive keyword ' vs ' every 100 chars", lambda n: ("a" * 96 + " vs ") * (n // 100)),
         (
-            "Pathological comparison-like non-match with keyword ('item と item '*(N//14) + '比較')",
-            lambda n: ("item と item " * (n // 14))[: n - 2] + "比較",
+            "Pathological comparison-like non-match with keyword ('item と item '*(N//12) + '比較')",
+            lambda n: ("item と item " * (n // 12))[: n - 2] + "比較",
         ),
         ("Code traceback keyword stress ('traceback ' + 'a'*N)", lambda n: "traceback " + "a" * (n - 10)),
         ("Research keyword stress ('architecture ' + 'a'*N)", lambda n: "architecture " + "a" * (n - 13)),
@@ -200,7 +201,7 @@ def run_benchmark(output_path: str | None = None):
         ("Multi-byte typographic quotes at boundary", "“" + "a" * 1998 + "”" + "extra"),
         ("Many operators (500 'site:foo.com')", " ".join(["site:foo.com"] * 500)),
         ("Many exact phrases (500 '\"foo\"')", " ".join(['"foo"'] * 500)),
-        ("Unicode NFKC expansion input (㌀ * 2000)", "㌀" * 2000),  # ㌀ normalizes to アパート (3 chars)
+        ("Unicode NFKC expansion input (㌀ * 2000)", "㌀" * 2000),  # ㌀ normalizes to アパート (4 chars)
         ("Null bytes and control characters", "hello\x00world\x01\x02\x03test"),
     ]
 
@@ -272,6 +273,7 @@ def run_benchmark(output_path: str | None = None):
 
     latencies: list[float] = []
     errors: list[str] = []
+    errors_lock = threading.Lock()
 
     def worker_task(idx: int) -> float:
         q = queries_pool[idx % len(queries_pool)]
@@ -280,7 +282,8 @@ def run_benchmark(output_path: str | None = None):
             res = QueryProcessor.parse_and_normalize(q)
             assert len(res.original) <= 2000
         except Exception as ex:  # noqa: BLE001
-            errors.append(str(ex))
+            with errors_lock:
+                errors.append(str(ex))
         t_end = time.perf_counter()
         return (t_end - t_start) * 1000.0
 
@@ -420,12 +423,22 @@ def main() -> int:
     )
     args = parser.parse_args()
     results = run_benchmark(output_path=args.output or None)
-    has_failures = any(
-        any(str(entry.get("status", "")).startswith("FAIL") for entry in results.get(bucket, []))
-        for bucket in ("regex_stress", "intent_stress", "boundary_stress", "accuracy_checks")
+    buckets = ("regex_stress", "intent_stress", "boundary_stress", "accuracy_checks")
+    pass_count = sum(
+        sum(1 for entry in results.get(bucket, []) if str(entry.get("status", "")).startswith("PASS"))
+        for bucket in buckets
     )
-    has_errors = int(results.get("concurrency_stress", {}).get("errors_count", 0)) > 0
-    return 1 if (has_failures or has_errors) else 0
+    warn_count = sum(
+        sum(1 for entry in results.get(bucket, []) if str(entry.get("status", "")).startswith("WARN"))
+        for bucket in buckets
+    )
+    fail_count = sum(
+        sum(1 for entry in results.get(bucket, []) if str(entry.get("status", "")).startswith("FAIL"))
+        for bucket in buckets
+    )
+    err_count = int(results.get("concurrency_stress", {}).get("errors_count", 0))
+    print(f"\nSUMMARY: PASS={pass_count} | WARN={warn_count} | FAIL={fail_count} | CONCURRENCY_ERRORS={err_count}")
+    return 1 if (fail_count > 0 or err_count > 0) else 0
 
 
 if __name__ == "__main__":

@@ -70,6 +70,14 @@ def _get_trafilatura() -> Any:
         return _trafilatura_mod if _HAS_TRAFILATURA else None
 
 
+def _validate_cfg_int(value: Any, name: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"ChunkerConfig.{name} must be an integer, got {type(value).__name__}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"ChunkerConfig.{name} must be finite")
+    return max(minimum, int(value))
+
+
 @dataclass(frozen=True)
 class ChunkerConfig:
     """Configurable boundaries and budgets for passage chunking."""
@@ -92,17 +100,22 @@ class ChunkerConfig:
         target_passage_chars: int | None = None,
         max_passage_chars: int | None = None,
     ) -> None:
-        eff_max = max(1, max_passage_chars if max_passage_chars is not None else max_chunk_chars)
+        raw_max = max_passage_chars if max_passage_chars is not None else max_chunk_chars
+        eff_max = _validate_cfg_int(raw_max, "max_chunk_chars", minimum=1)
         raw_target = target_passage_chars if target_passage_chars is not None else target_chunk_chars
-        eff_target = max(1, min(raw_target, eff_max))
-        eff_min = max(0, min(min_chunk_chars, eff_max))
-        eff_overlap = max(0, min(overlap_chars, max(0, eff_target - 1)))
+        eff_target = min(_validate_cfg_int(raw_target, "target_chunk_chars", minimum=1), eff_max)
+        eff_min = min(_validate_cfg_int(min_chunk_chars, "min_chunk_chars", minimum=0), eff_max)
+        eff_overlap = min(_validate_cfg_int(overlap_chars, "overlap_chars", minimum=0), max(0, eff_target - 1))
+        eff_max_passages = _validate_cfg_int(max_passages_per_page, "max_passages_per_page", minimum=0)
+        eff_heading = (
+            default_heading.strip() if isinstance(default_heading, str) and default_heading.strip() else "General"
+        )
         object.__setattr__(self, "min_chunk_chars", eff_min)
         object.__setattr__(self, "target_chunk_chars", eff_target)
         object.__setattr__(self, "max_chunk_chars", eff_max)
         object.__setattr__(self, "overlap_chars", eff_overlap)
-        object.__setattr__(self, "max_passages_per_page", max_passages_per_page)
-        object.__setattr__(self, "default_heading", default_heading)
+        object.__setattr__(self, "max_passages_per_page", eff_max_passages)
+        object.__setattr__(self, "default_heading", eff_heading)
 
 
 @dataclass
@@ -169,15 +182,26 @@ class SecurityScanner:
         """Scan text and return security warning flags if adversarial injection detected."""
         if not text:
             return []
-        norm_text = unicodedata.normalize("NFKC", text[:200_000])
-        norm_text = cls._ZERO_WIDTH_PAT.sub("", norm_text)
-        norm_text = "".join(ch for ch in norm_text if unicodedata.category(ch) != "Cf")
-        flags: list[str] = []
-        for pat in cls.INJECTION_PATTERNS:
-            if pat.search(norm_text):
-                flags.append("possible_prompt_injection")
+        # Strip zero-width / invisible Cf characters BEFORE applying the 200k scan window
+        # so padding with 200k invisible chars cannot push an injection payload past the cap.
+        cleaned = cls._ZERO_WIDTH_PAT.sub("", text)
+        if not cleaned.isascii():
+            cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+        if not cleaned:
+            return []
+        window_size = 200_000
+        step = 180_000
+        for off in range(0, len(cleaned), step):
+            norm_chunk = unicodedata.normalize("NFKC", cleaned[off : off + window_size])
+            norm_chunk = cls._ZERO_WIDTH_PAT.sub("", norm_chunk)
+            if not norm_chunk.isascii():
+                norm_chunk = "".join(ch for ch in norm_chunk if unicodedata.category(ch) != "Cf")
+            for pat in cls.INJECTION_PATTERNS:
+                if pat.search(norm_chunk):
+                    return ["possible_prompt_injection"]
+            if off + window_size >= len(cleaned):
                 break
-        return flags
+        return []
 
 
 class HTMLMetadataExtractor:
@@ -356,7 +380,7 @@ class HTMLMetadataExtractor:
                     title_val = _first_nonempty("//title/text()", "//meta[@property='og:title']/@content")
                     if title_val:
                         out["title"] = title_val
-            except AttributeError, KeyError, TypeError, ValueError, IndexError, lx_etree.LxmlError:
+            except AttributeError, KeyError, TypeError, ValueError, IndexError, RecursionError, lx_etree.LxmlError:
                 pass
 
         # 3. JSON-LD datePublished / dateModified extraction
@@ -425,8 +449,6 @@ class HTMLMetadataExtractor:
 class HeadingPassageChunker:
     """Splits full web page content into heading-delimited, sized passages."""
 
-    HEADING_LINE_PAT = re.compile(r"^(#{1,6}\s+.*|<h[1-6][^>]*>.*?</h[1-6]>)$", re.IGNORECASE | re.MULTILINE)
-
     def __init__(self, config: ChunkerConfig | None = None) -> None:
         self.config = config or ChunkerConfig()
         self.tokenizer = MultilingualTokenizer()
@@ -439,35 +461,44 @@ class HeadingPassageChunker:
         h = re.sub(r"<[^>]+>", "", h)
         return h.strip() or self.config.default_heading
 
-    def split_into_sections(self, content: str) -> list[tuple[str, str]]:
-        """Delineate content by headings into (heading, text_body) tuples."""
+    def _split_into_sections_with_offsets(self, content: str) -> list[tuple[str, str, int]]:
+        """Delineate content by headings into (heading, text_body, body_start_offset) tuples."""
         if not content:
             return []
 
         clean_text = content.replace("\r\n", "\n")
         lines = clean_text.split("\n")
 
-        sections: list[tuple[str, list[str]]] = []
+        sections: list[tuple[str, list[str], int]] = []
         current_heading = self.config.default_heading
         current_lines: list[str] = []
+        current_start = 0
+        line_offset = 0
         fence_char = ""
         fence_len = 0
 
         for line in lines:
             line_str = line.strip()
+            next_line_offset = line_offset + len(line) + 1
             fence_m = re.match(r"^(`{3,}|~{3,})", line_str)
             if fence_m:
                 delim = fence_m.group(1)
                 if not fence_char:
                     if delim[0] == "`" and "`" in line_str[len(delim) :]:
+                        if not current_lines:
+                            current_start = line_offset
                         current_lines.append(line)
+                        line_offset = next_line_offset
                         continue
                     fence_char = delim[0]
                     fence_len = len(delim)
                 elif delim[0] == fence_char and len(delim) >= fence_len and not line_str[len(delim) :].strip():
                     fence_char = ""
                     fence_len = 0
+                if not current_lines:
+                    current_start = line_offset
                 current_lines.append(line)
+                line_offset = next_line_offset
                 continue
 
             if not fence_char and (
@@ -475,22 +506,37 @@ class HeadingPassageChunker:
                 or re.match(r"^<h[1-6][^>]*>.*?</h[1-6]>$", line_str, re.IGNORECASE)
             ):
                 if current_lines:
-                    sections.append((current_heading, current_lines))
+                    sections.append((current_heading, current_lines, current_start))
                     current_lines = []
                 current_heading = self._clean_heading(line_str)
+                current_start = next_line_offset
             else:
+                if not current_lines:
+                    current_start = line_offset
                 current_lines.append(line)
+            line_offset = next_line_offset
 
         if current_lines:
-            sections.append((current_heading, current_lines))
+            sections.append((current_heading, current_lines, current_start))
 
-        result: list[tuple[str, str]] = []
-        for h, l_list in sections:
-            body = "\n".join(l_list).strip()
+        result: list[tuple[str, str, int]] = []
+        for h, l_list, sec_start in sections:
+            raw_body = "\n".join(l_list)
+            ltrimmed = raw_body.lstrip()
+            lead_ws = len(raw_body) - len(ltrimmed)
+            body = ltrimmed.rstrip()
             if body:
-                result.append((h, body))
+                result.append((h, body, sec_start + lead_ws))
 
-        return result or [(self.config.default_heading, content.strip())]
+        if result:
+            return result
+        stripped = clean_text.lstrip()
+        lead_ws = len(clean_text) - len(stripped)
+        return [(self.config.default_heading, stripped.rstrip(), lead_ws)]
+
+    def split_into_sections(self, content: str) -> list[tuple[str, str]]:
+        """Delineate content by headings into (heading, text_body) tuples."""
+        return [(h, body) for h, body, _ in self._split_into_sections_with_offsets(content)]
 
     def _chunk_section_body(
         self,
@@ -536,23 +582,30 @@ class HeadingPassageChunker:
                         units.append(s_clean)
                     else:
                         slice_len = max(min(self.config.target_chunk_chars, self.config.max_chunk_chars), 1)
-                        while len(s_clean) > self.config.max_chunk_chars:
-                            units.append(s_clean[:slice_len].strip())
-                            s_clean = s_clean[slice_len:].strip()
-                        if s_clean:
-                            units.append(s_clean)
+                        s_pos = 0
+                        s_len = len(s_clean)
+                        while s_len - s_pos > self.config.max_chunk_chars:
+                            part = s_clean[s_pos : s_pos + slice_len].strip()
+                            if part:
+                                units.append(part)
+                            s_pos += slice_len
+                            while s_pos < s_len and s_clean[s_pos].isspace():
+                                s_pos += 1
+                        tail = s_clean[s_pos:].strip()
+                        if tail:
+                            units.append(tail)
 
         buffer = ""
         buf_start = base_char_offset
         cursor = 0
 
-        def _emit_buffer(text_val: str, start_off: int) -> None:
+        def _emit_buffer(text_val: str, start_off: int, *, allow_short: bool = False) -> None:
             ltrimmed = text_val.lstrip()
             lead_ws = len(text_val) - len(ltrimmed)
             text_capped = ltrimmed.rstrip()
             if len(text_capped) > self.config.max_chunk_chars:
                 text_capped = text_capped[: self.config.max_chunk_chars].rstrip()
-            if len(text_capped) < self.config.min_chunk_chars:
+            if not text_capped or (not allow_short and len(text_capped) < self.config.min_chunk_chars):
                 return
             adj_start = start_off + lead_ws
             flags = SecurityScanner.scan_for_injection(f"{heading}\n{text_capped}")
@@ -603,6 +656,8 @@ class HeadingPassageChunker:
                         buf_start = unit_abs_start
                         buffer = unit_clean
                 elif len(buffer) + len(sep_str) + len(unit_clean) > self.config.max_chunk_chars:
+                    # Preserve short buffer instead of dropping content silently.
+                    _emit_buffer(buffer, buf_start, allow_short=True)
                     buf_start = unit_abs_start
                     buffer = unit_clean
                 else:
@@ -610,8 +665,8 @@ class HeadingPassageChunker:
             else:
                 buffer = f"{buffer}{sep_str}{unit_clean}"
 
-        if len(buffer.strip()) >= self.config.min_chunk_chars:
-            _emit_buffer(buffer, buf_start)
+        if buffer.strip():
+            _emit_buffer(buffer, buf_start, allow_short=True)
 
         return passages
 
@@ -633,6 +688,44 @@ class HeadingPassageChunker:
                     p_score += 3.0
             p.score = p_score
 
+    def _build_passages(self, content: str, source_id: str) -> list[EvidencePassage]:
+        """Chunk content into heading-anchored passages with accurate character offsets."""
+        sections = self._split_into_sections_with_offsets(content)
+        all_candidates: list[EvidencePassage] = []
+        for h, body, body_offset in sections:
+            all_candidates.extend(
+                self._chunk_section_body(
+                    heading=h,
+                    body=body,
+                    source_id=source_id,
+                    base_char_offset=body_offset,
+                )
+            )
+        if not all_candidates:
+            first_heading = (
+                sections[0][0]
+                if (sections and sections[0][0] != self.config.default_heading)
+                else self.config.default_heading
+            )
+            clean_text = content.replace("\r\n", "\n")
+            ltrimmed = clean_text.lstrip()
+            lead_ws = len(clean_text) - len(ltrimmed)
+            text_clean = ltrimmed.rstrip()[: self.config.max_chunk_chars]
+            if text_clean:
+                flags = SecurityScanner.scan_for_injection(f"{first_heading}\n{text_clean}")
+                all_candidates.append(
+                    EvidencePassage(
+                        id=f"{source_id}_p01",
+                        source_id=source_id,
+                        heading=first_heading,
+                        text=text_clean,
+                        start_char=lead_ws,
+                        end_char=lead_ws + len(text_clean),
+                        security_flags=flags,
+                    )
+                )
+        return all_candidates
+
     def extract_evidence(
         self,
         content: str,
@@ -647,43 +740,7 @@ class HeadingPassageChunker:
         max_p = self.config.max_passages_per_page if max_passages is None else max_passages
         if max_p <= 0:
             return []
-        sections = self.split_into_sections(content)
-
-        all_candidates: list[EvidencePassage] = []
-        char_offset = 0
-
-        for h, body in sections:
-            sec_passages = self._chunk_section_body(
-                heading=h,
-                body=body,
-                source_id=source_id,
-                base_char_offset=char_offset,
-            )
-            all_candidates.extend(sec_passages)
-            char_offset += len(body) + 2
-
-        if not all_candidates:
-            # Fallback for short texts: use the first meaningful section heading
-            first_heading = (
-                sections[0][0]
-                if (sections and sections[0][0] != self.config.default_heading)
-                else self.config.default_heading
-            )
-            text_clean = content.strip()[: self.config.max_chunk_chars]
-            if text_clean:
-                flags = SecurityScanner.scan_for_injection(f"{first_heading}\n{text_clean}")
-                all_candidates.append(
-                    EvidencePassage(
-                        id=f"{source_id}_p01",
-                        source_id=source_id,
-                        heading=first_heading,
-                        text=text_clean,
-                        start_char=0,
-                        end_char=len(text_clean),
-                        security_flags=flags,
-                    )
-                )
-
+        all_candidates = self._build_passages(content, source_id)
         self._score_passage_list(all_candidates, query)
 
         # Sort candidate passages by relevance score descending
@@ -700,40 +757,7 @@ class HeadingPassageChunker:
         """Split content into heading passages without score filtering, keeping all passages."""
         if not content:
             return []
-        sections = self.split_into_sections(content)
-        all_candidates: list[EvidencePassage] = []
-        char_offset = 0
-        for h, body in sections:
-            sec_passages = self._chunk_section_body(
-                heading=h,
-                body=body,
-                source_id=source_id,
-                base_char_offset=char_offset,
-            )
-            all_candidates.extend(sec_passages)
-            char_offset += len(body) + 2
-
-        if not all_candidates:
-            first_heading = (
-                sections[0][0]
-                if (sections and sections[0][0] != self.config.default_heading)
-                else self.config.default_heading
-            )
-            text_clean = content.strip()[: self.config.max_chunk_chars]
-            if text_clean:
-                flags = SecurityScanner.scan_for_injection(f"{first_heading}\n{text_clean}")
-                all_candidates.append(
-                    EvidencePassage(
-                        id=f"{source_id}_p01",
-                        source_id=source_id,
-                        heading=first_heading,
-                        text=text_clean,
-                        start_char=0,
-                        end_char=len(text_clean),
-                        security_flags=flags,
-                    )
-                )
-
+        all_candidates = self._build_passages(content, source_id)
         for idx, pass_item in enumerate(all_candidates, start=1):
             pass_item.id = f"{source_id}_p{idx:02d}"
 

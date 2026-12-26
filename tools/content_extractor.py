@@ -107,9 +107,13 @@ def _get_htmldate() -> Any:
 
 
 _CJK_BLOCK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
-_WORD_RE = re.compile(r"[a-z0-9_+#.-]{2,}", re.IGNORECASE)
+_WORD_RE = re.compile(r"[\w+#.-]{2,}", re.UNICODE)
 _URL_DATE_RE = re.compile(r"/(20\d{2})[-/](0?[1-9]|1[0-2])(?:[-/](0?[1-9]|[12]\d|3[01]))?(?:/|$|[.?])")
 _ISO_DATE_RE = re.compile(r"^(20\d{2}|19\d{2})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}):(\d{2}))?")
+_JSONLD_TYPE_RE = re.compile(
+    r'(?:^|\s)type\s*=\s*(?:"application/ld\+json"|\'application/ld\+json\'|application/ld\+json(?:\s|$|/))',
+    re.IGNORECASE,
+)
 
 
 _TZ_ABBREVS: dict[str, timezone] = {
@@ -131,12 +135,12 @@ _TZ_ABBREVS: dict[str, timezone] = {
     "PDT": timezone(timedelta(hours=-7)),
 }
 _TRAILING_TZ_ABBREV_RE = re.compile(r"\s+([A-Z]{2,5})$")
-_ASCII_CTRL_WS_RE = re.compile(r"[\x00-\x20\x7f]+")
+_ASCII_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
 def _safe_http_url(raw_url: str, base_url: str = "") -> str:
-    """Resolve and allow only http/https URLs (stripping obfuscated ASCII controls/whitespace)."""
-    val = _ASCII_CTRL_WS_RE.sub("", raw_url or "")
+    """Resolve and allow only http/https URLs (removing controls and percent-encoding spaces)."""
+    val = _ASCII_CTRL_RE.sub("", raw_url or "").strip()
     if not val or val.startswith("#"):
         return ""
     try:
@@ -144,14 +148,21 @@ def _safe_http_url(raw_url: str, base_url: str = "") -> str:
         parsed = urllib.parse.urlsplit(joined)
     except ValueError:
         return ""
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or " " in parsed.netloc:
         return ""
-    return _ASCII_CTRL_WS_RE.sub("", joined)
+    return _ASCII_CTRL_RE.sub("", joined).replace(" ", "%20")
 
 
 def _escape_md_link_dest(url: str) -> str:
     """Escape characters that can break out of a Markdown inline link destination."""
-    return url.replace("(", "%28").replace(")", "%29").replace(" ", "%20").replace("<", "%3C").replace(">", "%3E")
+    return (
+        url.replace("(", "%28")
+        .replace(")", "%29")
+        .replace(" ", "%20")
+        .replace("<", "%3C")
+        .replace(">", "%3E")
+        .replace("|", "%7C")
+    )
 
 
 def _first_attrs(attrs: list[tuple[str, str | None]]) -> dict[str, str]:
@@ -174,19 +185,83 @@ def _env_truthy(name: str, default: bool = False) -> bool:
 # =========================================================================
 
 
+_AUTO_UNCLOSE_TAGS = frozenset({"svg", "iframe", "noscript", "template"})
+_MD_BLOCK_TAGS = frozenset(
+    {
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "pre",
+        "p",
+        "div",
+        "section",
+        "article",
+        "li",
+        "blockquote",
+        "table",
+        "tr",
+        "th",
+        "td",
+        "ul",
+        "ol",
+        "hr",
+    }
+)
+
+
+def _compute_unclosed_ignore_meta(raw_html: str) -> tuple[dict[str, int], list[int]]:
+    """Precompute last closing-tag offset per optional ignore tag and line-start offsets in O(n)."""
+    low = raw_html.lower()
+    last_close = {tag: low.rfind(f"</{tag}") for tag in _AUTO_UNCLOSE_TAGS}
+    if all(v == -1 for v in last_close.values()):
+        return last_close, []
+    line_starts: list[int] = [0]
+    pos = 0
+    while True:
+        nl = raw_html.find("\n", pos)
+        if nl == -1:
+            break
+        line_starts.append(nl + 1)
+        pos = nl + 1
+    return last_close, line_starts
+
+
+def _parser_offset(parser: HTMLParser, line_starts: list[int]) -> int:
+    if not line_starts:
+        return 0
+    lineno, col = parser.getpos()
+    idx = lineno - 1
+    if 0 <= idx < len(line_starts):
+        return line_starts[idx] + col
+    return line_starts[-1] + col
+
+
 class _LinearMarkdownHTMLParser(HTMLParser):
     """Linear-time HTML-to-Markdown parser preserving headings, code blocks, lists, and tables."""
 
     _IGNORE_TAGS = frozenset({"script", "style", "noscript", "iframe", "template", "svg", "head"})
 
-    def __init__(self, base_url: str = "", include_links: bool = True) -> None:
+    def __init__(
+        self,
+        base_url: str = "",
+        include_links: bool = True,
+        *,
+        last_close_offsets: dict[str, int] | None = None,
+        line_starts: list[int] | None = None,
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self.include_links = include_links
+        self._last_close_offsets = last_close_offsets
+        self._line_starts = line_starts or []
         self._out: list[str] = []
         self._ignore_depth = 0
         self._ignore_tag = ""
-        self._in_pre = False
+        self._pre_depth = 0
+        self._pre_open_idx = -1
         self._in_code = False
         self._code_lang = ""
         self._link_href: str | None = None
@@ -202,7 +277,7 @@ class _LinearMarkdownHTMLParser(HTMLParser):
         attr_map = _first_attrs(attrs)
 
         if self._ignore_depth:
-            if self._ignore_tag == "head" and tag_l == "body":
+            if tag_l == "body" and (self._ignore_tag == "head" or self._ignore_tag in _AUTO_UNCLOSE_TAGS):
                 self._ignore_depth = 0
                 self._ignore_tag = ""
             else:
@@ -211,33 +286,46 @@ class _LinearMarkdownHTMLParser(HTMLParser):
                 return
 
         if tag_l in self._IGNORE_TAGS:
+            if tag_l in _AUTO_UNCLOSE_TAGS and self._last_close_offsets is not None:
+                last_close = self._last_close_offsets.get(tag_l, -1)
+                if last_close == -1 or _parser_offset(self, self._line_starts) > last_close:
+                    return
             self._ignore_depth = 1
             self._ignore_tag = tag_l
             return
+
+        if tag_l in _MD_BLOCK_TAGS:
+            self._flush_link()
 
         if tag_l in ("h1", "h2", "h3", "h4", "h5", "h6"):
             level = int(tag_l[1])
             self._out.append(f"\n\n{'#' * level} ")
         elif tag_l == "pre":
-            self._in_pre = True
-            self._code_lang = ""
-            cls_attr = attr_map.get("class", "")
-            lang_m = re.search(r"language-([a-z0-9_+-]+)", cls_attr, re.IGNORECASE)
-            if lang_m:
-                self._code_lang = lang_m.group(1).lower()
-            self._out.append(f"\n\n```{self._code_lang}\n")
-        elif tag_l == "code":
-            self._in_code = True
-            if self._in_pre and not self._code_lang:
+            self._pre_depth += 1
+            if self._pre_depth == 1:
+                self._code_lang = ""
                 cls_attr = attr_map.get("class", "")
                 lang_m = re.search(r"language-([a-z0-9_+-]+)", cls_attr, re.IGNORECASE)
-                if lang_m and self._out and self._out[-1].startswith("\n\n```"):
+                if lang_m:
                     self._code_lang = lang_m.group(1).lower()
-                    self._out[-1] = f"\n\n```{self._code_lang}\n"
-            elif not self._in_pre:
+                self._pre_open_idx = len(self._out)
+                self._out.append(f"\n\n```{self._code_lang}\n")
+        elif tag_l == "code":
+            self._in_code = True
+            if self._pre_depth > 0 and not self._code_lang:
+                cls_attr = attr_map.get("class", "")
+                lang_m = re.search(r"language-([a-z0-9_+-]+)", cls_attr, re.IGNORECASE)
+                if (
+                    lang_m
+                    and 0 <= self._pre_open_idx < len(self._out)
+                    and self._out[self._pre_open_idx].startswith("\n\n```")
+                ):
+                    self._code_lang = lang_m.group(1).lower()
+                    self._out[self._pre_open_idx] = f"\n\n```{self._code_lang}\n"
+            elif self._pre_depth == 0:
                 self._out.append("`")
         elif tag_l in ("p", "div", "section", "article"):
-            if not self._in_pre:
+            if self._pre_depth == 0:
                 self._out.append("\n\n")
         elif tag_l == "br":
             self._out.append("\n")
@@ -270,18 +358,31 @@ class _LinearMarkdownHTMLParser(HTMLParser):
         if self._ignore_depth:
             if tag_l == self._ignore_tag:
                 self._ignore_depth -= 1
+                if self._ignore_depth == 0:
+                    self._ignore_tag = ""
+            elif tag_l in ("head", "body", "html") and (
+                self._ignore_tag == "head" or self._ignore_tag in _AUTO_UNCLOSE_TAGS
+            ):
+                self._ignore_depth = 0
+                self._ignore_tag = ""
             return
 
         if tag_l == "pre":
-            self._in_pre = False
-            self._code_lang = ""
-            self._out.append("\n```\n\n")
+            if self._pre_depth > 0:
+                self._pre_depth -= 1
+                if self._pre_depth == 0:
+                    self._code_lang = ""
+                    self._pre_open_idx = -1
+                    self._out.append("\n```\n\n")
         elif tag_l == "code":
-            if not self._in_pre and self._in_code:
+            if self._pre_depth == 0 and self._in_code:
                 self._out.append("`")
             self._in_code = False
         elif tag_l in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
+            self._flush_link()
             self._out.append("\n\n")
+        elif tag_l in ("div", "section", "article", "li"):
+            self._flush_link()
         elif tag_l in ("th", "td"):
             self._flush_cell()
         elif tag_l == "tr":
@@ -297,13 +398,13 @@ class _LinearMarkdownHTMLParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._ignore_depth:
             return
-        if self._in_cell:
-            self._cell_buf.append(data)
-            return
         if self._link_href is not None:
             self._link_text.append(data)
             return
-        if self._in_pre:
+        if self._in_cell:
+            self._cell_buf.append(data)
+            return
+        if self._pre_depth > 0:
             self._out.append(data)
         else:
             collapsed = re.sub(r"[ \t\r\n]+", " ", data)
@@ -311,6 +412,7 @@ class _LinearMarkdownHTMLParser(HTMLParser):
 
     def _flush_cell(self) -> None:
         if self._in_cell:
+            self._flush_link()
             cell_txt = re.sub(r"\s+", " ", "".join(self._cell_buf)).strip().replace("|", "\\|")
             self._table_cells.append(cell_txt)
             self._in_cell = False
@@ -331,8 +433,12 @@ class _LinearMarkdownHTMLParser(HTMLParser):
         if self._link_href is not None:
             label = re.sub(r"\s+", " ", "".join(self._link_text)).strip()
             if label:
-                safe_label = label.replace("[", "\\[").replace("]", "\\]")
-                self._out.append(f"[{safe_label}]({_escape_md_link_dest(self._link_href)})")
+                safe_label = label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+                md_link = f"[{safe_label}]({_escape_md_link_dest(self._link_href)})"
+                if self._in_cell:
+                    self._cell_buf.append(md_link)
+                else:
+                    self._out.append(md_link)
             self._link_href = None
             self._link_text = []
 
@@ -376,9 +482,16 @@ def html_to_markdown_fallback(raw_html: str, *, base_url: str = "", include_link
     """Convert HTML to clean Markdown in O(n) linear time."""
     if not raw_html:
         return ""
-    parser = _LinearMarkdownHTMLParser(base_url=base_url, include_links=include_links)
+    bounded = raw_html[:1_500_000]
+    last_close, line_starts = _compute_unclosed_ignore_meta(bounded)
+    parser = _LinearMarkdownHTMLParser(
+        base_url=base_url,
+        include_links=include_links,
+        last_close_offsets=last_close,
+        line_starts=line_starts,
+    )
     try:
-        parser.feed(raw_html[:1_500_000])
+        parser.feed(bounded)
         parser.close()
     except Exception:  # noqa: BLE001
         return ""
@@ -390,17 +503,28 @@ def _strip_markdown_links_linear(text: str) -> str:
     out: list[str] = []
     i = 0
     n = len(text)
+    # Monotonic cached search indices (-2 = uninitialized, -1 = EOF miss) ensure strict O(n) worst case.
+    next_cb = -2
+    next_op = -2
+    next_cp = -2
     while i < n:
         ch = text[i]
         is_img = ch == "!" and i + 1 < n and text[i + 1] == "["
         if is_img or ch == "[":
             label_start = i + 2 if is_img else i + 1
-            close_bracket = text.find("]", label_start)
+            if next_cb != -1 and next_cb < label_start:
+                next_cb = text.find("]", label_start)
+            close_bracket = next_cb
             if close_bracket != -1 and close_bracket + 1 < n and text[close_bracket + 1] == "(":
-                next_open = text.find("[", label_start, close_bracket)
-                if next_open == -1:
-                    close_paren = text.find(")", close_bracket + 2)
-                    if close_paren != -1 and close_paren > close_bracket + 2:
+                if next_op != -1 and next_op < label_start:
+                    next_op = text.find("[", label_start)
+                has_nested_open = next_op != -1 and next_op < close_bracket
+                if not has_nested_open:
+                    paren_start = close_bracket + 2
+                    if next_cp != -1 and next_cp < paren_start:
+                        next_cp = text.find(")", paren_start)
+                    close_paren = next_cp
+                    if close_paren != -1 and close_paren > paren_start:
                         out.append(text[label_start:close_bracket])
                         i = close_paren + 1
                         continue
@@ -433,9 +557,17 @@ class _AssetAndLinkParser(HTMLParser):
     _MAX_TITLE_CHARS = 500
     _IGNORE_TAGS = frozenset({"script", "style", "noscript", "iframe", "template", "svg"})
 
-    def __init__(self, base_url: str = "") -> None:
+    def __init__(
+        self,
+        base_url: str = "",
+        *,
+        last_close_offsets: dict[str, int] | None = None,
+        line_starts: list[int] | None = None,
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
+        self._last_close_offsets = last_close_offsets
+        self._line_starts = line_starts or []
         self.links: list[str] = []
         self.images: list[str] = []
         self.favicon: str = ""
@@ -469,10 +601,18 @@ class _AssetAndLinkParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         if self._ignore_depth:
-            if tag_l == self._ignore_tag:
-                self._ignore_depth += 1
-            return
+            if tag_l == "body" and self._ignore_tag in _AUTO_UNCLOSE_TAGS:
+                self._ignore_depth = 0
+                self._ignore_tag = ""
+            else:
+                if tag_l == self._ignore_tag:
+                    self._ignore_depth += 1
+                return
         if tag_l in self._IGNORE_TAGS:
+            if tag_l in _AUTO_UNCLOSE_TAGS and self._last_close_offsets is not None:
+                last_close = self._last_close_offsets.get(tag_l, -1)
+                if last_close == -1 or _parser_offset(self, self._line_starts) > last_close:
+                    return
             self._ignore_depth = 1
             self._ignore_tag = tag_l
             return
@@ -497,19 +637,24 @@ class _AssetAndLinkParser(HTMLParser):
                 self._seen_images.add(resolved)
                 self.images.append(resolved)
         elif tag_l == "link":
-            rel = attr_map.get("rel", "").lower()
-            if "icon" in rel and not self.favicon:
+            rel_tokens = attr_map.get("rel", "").lower().split()
+            if "icon" in rel_tokens and not self.favicon:
                 resolved = self._resolve_http(attr_map.get("href", ""))
                 if resolved:
                     self.favicon = resolved
         elif tag_l == "meta":
             prop = attr_map.get("property", "").lower()
+            meta_name = attr_map.get("name", "").lower()
             if prop == "og:image":
                 resolved = self._resolve_http(attr_map.get("content", ""))
                 if resolved and resolved not in self._seen_images and len(self.images) < 50:
                     self._seen_images.add(resolved)
                     self.images.append(resolved)
-            elif not self.title and not self._in_title and prop in ("og:title", "twitter:title"):
+            elif (
+                not self.title
+                and not self._in_title
+                and (prop in ("og:title", "twitter:title") or meta_name in ("twitter:title", "og:title"))
+            ):
                 # Social-card titles are used only when no <title> was present.
                 social_title = " ".join(attr_map.get("content", "").split())
                 if social_title:
@@ -520,6 +665,11 @@ class _AssetAndLinkParser(HTMLParser):
         if self._ignore_depth:
             if tag_l == self._ignore_tag:
                 self._ignore_depth -= 1
+                if self._ignore_depth == 0:
+                    self._ignore_tag = ""
+            elif tag_l in ("head", "body", "html") and self._ignore_tag in _AUTO_UNCLOSE_TAGS:
+                self._ignore_depth = 0
+                self._ignore_tag = ""
             return
         if tag_l == "title" and self._in_title:
             self._in_title = False
@@ -543,9 +693,11 @@ def extract_html_title(raw_html: str) -> str:
     """
     if not raw_html:
         return ""
-    parser = _AssetAndLinkParser()
+    bounded = raw_html[:200_000]
+    last_close, line_starts = _compute_unclosed_ignore_meta(bounded)
+    parser = _AssetAndLinkParser(last_close_offsets=last_close, line_starts=line_starts)
     with contextlib.suppress(Exception):
-        parser.feed(raw_html[:200_000])
+        parser.feed(bounded)
         parser.close()
     return parser.title
 
@@ -554,9 +706,11 @@ def extract_links_and_assets(raw_html: str, base_url: str = "") -> dict[str, Any
     """Extract safe HTTP(S) links, image URLs, favicon, and document title from raw HTML."""
     if not raw_html:
         return {"links": [], "images": [], "favicon": "", "title": ""}
-    parser = _AssetAndLinkParser(base_url=base_url)
+    bounded = raw_html[:1_000_000]
+    last_close, line_starts = _compute_unclosed_ignore_meta(bounded)
+    parser = _AssetAndLinkParser(base_url=base_url, last_close_offsets=last_close, line_starts=line_starts)
     with contextlib.suppress(Exception):
-        parser.feed(raw_html[:1_000_000])
+        parser.feed(bounded)
         parser.close()
     favicon = parser.favicon
     if not favicon and base_url:
@@ -637,7 +791,7 @@ def extract_html_content(
             plain_text = ""
             method = "linear_markdown"
 
-    if not plain_text and md_text:
+    if output_format == "text" and not plain_text and md_text:
         plain_text = markdown_to_plain_text(md_text)
 
     assets = extract_links_and_assets(raw_html, base_url=url)
@@ -693,6 +847,12 @@ def _decode_pdf_literal_string(raw: bytes) -> str:
             esc_map = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
             if nxt in esc_map:
                 out.append(esc_map[nxt])
+                i += 2
+            elif nxt == 0x0D:
+                # Line continuation: \<CR><LF> or \<CR> yields nothing
+                i += 3 if (i + 2 < n and raw[i + 2] == 0x0A) else 2
+            elif nxt == 0x0A:
+                # Line continuation: \<LF> yields nothing
                 i += 2
             elif nxt in (0x28, 0x29, 0x5C):
                 out.append(nxt)
@@ -750,7 +910,7 @@ def _iter_pdf_streams(bounded_data: bytes) -> Generator[tuple[bytes, bytes]]:
         after = idx + 6
         if after < n and bounded_data[after : after + 2] == b"\r\n":
             data_start = after + 2
-        elif after < n and bounded_data[after : after + 1] == b"\n":
+        elif after < n and bounded_data[after : after + 1] in (b"\n", b"\r"):
             data_start = after + 1
         else:
             pos = after
@@ -761,11 +921,169 @@ def _iter_pdf_streams(bounded_data: bytes) -> Generator[tuple[bytes, bytes]]:
         stream_end = end_idx
         if stream_end >= data_start + 2 and bounded_data[stream_end - 2 : stream_end] == b"\r\n":
             stream_end -= 2
-        elif stream_end >= data_start + 1 and bounded_data[stream_end - 1 : stream_end] == b"\n":
+        elif stream_end >= data_start + 1 and bounded_data[stream_end - 1 : stream_end] in (b"\n", b"\r"):
             stream_end -= 1
         header = bounded_data[max(0, idx - 512) : idx]
         yield header, bounded_data[data_start:stream_end]
         pos = end_idx + 9
+
+
+_MAX_PDF_DECOMPRESSED_RATIO = 200
+_PDF_HEX_BYTES = frozenset(b"0123456789ABCDEFabcdef \t\r\n\f\x00")
+
+
+def _pdf_exceeds_decompression_limits(data: bytes, deadline: float) -> bool:
+    """Pre-scan PDF Flate streams to guard pypdf/fitz against decompression bombs."""
+    stream_count = 0
+    total_decompressed = 0
+    for header, stream_bytes in _iter_pdf_streams(data):
+        if time.monotonic() > deadline:
+            return True
+        stream_count += 1
+        if stream_count > _MAX_PDF_STREAMS:
+            return True
+        if b"/FlateDecode" not in header and b"/Fl" not in header:
+            continue
+        rem_budget = min(_MAX_PDF_STREAM_BYTES, _MAX_PDF_TOTAL_DECOMPRESSED_BYTES - total_decompressed)
+        if rem_budget <= 0:
+            return True
+        try:
+            decomp = zlib.decompressobj()
+            out = decomp.decompress(stream_bytes, rem_budget + 1)
+            if len(out) > rem_budget or decomp.unconsumed_tail:
+                return True
+            if (
+                len(out) > 1_048_576
+                and len(stream_bytes) > 0
+                and (len(out) / len(stream_bytes)) > _MAX_PDF_DECOMPRESSED_RATIO
+            ):
+                return True
+            total_decompressed += len(out)
+        except zlib.error:
+            continue
+    return False
+
+
+def _scan_pdf_text_operators(decoded: bytes, max_chars: int) -> list[str]:
+    """Single-pass linear scanner extracting PDF Tj / ' / \" / TJ text in operator order."""
+    chunks: list[str] = []
+    total_chars = 0
+    n = len(decoded)
+    i = 0
+    last_operand: tuple[str, bytes] | None = None
+    in_array = False
+    array_parts: list[tuple[str, bytes]] = []
+    last_array: list[tuple[str, bytes]] | None = None
+
+    def _decode_op(kind: str, raw: bytes) -> str:
+        return _decode_pdf_literal_string(raw) if kind == "lit" else _decode_pdf_hex_string(raw)
+
+    def _append_text(txt: str) -> bool:
+        nonlocal total_chars
+        cleaned = txt.strip()
+        if not cleaned:
+            return total_chars >= max_chars
+        chunks.append(cleaned)
+        total_chars += len(cleaned) + 1
+        return total_chars >= max_chars
+
+    while i < n and total_chars < max_chars:
+        b = decoded[i]
+        if b in (0x20, 0x09, 0x0D, 0x0A, 0x0C, 0x00):
+            i += 1
+            continue
+        if b == 0x25:  # '%' comment to EOL
+            nl_n = decoded.find(b"\n", i + 1)
+            nl_r = decoded.find(b"\r", i + 1)
+            if nl_n == -1 and nl_r == -1:
+                break
+            candidates = [p for p in (nl_n, nl_r) if p != -1]
+            i = min(candidates) + 1
+            continue
+        if b == 0x28:  # '(' balanced literal string
+            start = i + 1
+            j = start
+            depth = 1
+            while j < n and depth > 0:
+                cb = decoded[j]
+                if cb == 0x5C and j + 1 < n:
+                    j += 2
+                    continue
+                if cb == 0x28:
+                    depth += 1
+                elif cb == 0x29:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth == 0:
+                lit_raw = decoded[start:j]
+                if in_array:
+                    array_parts.append(("lit", lit_raw))
+                else:
+                    last_operand = ("lit", lit_raw)
+                i = j + 1
+            else:
+                break
+            continue
+        if b == 0x3C:  # '<' hex string or '<<' dict
+            if i + 1 < n and decoded[i + 1] == 0x3C:
+                i += 2
+                continue
+            if i + 1 < n and decoded[i + 1] == 0x3E:
+                i += 2
+                continue
+            end_hex = decoded.find(b">", i + 1, min(n, i + 65538))
+            if end_hex != -1:
+                hex_raw = decoded[i + 1 : end_hex]
+                if all(hb in _PDF_HEX_BYTES for hb in hex_raw):
+                    if in_array:
+                        array_parts.append(("hex", hex_raw))
+                    else:
+                        last_operand = ("hex", hex_raw)
+                i = end_hex + 1
+            else:
+                i += 1
+            continue
+        if b == 0x3E and i + 1 < n and decoded[i + 1] == 0x3E:  # '>>'
+            i += 2
+            continue
+        if b == 0x5B:  # '['
+            in_array = True
+            array_parts = []
+            i += 1
+            continue
+        if b == 0x5D:  # ']'
+            in_array = False
+            last_array = array_parts
+            array_parts = []
+            i += 1
+            continue
+        if b in (0x27, 0x22):  # "'" or '"' text-showing operators
+            if not in_array and last_operand is not None:
+                _append_text(_decode_op(last_operand[0], last_operand[1]))
+                last_operand = None
+            i += 1
+            continue
+        if (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A):
+            j = i + 1
+            while j < n and (
+                (0x41 <= decoded[j] <= 0x5A) or (0x61 <= decoded[j] <= 0x7A) or (0x30 <= decoded[j] <= 0x39)
+            ):
+                j += 1
+            tok = decoded[i:j]
+            if not in_array:
+                if tok == b"Tj" and last_operand is not None:
+                    _append_text(_decode_op(last_operand[0], last_operand[1]))
+                    last_operand = None
+                elif tok == b"TJ" and last_array is not None:
+                    joined = "".join(_decode_op(k, raw) for k, raw in last_array)
+                    _append_text(joined)
+                    last_array = None
+            i = j
+            continue
+        i += 1
+    return chunks
 
 
 def _extract_pdf_text_stdlib(data: bytes, max_chars: int) -> str:
@@ -797,36 +1115,12 @@ def _extract_pdf_text_stdlib(data: bytes, max_chars: int) -> str:
         total_decompressed += len(decoded)
         if b"BT" not in decoded and b"Tj" not in decoded and b"TJ" not in decoded:
             continue
-        # Extract literal and hex strings before Tj / TJ operators
-        for str_m in re.finditer(rb"\(((?:\\.|[^\\()])*)\)\s*(?:Tj|'|\"|\])", decoded):
-            txt = _decode_pdf_literal_string(str_m.group(1)).strip()
-            if txt:
-                chunks.append(txt)
-                total_chars += len(txt) + 1
-                if total_chars >= max_chars:
-                    break
-        if total_chars < max_chars:
-            for hex_m in re.finditer(rb"<([0-9A-Fa-f\s]{2,65536})>\s*(?:Tj|'|\"|\])", decoded):
-                txt = _decode_pdf_hex_string(hex_m.group(1)).strip()
-                if txt:
-                    chunks.append(txt)
-                    total_chars += len(txt) + 1
-                    if total_chars >= max_chars:
-                        break
-        if total_chars < max_chars:
-            for arr_m in re.finditer(rb"\[([^\[\]]{0,65536})\]\s*TJ", decoded):
-                parts: list[str] = []
-                for sub in re.finditer(rb"\(((?:\\.|[^\\()])*)\)|<([0-9A-Fa-f\s]{2,16384})>", arr_m.group(1)):
-                    if sub.group(1) is not None:
-                        parts.append(_decode_pdf_literal_string(sub.group(1)))
-                    elif sub.group(2) is not None:
-                        parts.append(_decode_pdf_hex_string(sub.group(2)))
-                joined = "".join(parts).strip()
-                if joined:
-                    chunks.append(joined)
-                    total_chars += len(joined) + 1
-                    if total_chars >= max_chars:
-                        break
+        op_chunks = _scan_pdf_text_operators(decoded, max_chars - total_chars)
+        for txt in op_chunks:
+            chunks.append(txt)
+            total_chars += len(txt) + 1
+            if total_chars >= max_chars:
+                break
         if total_chars >= max_chars:
             break
 
@@ -841,6 +1135,9 @@ def extract_pdf_text(data: bytes, *, max_chars: int = 100_000) -> str:
     if len(data) > _MAX_PDF_INPUT_BYTES:
         return _extract_pdf_text_stdlib(data[:_MAX_PDF_INPUT_BYTES], max_chars=max_chars)
     deadline = time.monotonic() + _MAX_PDF_TIME_SEC
+
+    if _pdf_exceeds_decompression_limits(data, deadline):
+        return _extract_pdf_text_stdlib(data, max_chars=max_chars)
 
     # 1. Try pypdf if installed
     with contextlib.suppress(ImportError, Exception):
@@ -916,11 +1213,12 @@ _PW_ORIG_GETADDRINFO: Callable[..., list[Any]] = vars(socket).setdefault(
 
 
 def _get_delegate_getaddrinfo() -> Callable[..., list[Any]]:
-    captured = _PW_CAPTURED_GETADDRINFO
-    if captured is not None and captured is not _pw_pinned_getaddrinfo:
+    with _PW_PIN_LOCK:
+        captured = _PW_CAPTURED_GETADDRINFO
+    if callable(captured) and captured is not _pw_pinned_getaddrinfo:
         return captured
     live = socket.getaddrinfo
-    if live is not _pw_pinned_getaddrinfo:
+    if callable(live) and live is not _pw_pinned_getaddrinfo:
         return live
     return _PW_ORIG_GETADDRINFO
 
@@ -1035,7 +1333,59 @@ def _pinned_fetch_for_playwright(
         for k, v in (headers or {}).items()
         if k.lower() not in ("host", "content-length", "connection", "transfer-encoding", "accept-encoding")
     }
+    req_headers["Accept-Encoding"] = "identity"
     sensitive_headers = frozenset({"authorization", "cookie", "proxy-authorization", "x-api-key"})
+
+    def _decompress_bounded(raw_iter: Any, content_encoding: str) -> bytes | None:
+        enc = content_encoding.strip().lower()
+        chunks: list[bytes] = []
+        total = 0
+        if enc in ("", "identity"):
+            for ch in raw_iter:
+                total += len(ch)
+                if total > max_bytes or time.monotonic() > deadline:
+                    return None
+                chunks.append(ch)
+            return b"".join(chunks)
+        if enc in ("gzip", "x-gzip"):
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif enc == "deflate":
+            decomp = zlib.decompressobj(zlib.MAX_WBITS)
+        else:
+            # Fail closed on unsupported encodings without bounded decoder (e.g. br/zstd)
+            return None
+        raw_total = 0
+        try:
+            chunk_idx = 0
+            for ch in raw_iter:
+                if time.monotonic() > deadline:
+                    return None
+                if not ch:
+                    continue
+                raw_total += len(ch)
+                if raw_total > max_bytes:
+                    return None
+                try:
+                    out = decomp.decompress(ch, max_bytes - total + 1)
+                except zlib.error:
+                    if enc == "deflate" and chunk_idx == 0:
+                        decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                        out = decomp.decompress(ch, max_bytes - total + 1)
+                    else:
+                        return None
+                chunk_idx += 1
+                total += len(out)
+                if total > max_bytes or decomp.unconsumed_tail:
+                    return None
+                chunks.append(out)
+            tail = decomp.flush(max_bytes - total + 1)
+            total += len(tail)
+            if total > max_bytes:
+                return None
+            chunks.append(tail)
+            return b"".join(chunks)
+        except zlib.error:
+            return None
 
     def _run_with_client(active_client: Any) -> tuple[int, dict[str, str], bytes] | None:
         nonlocal current, req_headers
@@ -1076,21 +1426,15 @@ def _pinned_fetch_for_playwright(
                             req_headers = {k: v for k, v in req_headers.items() if k.lower() not in sensitive_headers}
                         current = nxt
                         continue
-                    chunks: list[bytes] = []
-                    total = 0
-                    for ch in resp.iter_bytes():
-                        total += len(ch)
-                        if total > max_bytes or time.monotonic() > deadline:
-                            return None
-                        chunks.append(ch)
-                    # iter_bytes() yields already-decompressed bytes, so drop encoding/framing headers
-                    # that would cause Chromium route.fulfill() to fail with ERR_CONTENT_DECODING_FAILED.
+                    body_bytes = _decompress_bounded(resp.iter_raw(), resp.headers.get("content-encoding", ""))
+                    if body_bytes is None:
+                        return None
                     resp_headers = {
                         k: v
                         for k, v in resp.headers.items()
                         if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")
                     }
-                    return resp.status_code, resp_headers, b"".join(chunks)
+                    return resp.status_code, resp_headers, body_bytes
             except httpx_mod.HTTPError, OSError, ValueError:
                 return None
         return None
@@ -1121,27 +1465,33 @@ def render_js_page_if_needed(url: str, *, timeout_sec: float = 8.0) -> str:
     except ImportError:
         return ""
 
-    httpx_mod: Any = None
-    with contextlib.suppress(ImportError):
+    try:
         httpx_mod = importlib.import_module("httpx")
+    except ImportError:
+        return ""
+    if httpx_mod is None or not hasattr(httpx_mod, "Client"):
+        return ""
 
     eff_timeout = _coerce_pw_timeout(timeout_sec)
     deadline = time.monotonic() + eff_timeout
+    chromium_args = [
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--disable-dns-prefetch",
+        "--disable-features=AsyncDns,DnsOverHttps",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--disable-webrtc",
+        "--disable-background-networking",
+    ]
     try:
-        client_cm: Any = (
+        with (
             httpx_mod.Client(
                 follow_redirects=False,
                 trust_env=False,
                 limits=httpx_mod.Limits(max_keepalive_connections=0, max_connections=16),
-            )
-            if httpx_mod is not None and hasattr(httpx_mod, "Client")
-            else contextlib.nullcontext(None)
-        )
-        with (
-            client_cm as http_client,
+            ) as http_client,
             pw_sync.sync_playwright() as p,
         ):
-            browser = p.chromium.launch(headless=True)
+            browser = p.chromium.launch(headless=True, args=chromium_args)
             try:
                 context = browser.new_context(ignore_https_errors=False, service_workers="block")
                 try:
@@ -1273,20 +1623,51 @@ def extract_date_from_url(url: str) -> str | None:
 
 
 def extract_jsonld_dates(raw_html: str) -> tuple[str | None, str | None]:
-    """Extract (published_at, updated_at) ISO strings from JSON-LD script blocks."""
-    if not raw_html or "ld+json" not in raw_html.lower():
+    """Extract (published_at, updated_at) ISO strings from JSON-LD script blocks in O(n) time."""
+    if not raw_html:
+        return None, None
+    bounded = raw_html[:500_000]
+    low = bounded.lower()
+    if "ld+json" not in low:
         return None, None
     pub_iso: str | None = None
     mod_iso: str | None = None
     visited = 0
     max_nodes = 5000
+    pos = 0
+    n = len(low)
 
-    for m in re.finditer(
-        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-        raw_html[:500_000],
-        re.IGNORECASE | re.DOTALL,
-    ):
-        body = m.group(1).strip()
+    while pos < n:
+        start = low.find("<script", pos)
+        if start == -1:
+            break
+        after_name = start + 7
+        if after_name >= n or not (low[after_name].isspace() or low[after_name] == ">"):
+            pos = after_name
+            continue
+        tag_end = low.find(">", after_name)
+        if tag_end == -1:
+            break
+        open_attrs = low[after_name:tag_end]
+        pos = tag_end + 1
+        if "ld+json" not in open_attrs or not _JSONLD_TYPE_RE.search(open_attrs):
+            continue
+        close_search = pos
+        close_idx = -1
+        while close_search < n:
+            cand_close = low.find("</script", close_search)
+            if cand_close == -1:
+                break
+            after_close = cand_close + 8
+            if after_close >= n or low[after_close].isspace() or low[after_close] in (">", "/"):
+                close_idx = cand_close
+                break
+            close_search = after_close
+        if close_idx == -1:
+            break
+        body = bounded[pos:close_idx].strip()
+        close_gt = low.find(">", close_idx + 8)
+        pos = close_gt + 1 if close_gt != -1 else n
         if not body:
             continue
         with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError, RecursionError):
@@ -1348,7 +1729,7 @@ def _simhash_tokens(text: str) -> list[str]:
     norm = unicodedata.normalize("NFKC", text or "").lower()
     tokens: list[str] = []
     non_cjk = _CJK_BLOCK_RE.sub(" ", norm)
-    tokens.extend(_WORD_RE.findall(non_cjk))
+    tokens.extend(t for t in _WORD_RE.findall(non_cjk) if any(ch.isalnum() for ch in t))
     for blk in _CJK_BLOCK_RE.findall(norm):
         if len(blk) < 3:
             tokens.append(blk)

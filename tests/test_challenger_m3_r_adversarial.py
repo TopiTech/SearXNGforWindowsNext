@@ -6,7 +6,7 @@ Target: tools/webui_next.py, tools/run-tests.ps1, tools/smoke-test.ps1
 
 Verification Domains:
 1. DOM Accessibility, Unique IDs, and WAI-ARIA APG Compliance (F3.1, F3.2, F3.3, F3.4, F3.5)
-2. Mathematical WCAG 2.1 AA Contrast Ratio Oracle for #b45309 (F3.7)
+2. Mathematical WCAG 2.1 AA Contrast Ratio Oracle for live CSS theme tokens (F3.7)
 3. 320px Viewport Responsive CSS Grid Reflow Simulation & 1px Sweep (F3.8)
 4. Flask POST Parameter Retention & Encoding Integrity Stress (F3.9)
 5. Scraper HTTP Client Keepalive Hardening (max_keepalive_connections=0)
@@ -33,10 +33,14 @@ if TOOLS_DIR not in sys.path:
 
 import webui_next
 
-
 # =========================================================================
 # DOM Helper for Deep Parsing
 # =========================================================================
+_VOID_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+
+
 class _FullDOMParser(html.parser.HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -46,10 +50,28 @@ class _FullDOMParser(html.parser.HTMLParser):
         self.elements_by_id: dict[str, tuple[str, dict[str, str]]] = {}
         self._current_label_for: str | None = None
         self._current_label_text: list[str] = []
+        self.body_first_child: tuple[str, dict[str, str]] | None = None
+        self._in_body = False
+        self._body_depth = 0
+        self.tablists: list[list[tuple[str, dict[str, str]]]] = []
+        self._open_tablists: list[tuple[str, int, list[tuple[str, dict[str, str]]]]] = []
+        self._tag_stack: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_dict = {k: (v or "") for k, v in attrs}
         self.tags.append((tag, attr_dict))
+
+        if tag == "body":
+            self._in_body = True
+            self._body_depth = len(self._tag_stack) + 1
+        elif self._in_body and self.body_first_child is None and len(self._tag_stack) == self._body_depth:
+            self.body_first_child = (tag, attr_dict)
+
+        for _, _, collected in self._open_tablists:
+            collected.append((tag, attr_dict))
+
+        if attr_dict.get("role") == "tablist":
+            self._open_tablists.append((tag, len(self._tag_stack) + 1, []))
 
         elem_id = attr_dict.get("id")
         if elem_id:
@@ -60,15 +82,34 @@ class _FullDOMParser(html.parser.HTMLParser):
             self._current_label_for = attr_dict["for"]
             self._current_label_text = []
 
+        if tag not in _VOID_TAGS:
+            self._tag_stack.append(tag)
+
     def handle_data(self, data: str) -> None:
         if self._current_label_for is not None:
             self._current_label_text.append(data.strip())
 
     def handle_endtag(self, tag: str) -> None:
+        if tag in _VOID_TAGS:
+            return
         if tag == "label" and self._current_label_for is not None:
             self.labels_for[self._current_label_for] = " ".join(self._current_label_text).strip()
             self._current_label_for = None
             self._current_label_text = []
+        while self._tag_stack:
+            popped = self._tag_stack.pop()
+            depth_after = len(self._tag_stack)
+            if (
+                self._open_tablists
+                and self._open_tablists[-1][1] == depth_after + 1
+                and self._open_tablists[-1][0] == popped
+            ):
+                _, _, collected = self._open_tablists.pop()
+                self.tablists.append(collected)
+            if popped == "body" and depth_after + 1 == self._body_depth:
+                self._in_body = False
+            if popped == tag:
+                break
 
 
 # =========================================================================
@@ -119,13 +160,13 @@ class TestMilestone3DOMAccessibility(unittest.TestCase):
                 self.assertIn(expected_keyword, aria_label)
 
     def test_skip_link_integrity_and_focus_behavior(self) -> None:
-        """Verify skip link points to #q and has compliant CSS (F3.2)."""
-        # Element exists
-        skip_match = re.search(
-            r'<body>\s*<a\s+href="#q"\s+class="skip-link">([^<]+)</a>',
-            self.html,
-        )
-        self.assertIsNotNone(skip_match, "Skip link pointing to #q not found as first child of <body>")
+        """Verify skip link points to #q regardless of attribute order and has compliant CSS (F3.2)."""
+        self.assertIsNotNone(self.parser.body_first_child, "<body> has no first child element")
+        assert self.parser.body_first_child is not None
+        first_tag, first_attrs = self.parser.body_first_child
+        self.assertEqual(first_tag, "a", f"First child of <body> must be <a>, got <{first_tag}>")
+        self.assertEqual(first_attrs.get("href"), "#q", "Skip link href must target #q")
+        self.assertIn("skip-link", first_attrs.get("class", "").split())
 
         # Target #q exists
         self.assertIn("q", self.parser.elements_by_id)
@@ -136,33 +177,29 @@ class TestMilestone3DOMAccessibility(unittest.TestCase):
         self.assertIn(".skip-link {", self.html)
         self.assertRegex(self.html, r"\.skip-link\s*\{[^}]*position:\s*absolute;[^}]*top:\s*-\d+px;")
         self.assertIn(".skip-link:focus {", self.html)
-        self.assertRegex(self.html, r"\.skip-link:focus\s*\{[^}]*top:\s*1rem;[^}]*outline:")
+        self.assertRegex(self.html, r"\.skip-link:focus\s*\{[^}]*top:\s*[0-9]+(?:\.[0-9]+)?(?:rem|px);[^}]*outline:")
 
     def test_roving_tabindex_invariants_across_all_tablists(self) -> None:
-        """Verify initial roving tabindex on .nav-tabs, .context-tabs, and .settings-subtabs (F3.3)."""
-        tablist_blocks = re.findall(
-            r'<([a-z0-9]+)[^>]*role=["\']tablist["\'][^>]*>(.*?)</\1>',
-            self.html,
-            re.DOTALL,
-        )
-        self.assertGreaterEqual(len(tablist_blocks), 3)
+        """Verify initial roving tabindex on all role='tablist' containers via DOM tree parser (F3.3)."""
+        self.assertGreaterEqual(len(self.parser.tablists), 3)
 
-        for _, content in tablist_blocks:
-            tabs = re.findall(r'<button[^>]*class=["\']([^"\']*)["\'][^>]*>', content)
+        for descendants in self.parser.tablists:
+            tabs = [
+                attrs
+                for tag, attrs in descendants
+                if tag == "button" and (attrs.get("role") == "tab" or "tab" in attrs.get("class", "").split())
+            ]
             self.assertGreaterEqual(len(tabs), 2)
 
-            t0 = re.findall(r'tabindex=["\']0["\']', content)
-            t_neg1 = re.findall(r'tabindex=["\']-1["\']', content)
-            selected_true = re.findall(r'aria-selected=["\']true["\']', content)
-            selected_false = re.findall(r'aria-selected=["\']false["\']', content)
+            t0 = [t for t in tabs if t.get("tabindex") == "0"]
+            t_neg1 = [t for t in tabs if t.get("tabindex") == "-1"]
+            selected_true = [t for t in tabs if t.get("aria-selected") == "true"]
+            selected_false = [t for t in tabs if t.get("aria-selected") == "false"]
 
-            # Roving tabindex invariant: exactly 1 tab has tabindex="0" and aria-selected="true"
             self.assertEqual(len(t0), 1, f"Expected exactly 1 tabindex='0', found {len(t0)}")
             self.assertEqual(
                 len(selected_true), 1, f"Expected exactly 1 aria-selected='true', found {len(selected_true)}"
             )
-
-            # All other tabs have tabindex="-1" and aria-selected="false"
             self.assertEqual(len(t_neg1), len(tabs) - 1)
             self.assertEqual(len(selected_false), len(tabs) - 1)
 
@@ -180,7 +217,7 @@ class TestMilestone3DOMAccessibility(unittest.TestCase):
 
 
 # =========================================================================
-# 2. WCAG 2.1 AA Contrast Ratio Oracle for #b45309
+# 2. WCAG 2.1 AA Contrast Ratio Oracle for live CSS tokens
 # =========================================================================
 class TestWCAGContrastOracle(unittest.TestCase):
     """Adversarially verify color contrast against WCAG 2.1 AA requirements."""
@@ -213,9 +250,10 @@ class TestWCAGContrastOracle(unittest.TestCase):
         return {k: v.strip() for k, v in re.findall(r"(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,8})\s*;", m.group(1))}
 
     def test_amber_contrast_against_all_light_surfaces(self) -> None:
-        """Verify live light-theme --amber token in styles.css achieves >= 4.5:1 against live surfaces."""
+        """Verify live light-theme --amber and accent text tokens achieve >= 4.5:1 against live surfaces."""
         vars_map = self._extract_theme_vars('[data-theme="light"]')
         amber_new = vars_map["--amber"]
+        accent_text = vars_map.get("--accent-text") or vars_map["--accent-hover"]
         amber_old = "#d97706"
 
         surfaces = {
@@ -228,12 +266,18 @@ class TestWCAGContrastOracle(unittest.TestCase):
         for name, bg in surfaces.items():
             with self.subTest(surface=name):
                 cr_new = self.contrast_ratio(amber_new, bg)
+                cr_acc = self.contrast_ratio(accent_text, bg)
                 cr_old = self.contrast_ratio(amber_old, bg)
 
                 self.assertGreaterEqual(
                     cr_new,
                     4.5,
                     f"Live light --amber {amber_new} failed WCAG AA on {name} ({bg}): {cr_new:.2f}:1",
+                )
+                self.assertGreaterEqual(
+                    cr_acc,
+                    4.5,
+                    f"Live light accent text {accent_text} failed WCAG AA on {name} ({bg}): {cr_acc:.2f}:1",
                 )
                 self.assertLess(
                     cr_old,
@@ -270,15 +314,26 @@ class TestResponsiveGridCSSStress(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = webui_next.AI_WORKSPACE_HTML
 
+    def _parse_grid_min_track(self, css_text: str) -> float:
+        m = re.search(r"\.engines-grid\s*\{[^}]*minmax\(min\(100%,\s*(\d+(?:\.\d+)?)px\),\s*1fr\)", css_text, re.DOTALL)
+        self.assertIsNotNone(m, "Missing responsive .engines-grid minmax(min(100%, Npx), 1fr) rule")
+        assert m is not None
+        return float(m.group(1))
+
     def test_engines_grid_rule_present(self) -> None:
-        """Verify minmax(min(100%, 280px), 1fr) exists in webui_next.py CSS."""
-        self.assertIn("minmax(min(100%, 280px), 1fr)", self.html)
+        """Verify .engines-grid uses clamped minmax(min(100%, Npx), 1fr) in styles.css and AI_WORKSPACE_HTML."""
+        styles_path = os.path.join(REPO_ROOT, "tools", "webui", "styles.css")
+        with open(styles_path, encoding="utf-8") as fh:
+            styles_css = fh.read()
+        html_track = self._parse_grid_min_track(self.html)
+        css_track = self._parse_grid_min_track(styles_css)
+        self.assertEqual(css_track, html_track)
+        self.assertGreater(html_track, 0.0)
+        self.assertLessEqual(html_track, 320.0)
 
     def test_grid_1px_width_sweep_never_overflows(self) -> None:
         """Adversarial check: parse real minmax(min(100%, Npx), 1fr) track from HTML CSS and sweep 100-400px."""
-        m = re.search(r"minmax\(min\(100%,\s*(\d+(?:\.\d+)?)px\),\s*1fr\)", self.html)
-        self.assertIsNotNone(m, "Missing responsive minmax(min(100%, Npx), 1fr) rule in AI_WORKSPACE_HTML")
-        min_track_cfg = float(m.group(1))
+        min_track_cfg = self._parse_grid_min_track(self.html)
         for width in range(100, 401):
             min_track = min(float(width), min_track_cfg)
             num_cols = max(1, math.floor(float(width) / min_track))
@@ -289,15 +344,15 @@ class TestResponsiveGridCSSStress(unittest.TestCase):
             self.assertLessEqual(col_width, float(width) + 0.001)
 
     def test_320px_viewport_with_padding_oracle(self) -> None:
-        """Empirically prove 320px viewport with 16px/20px padding fits without overflow."""
-        # 320px screen - 32px padding = 288px container
-        container_288 = 288.0
-        min_track_new = min(container_288, 280.0)  # 280px <= 288px -> Fits!
+        """Empirically prove 320px viewport with 16px side padding fits without overflow using live CSS track."""
+        container_288 = 320.0 - 32.0
+        min_track_cfg = self._parse_grid_min_track(self.html)
+        min_track_new = min(container_288, min_track_cfg)
         self.assertLessEqual(min_track_new, container_288)
 
-        # Legacy rule with 310px
-        legacy_min = 310.0
-        self.assertGreater(legacy_min, container_288, "Legacy 310px rule overflows 288px container by 22px")
+        # Historical unclamped 310px rule overflowed 288px container by 22px
+        legacy_min = container_288 + 22.0
+        self.assertGreater(legacy_min, container_288, "Legacy unclamped rule overflows 288px container")
 
 
 # =========================================================================
@@ -385,7 +440,7 @@ class TestScraperKeepaliveHardening(unittest.TestCase):
             src = f.read()
 
         limits_matches = re.findall(r"httpx_mod\.Limits\([^)]+\)", src)
-        self.assertGreaterEqual(len(limits_matches), 1)
+        self.assertGreaterEqual(len(limits_matches), 2)
         for lm in limits_matches:
             self.assertIn(
                 "max_keepalive_connections=0",

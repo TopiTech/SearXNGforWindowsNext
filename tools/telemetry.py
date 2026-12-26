@@ -35,6 +35,7 @@ class TelemetryRegistry:
         self._max_samples = self._coerce_bounded_int(max_samples, 1000, 50)
         self._max_endpoints = self._coerce_bounded_int(max_endpoints, 256, 16)
         self._max_series = self._coerce_bounded_int(max_series, 1024, 32)
+        self._seen_endpoints: set[str] = set()
         self._requests_total: dict[tuple[str, str], int] = {}
         self._errors_total: dict[tuple[str, str], int] = {}
         self._latencies: dict[str, deque[float]] = {}
@@ -51,28 +52,40 @@ class TelemetryRegistry:
     def record_request(self, endpoint: str, mode: str, elapsed_ms: float, *, error: bool = False) -> None:
         ep = (endpoint.strip() if isinstance(endpoint, str) else "") or "unknown"
         md = (mode.strip().lower() if isinstance(mode, str) else "") or "default"
-        if isinstance(elapsed_ms, bool):
-            raw_lat = 0.0
-        else:
+        is_finite_lat = False
+        lat = 0.0
+        if not isinstance(elapsed_ms, bool) and elapsed_ms is not None:
             try:
                 raw_lat = float(elapsed_ms)
+                if math.isfinite(raw_lat):
+                    lat = max(0.0, raw_lat)
+                    is_finite_lat = True
             except TypeError, ValueError, OverflowError:
-                raw_lat = 0.0
-        lat = max(0.0, raw_lat) if math.isfinite(raw_lat) else 0.0
+                is_finite_lat = False
         with self._lock:
             # Reserve one slot for "__other__" so cardinalities never exceed configured caps.
-            if ep not in self._latencies and len(self._latencies) >= max(1, self._max_endpoints - 1):
-                ep = "__other__"
+            if ep != "__other__" and ep not in self._seen_endpoints:
+                non_other_eps = len(self._seen_endpoints) - (1 if "__other__" in self._seen_endpoints else 0)
+                if non_other_eps >= max(0, self._max_endpoints - 1):
+                    ep = "__other__"
             key = (ep, md)
-            if key not in self._requests_total and len(self._requests_total) >= max(1, self._max_series - 1):
-                key = (ep, "__other__")
-                if key not in self._requests_total and len(self._requests_total) >= max(1, self._max_series - 1):
-                    key = ("__other__", "__other__")
+            if key != ("__other__", "__other__") and key not in self._requests_total:
+                non_other_series = len(self._requests_total) - (
+                    1 if ("__other__", "__other__") in self._requests_total else 0
+                )
+                if non_other_series >= max(0, self._max_series - 1):
+                    fallback_key = (ep, "__other__")
+                    key = fallback_key if fallback_key in self._requests_total else ("__other__", "__other__")
             # Keep request series endpoint and latency endpoint identical.
             ep = key[0]
+            self._seen_endpoints.add(ep)
             self._requests_total[key] = self._requests_total.get(key, 0) + 1
             if error:
                 self._errors_total[key] = self._errors_total.get(key, 0) + 1
+            # Exclude non-finite/invalid latencies from histogram buckets, sum, and count
+            # so NaN/Inf never distort p50/p95/mean_ms or histogram_quantile().
+            if not is_finite_lat:
+                return
             buf = self._latencies.get(ep)
             if buf is None:
                 buf = deque(maxlen=self._max_samples)
@@ -84,9 +97,6 @@ class TelemetryRegistry:
                 self._latency_buckets[ep] = buckets
             # Prometheus ``le`` buckets are cumulative: an observation counts
             # in every bucket whose upper bound is >= its value (plus +Inf).
-            # Counting it only in the first matching bucket exported a
-            # histogram whose buckets were pairwise-disjoint, which breaks
-            # ``histogram_quantile`` and any rate() over ``_bucket`` values.
             for idx, bound in enumerate(self._LATENCY_BUCKETS_MS):
                 if lat <= bound:
                     buckets[idx] += 1
@@ -95,16 +105,18 @@ class TelemetryRegistry:
             self._latency_count[ep] = self._latency_count.get(ep, 0) + 1
 
     def record_scrape(self, outcome: str) -> None:
+        key = outcome if isinstance(outcome, str) else ""
         with self._lock:
-            if outcome in self._scrape_outcomes:
-                self._scrape_outcomes[outcome] += 1
+            if key in self._scrape_outcomes:
+                self._scrape_outcomes[key] += 1
             else:
                 self._scrape_outcomes["error"] += 1
 
     def record_cache(self, event: str) -> None:
+        key = event if isinstance(event, str) else ""
         with self._lock:
-            if event in self._cache_events:
-                self._cache_events[event] += 1
+            if key in self._cache_events:
+                self._cache_events[key] += 1
 
     @staticmethod
     def _percentile(values: list[float], pct: float) -> float:
@@ -113,7 +125,8 @@ class TelemetryRegistry:
         s = sorted(values)
         rank = math.ceil((pct / 100.0) * len(s))
         idx = min(len(s) - 1, max(0, rank - 1))
-        return round(s[idx], 2)
+        val = s[idx]
+        return round(val, 2) if math.isfinite(val) else 0.0
 
     def snapshot(self) -> dict[str, Any]:
         """Return JSON-serializable telemetry summary."""
@@ -123,9 +136,15 @@ class TelemetryRegistry:
                 vals = list(samples)
                 cnt = self._latency_count.get(ep, len(vals))
                 total_lat = self._latency_sum.get(ep, sum(vals))
+                mean_val = total_lat / max(cnt, 1)
+                if not math.isfinite(mean_val):
+                    if vals:
+                        mean_val = sum(v / len(vals) for v in vals)
+                    if not math.isfinite(mean_val):
+                        mean_val = 0.0
                 endpoints[ep] = {
                     "count": cnt,
-                    "mean_ms": round(total_lat / max(cnt, 1), 2),
+                    "mean_ms": round(mean_val, 2),
                     "p50_ms": self._percentile(vals, 50.0),
                     "p95_ms": self._percentile(vals, 95.0),
                 }

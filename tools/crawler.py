@@ -76,6 +76,8 @@ def _coerce_bounded_float(raw: Any, *, default: float, minimum: float, maximum: 
     return max(minimum, min(parsed, maximum))
 
 
+_HAS_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
+_MAX_PATH_Q_LEN = 2048
 _REPEAT_OPS = (_sre_parser.MAX_REPEAT, _sre_parser.MIN_REPEAT, _sre_parser.POSSESSIVE_REPEAT)
 _UNSAFE_OPS = (_sre_parser.GROUPREF, _sre_parser.GROUPREF_EXISTS)
 
@@ -86,7 +88,12 @@ def _branch_leading_char(branch: Any) -> tuple[bool, int | None]:
         return False, None
     op, av = branch[0]
     if op is _sre_parser.LITERAL and isinstance(av, int):
-        return True, chr(av).lower().encode("utf-8", errors="ignore")[0] if av < 128 else av
+        ch = chr(av)
+        # Under re.IGNORECASE, non-ASCII literals can fold onto ASCII or distinct codepoints
+        # (e.g. U+212A Kelvin sign <-> 'k', U+00E9 <-> U+00C9), so reject them in repeated branches.
+        if not ch.isascii():
+            return False, None
+        return True, ord(ch.lower())
     return False, None
 
 
@@ -109,84 +116,120 @@ def _ast_has_quantifier(nodes: Any) -> bool:
     return False
 
 
-def _validate_regex_nodes(nodes: Any, *, depth: int, in_repeat: bool, stats: dict[str, int]) -> tuple[bool, int, int]:
+def _validate_regex_nodes(
+    nodes: Any, *, depth: int, in_repeat: bool, stats: dict[str, int]
+) -> tuple[bool, int, int, int]:
     if depth > 4:
-        return False, 0, 0
+        return False, 0, 0, 0
     seq_unbounded = 0
     seq_variable = 0
+    seq_large_var = 0
     for op, av in nodes:
         stats["nodes"] += 1
         if stats["nodes"] > 200:
-            return False, seq_unbounded, seq_variable
+            return False, seq_unbounded, seq_variable, seq_large_var
         if op in _UNSAFE_OPS:
-            return False, seq_unbounded, seq_variable
+            return False, seq_unbounded, seq_variable, seq_large_var
         if op in (_sre_parser.ASSERT, _sre_parser.ASSERT_NOT):
             if in_repeat:
-                return False, seq_unbounded, seq_variable
+                return False, seq_unbounded, seq_variable, seq_large_var
             stats["asserts"] += 1
             if stats["asserts"] > 1:
-                return False, seq_unbounded, seq_variable
-            ok, _, _ = _validate_regex_nodes(av[1], depth=depth + 1, in_repeat=in_repeat, stats=stats)
+                return False, seq_unbounded, seq_variable, seq_large_var
+            ok, _, _, _ = _validate_regex_nodes(av[1], depth=depth + 1, in_repeat=in_repeat, stats=stats)
             if not ok:
-                return False, seq_unbounded, seq_variable
+                return False, seq_unbounded, seq_variable, seq_large_var
         elif op in _REPEAT_OPS:
             min_r, max_r, sub = av
             is_unbounded = max_r == _sre_parser.MAXREPEAT
             is_variable = min_r != max_r
+            is_large_var = not is_unbounded and is_variable and (max_r - min_r > 20)
             if is_unbounded:
                 seq_unbounded += 1
-                if seq_unbounded >= 2:
-                    return False, seq_unbounded, seq_variable
             if is_variable:
                 seq_variable += 1
-                if seq_variable >= 3:
-                    return False, seq_unbounded, seq_variable
+            if is_large_var:
+                seq_large_var += 1
+            if (
+                seq_unbounded >= 2
+                or seq_variable >= 3
+                or (seq_large_var >= 1 and (seq_unbounded >= 1 or seq_variable >= 2))
+            ):
+                return False, seq_unbounded, seq_variable, seq_large_var
             if max_r > 1 or is_unbounded:
                 if in_repeat:
-                    return False, seq_unbounded, seq_variable
+                    return False, seq_unbounded, seq_variable, seq_large_var
                 if _ast_has_quantifier(sub):
-                    return False, seq_unbounded, seq_variable
-                ok, _, _ = _validate_regex_nodes(sub, depth=depth + 1, in_repeat=True, stats=stats)
+                    return False, seq_unbounded, seq_variable, seq_large_var
+                ok, _, _, _ = _validate_regex_nodes(sub, depth=depth + 1, in_repeat=True, stats=stats)
                 if not ok:
-                    return False, seq_unbounded, seq_variable
+                    return False, seq_unbounded, seq_variable, seq_large_var
             else:
-                ok, _, _ = _validate_regex_nodes(sub, depth=depth + 1, in_repeat=in_repeat, stats=stats)
+                ok, sub_unb, sub_var, sub_large = _validate_regex_nodes(
+                    sub, depth=depth + 1, in_repeat=in_repeat, stats=stats
+                )
                 if not ok:
-                    return False, seq_unbounded, seq_variable
+                    return False, seq_unbounded, seq_variable, seq_large_var
+                # Propagate sub-counts when max_r == 1 ({1} or ?) so (.*){1}^5 x cannot evade limits.
+                seq_unbounded += sub_unb
+                seq_variable += sub_var
+                seq_large_var += sub_large
+                if (
+                    seq_unbounded >= 2
+                    or seq_variable >= 3
+                    or (seq_large_var >= 1 and (seq_unbounded >= 1 or seq_variable >= 2))
+                ):
+                    return False, seq_unbounded, seq_variable, seq_large_var
         elif op in (_sre_parser.SUBPATTERN, _sre_parser.ATOMIC_GROUP):
-            ok, sub_unb, sub_var = _validate_regex_nodes(av[-1], depth=depth + 1, in_repeat=in_repeat, stats=stats)
+            ok, sub_unb, sub_var, sub_large = _validate_regex_nodes(
+                av[-1], depth=depth + 1, in_repeat=in_repeat, stats=stats
+            )
             if not ok:
-                return False, seq_unbounded, seq_variable
+                return False, seq_unbounded, seq_variable, seq_large_var
             # Accumulate unbounded/variable quantifier counts across capturing/atomic groups
             # so payloads like (.*)(.*)(.*)(.*)x cannot bypass adjacent-quantifier limits.
             seq_unbounded += sub_unb
             seq_variable += sub_var
-            if seq_unbounded >= 2 or seq_variable >= 3:
-                return False, seq_unbounded, seq_variable
+            seq_large_var += sub_large
+            if (
+                seq_unbounded >= 2
+                or seq_variable >= 3
+                or (seq_large_var >= 1 and (seq_unbounded >= 1 or seq_variable >= 2))
+            ):
+                return False, seq_unbounded, seq_variable, seq_large_var
         elif op is _sre_parser.BRANCH:
             branches = av[1]
             if in_repeat:
                 # Inside a quantifier, allow alternation only if every branch starts with
-                # a distinct single literal char (prevents overlapping alternations like (a|aa)+).
+                # a distinct single ASCII literal char (prevents overlapping alternations like (a|aa)+).
                 seen_starts: set[int] = set()
                 for br in branches:
                     ok_lit, ch_key = _branch_leading_char(br)
                     if not ok_lit or ch_key is None or ch_key in seen_starts:
-                        return False, seq_unbounded, seq_variable
+                        return False, seq_unbounded, seq_variable, seq_large_var
                     seen_starts.add(ch_key)
             max_br_unb = 0
             max_br_var = 0
+            max_br_large = 0
             for br in branches:
-                ok, br_unb, br_var = _validate_regex_nodes(br, depth=depth + 1, in_repeat=in_repeat, stats=stats)
+                ok, br_unb, br_var, br_large = _validate_regex_nodes(
+                    br, depth=depth + 1, in_repeat=in_repeat, stats=stats
+                )
                 if not ok:
-                    return False, seq_unbounded, seq_variable
+                    return False, seq_unbounded, seq_variable, seq_large_var
                 max_br_unb = max(max_br_unb, br_unb)
                 max_br_var = max(max_br_var, br_var)
+                max_br_large = max(max_br_large, br_large)
             seq_unbounded += max_br_unb
             seq_variable += max_br_var
-            if seq_unbounded >= 2 or seq_variable >= 3:
-                return False, seq_unbounded, seq_variable
-    return True, seq_unbounded, seq_variable
+            seq_large_var += max_br_large
+            if (
+                seq_unbounded >= 2
+                or seq_variable >= 3
+                or (seq_large_var >= 1 and (seq_unbounded >= 1 or seq_variable >= 2))
+            ):
+                return False, seq_unbounded, seq_variable, seq_large_var
+    return True, seq_unbounded, seq_variable, seq_large_var
 
 
 def _is_safe_path_regex(pattern: str) -> bool:
@@ -197,7 +240,7 @@ def _is_safe_path_regex(pattern: str) -> bool:
         parsed = _sre_parser.parse(pattern, flags=re.IGNORECASE)
     except re.error:
         return False
-    ok, _, _ = _validate_regex_nodes(parsed, depth=0, in_repeat=False, stats={"nodes": 0, "asserts": 0})
+    ok, _, _, _ = _validate_regex_nodes(parsed, depth=0, in_repeat=False, stats={"nodes": 0, "asserts": 0})
     return ok
 
 
@@ -286,6 +329,7 @@ def _url_matches_filters(
     path_q = parsed.path or "/"
     if parsed.query:
         path_q = f"{path_q}?{parsed.query}"
+    path_q = path_q[:_MAX_PATH_Q_LEN]
 
     if select_paths and not any(p.search(path_q) for p in select_paths):
         return False
@@ -401,7 +445,10 @@ def map_site(
         raw_html = str(page_res.get("raw_html") or "")
         if not raw_html:
             continue
-        assets = extract_links_and_assets(raw_html, base_url=cur_url)
+        effective_base = str(page_res.get("final_url") or page_res.get("url") or cur_url)
+        if not is_safe_retrieval_url(effective_base, resolve_dns=False):
+            effective_base = cur_url
+        assets = extract_links_and_assets(raw_html, base_url=effective_base)
         added_this_node = 0
         for link in assets.get("links") or []:
             if added_this_node >= eff_breadth or len(discovered) >= eff_limit:
@@ -460,11 +507,12 @@ def map_site(
                     discovered[norm_sm] = {"url": norm_sm, "depth": 1, "score": 0.6}
 
     links_list = list(discovered.values())
-    if clean_instructions and len(links_list) > 1:
+    if clean_instructions and len(links_list) > 1 and time.monotonic() < deadline:
         reranker = get_shared_semantic_reranker()
         scores = reranker.score_texts(clean_instructions, [item["url"] for item in links_list])
         for item, sc in zip(links_list, scores, strict=True):
-            item["score"] = round(0.4 * item["score"] + 0.6 * sc, 4)
+            safe_sc = float(sc) if math.isfinite(float(sc)) else 0.0
+            item["score"] = round(0.4 * item["score"] + 0.6 * safe_sc, 4)
         links_list.sort(key=lambda x: float(x["score"]), reverse=True)
 
     return {
@@ -596,9 +644,11 @@ def crawl_site(
     crawled_results: list[dict[str, Any]] = []
     score_bodies: list[str] = []
 
+    failed_pages = 0
     for u in target_urls:
         raw_p = prefetched.get(u) or {}
         if raw_p.get("error"):
+            failed_pages += 1
             continue
         raw_html = str(raw_p.get("raw_html") or "")
         raw_content = str(raw_p.get("content") or "").strip()
@@ -630,10 +680,17 @@ def crawl_site(
             source_id=f"crawl_{len(crawled_results) + 1:02d}",
             max_passages=eff_chunks_per_source,
         )
-        scan_target = body[:eff_max_length]
+        md_out = str(parsed_html.get("markdown") or body)[:eff_max_length]
+        body_out = body[:eff_max_length]
+        scan_targets = [body_out]
+        if md_out and md_out != body_out:
+            scan_targets.append(md_out)
         sec_flags_set: set[str] = set()
-        for off in range(0, max(1, len(scan_target)), 100_000):
-            sec_flags_set.update(SecurityScanner.scan_for_injection(scan_target[off : off + 150_000]))
+        for scan_target in scan_targets:
+            for off in range(0, max(1, len(scan_target)), 100_000):
+                sec_flags_set.update(SecurityScanner.scan_for_injection(scan_target[off : off + 150_000]))
+                if "possible_prompt_injection" in sec_flags_set:
+                    break
             if "possible_prompt_injection" in sec_flags_set:
                 break
         sec_flags = sorted(sec_flags_set)
@@ -642,8 +699,8 @@ def crawl_site(
         crawled_results.append(
             {
                 "url": u,
-                "raw_content": body[:eff_max_length],
-                "markdown": str(parsed_html.get("markdown") or body)[:eff_max_length],
+                "raw_content": body_out,
+                "markdown": md_out,
                 "images": list(parsed_html.get("images") or []),
                 "favicon": str(parsed_html.get("favicon") or ""),
                 "chunks": [p.to_dict() for p in passages],
@@ -652,11 +709,16 @@ def crawl_site(
             }
         )
 
-    if clean_instructions and crawled_results:
+    if failed_pages > 0:
+        partial = True
+        warnings.append(f"Failed to scrape {failed_pages} discovered page(s).")
+
+    if clean_instructions and crawled_results and time.monotonic() < deadline:
         # Score all crawled bodies in one batch so IDF reflects the whole crawl corpus.
         batch_scores = reranker.score_texts(clean_instructions, score_bodies)
         for item, rel_score in zip(crawled_results, batch_scores, strict=True):
-            item["score"] = round(float(rel_score), 4)
+            safe_rel = float(rel_score) if math.isfinite(float(rel_score)) else 0.0
+            item["score"] = round(safe_rel, 4)
         crawled_results.sort(key=lambda r: float(r.get("score") or 0.0), reverse=True)
 
     result_payload: dict[str, Any] = {
@@ -682,7 +744,8 @@ def _extract_seed_signature(text: str, title: str = "", url: str = "") -> str:
     tokens = MultilingualTokenizer.tokenize(f"{title} {text[:2500]}")
     freq: dict[str, int] = {}
     for t in tokens:
-        if len(t) >= 3 and not t.isdigit():
+        min_len = 2 if _HAS_CJK_RE.search(t) else 3
+        if len(t) >= min_len and not t.isdigit():
             freq[t] = freq.get(t, 0) + 1
     top_terms = [k for k, _ in sorted(freq.items(), key=lambda kv: kv[1], reverse=True)[:8]]
     base_tokens = {t.lower() for t in MultilingualTokenizer.tokenize(" ".join(base_parts))}
@@ -738,18 +801,21 @@ def find_similar(
         eff_exc.append(seed_dom)
 
     eff_num_results = _coerce_bounded_int(num_results, default=8, minimum=1, maximum=50)
-    rem_timeout = max(1.0, deadline - time.monotonic())
-    resp = svc.search(
-        query=seed_query,
-        mode="balanced",
-        count=max(1, min(eff_num_results + 2, 50)),
-        timeout=rem_timeout,
-        include_domains=include_domains,
-        exclude_domains=eff_exc or None,
-        start_date=start_published_date,
-        end_date=end_published_date,
-        category=category,
-    )
+    rem_timeout = deadline - time.monotonic()
+    if rem_timeout <= 0.0:
+        resp = RetrievalResponse(warnings=["findSimilar deadline reached after seed extraction."])
+    else:
+        resp = svc.search(
+            query=seed_query,
+            mode="balanced",
+            count=max(1, min(eff_num_results + 2, 50)),
+            timeout=rem_timeout,
+            include_domains=include_domains,
+            exclude_domains=eff_exc or None,
+            start_date=start_published_date,
+            end_date=end_published_date,
+            category=category,
+        )
 
     # Filter out the seed URL itself & re-rank by semantic similarity to seed document
     seed_key = get_dedup_key(seed_norm) or seed_norm
@@ -757,12 +823,14 @@ def find_similar(
     filtered: list[RetrievalResultItem] = [
         r for r in resp.results if (get_dedup_key(r.url) or normalize_url(r.url)) != seed_key
     ]
-    if filtered:
+    if filtered and time.monotonic() < deadline:
         reranker = get_shared_semantic_reranker()
         cand_texts = [f"{r.title}\n{r.snippet}\n{r.raw_content[:1200]}" for r in filtered]
         sim_scores = reranker.score_texts(seed_ref, cand_texts)
         for item, sim in zip(filtered, sim_scores, strict=True):
-            item.score = round(0.5 * item.score + 0.5 * sim, 4)
+            safe_sim = float(sim) if math.isfinite(float(sim)) else 0.0
+            safe_base = float(item.score) if math.isfinite(float(item.score)) else 0.0
+            item.score = round(0.5 * safe_base + 0.5 * safe_sim, 4)
         filtered.sort(key=lambda x: x.score, reverse=True)
 
     capped = filtered[:eff_num_results]

@@ -20,20 +20,35 @@ from query_pipeline import ProcessedQuery
 from rank_fusion import ScoreComponents
 from url_normalizer import extract_domain
 
-_CREDENTIAL_IN_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/@:@]+):([^\s/@]+)@")
+_CREDENTIAL_IN_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s?#]+)@")
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"(?i)([?&](?:api_?key|key|access_?token|auth_?token|token|client_secret|secret|password|passwd|sig|signature|"
+    r"x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature)=)([^&#\s\"'<>]+)"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?im)(\bauthorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token|apikey)\s+)([^\r\n\"',;}\]]+)"
+)
 _WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>|]{2,}")
 _POSIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/\-])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
+
+
+def _redact_url_userinfo(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    userinfo = match.group(2)
+    return f"{scheme}***:***@" if ":" in userinfo else f"{scheme}***@"
 
 
 def sanitize_error_text(exc: BaseException | str) -> str:
     """Return a client-safe error string without credentials, local paths, or stack traces.
 
     Short exception messages (used by tests and API consumers) are preserved,
-    while sensitive tokens embedded in URLs/paths are redacted and unbounded
-    messages are capped.
+    while sensitive tokens embedded in URLs/headers/query params/paths are
+    redacted and unbounded messages are capped.
     """
-    text = str(exc)
-    text = _CREDENTIAL_IN_URL_RE.sub(r"\1***:***@", text)
+    text = str(exc)[:4096]
+    text = _AUTH_HEADER_RE.sub(r"\1***", text)
+    text = _CREDENTIAL_IN_URL_RE.sub(_redact_url_userinfo, text)
+    text = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1***", text)
     text = _WINDOWS_PATH_RE.sub("<path>", text)
     text = _POSIX_PATH_RE.sub("<path>", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -295,6 +310,11 @@ def compute_source_quality(
         score = min(score + 0.03, 1.0)
 
     return round(score, 2)
+
+
+def _escape_md_inline(value: str) -> str:
+    """Collapse newlines/whitespace and neutralize backticks for inline Markdown fields."""
+    return re.sub(r"\s+", " ", value or "").strip().replace("`", "'")
 
 
 def escape_markdown_link(title: str, url: str) -> tuple[str, str]:
@@ -569,8 +589,10 @@ class RetrievalResponse:
     def to_markdown(self) -> str:
         """Format the retrieval response into rich, citation-dense Markdown."""
         q_text = self.query.clean_text or self.query.normalized or self.query.original
-        safe_q = re.sub(r"\s+", " ", q_text).strip().replace("`", "'")
-        lines: list[str] = [f"## Search Retrieval: `{safe_q}` (Mode: `{self.mode}`, Intent: `{self.query.intent}`)\n"]
+        safe_q = _escape_md_inline(q_text)
+        safe_mode = _escape_md_inline(self.mode)
+        safe_intent = _escape_md_inline(self.query.intent)
+        lines: list[str] = [f"## Search Retrieval: `{safe_q}` (Mode: `{safe_mode}`, Intent: `{safe_intent}`)\n"]
 
         # The structured payload marks truncated/degraded runs with ``partial``
         # and ``warnings``; a markdown consumer must see the same signal or it
@@ -599,17 +621,22 @@ class RetrievalResponse:
 
         for item in self.results:
             safe_title, safe_url = escape_markdown_link(item.title, item.url)
-            source_tag = f" `[{', '.join(item.engines)}]`" if item.engines else ""
+            safe_id = _escape_md_inline(item.id)
+            safe_engines = [_escape_md_inline(e) for e in item.engines if e]
+            safe_engines = [e for e in safe_engines if e]
+            source_tag = f" `[{', '.join(safe_engines)}]`" if safe_engines else ""
             score_tag = f" `[score: {item.score:.2f}]`" if math.isfinite(item.score) and item.score > 0 else ""
             link_md = f"[{safe_title}]({safe_url})" if safe_url else safe_title
-            item_header = f"### [{item.id}] {link_md}{source_tag}{score_tag}\n"
+            item_header = f"### [{safe_id}] {link_md}{source_tag}{score_tag}\n"
             lines.append(item_header)
 
             if item.evidence:
                 for ev in item.evidence:
-                    heading_str = f"**{ev.heading}**: " if ev.heading and ev.heading != "General" else ""
+                    safe_ev_id = _escape_md_inline(ev.id)
+                    safe_heading = _escape_md_inline(ev.heading)
+                    heading_str = f"**{safe_heading}**: " if safe_heading and safe_heading != "General" else ""
                     quote_text = "\n".join(f"> {line}" for line in ev.text.splitlines())
-                    lines.append(f"- **[{ev.id}]** {heading_str}\n{quote_text}\n")
+                    lines.append(f"- **[{safe_ev_id}]** {heading_str}\n{quote_text}\n")
             elif item.snippet:
                 quote_snippet = "\n".join(f"> {line}" for line in item.snippet.splitlines())
                 lines.append(f"{quote_snippet}\n")
@@ -619,9 +646,10 @@ class RetrievalResponse:
         lines.append("---\n**Citations & Sources:**")
         for item in self.results:
             safe_title, safe_url = escape_markdown_link(item.title, item.url)
-            dom = item.domain or extract_domain(item.url) or "unknown"
+            safe_id = _escape_md_inline(item.id)
+            dom = _escape_md_inline(item.domain or extract_domain(item.url) or "unknown")
             dup_suffix = f" *(+ {len(item.duplicate_urls)} duplicates)*" if item.duplicate_urls else ""
             link_md = f"[{safe_title}]({safe_url})" if safe_url else safe_title
-            lines.append(f"- [{item.id}] {link_md} ({dom}){dup_suffix}")
+            lines.append(f"- [{safe_id}] {link_md} ({dom}){dup_suffix}")
 
         return "\n".join(lines).strip()

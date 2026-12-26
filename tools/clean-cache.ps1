@@ -1,4 +1,4 @@
-# SearXNG for Windows — Multi-Tier Cache & Storage Optimizer
+﻿# SearXNG for Windows — Multi-Tier Cache & Storage Optimizer
 # Safely removes temporary files, caches, unused translation sources, and development assets.
 #
 # Usage:
@@ -40,10 +40,10 @@ if (Get-Command "git" -ErrorAction SilentlyContinue) {
             }
         }
     } else {
-        Write-Host "[WARN] git ls-files failed (exit $LASTEXITCODE); Stage 2 (.po/.map) deletion will be skipped unless -ForceUntrackedCheck is specified." -ForegroundColor Yellow
+        Write-Host "[WARN] git ls-files failed (exit $LASTEXITCODE); Stage 1.3 (.tmp_*), Stage 2 (.po/.map), Stage 3 (Babel/backup), and Stage 4 (dev tool) deletions will be skipped unless -ForceUntrackedCheck is specified." -ForegroundColor Yellow
     }
 } else {
-    Write-Host "[WARN] git command not found; Stage 2 (.po/.map) deletion will be skipped unless -ForceUntrackedCheck is specified." -ForegroundColor Yellow
+    Write-Host "[WARN] git command not found; Stage 1.3 (.tmp_*), Stage 2 (.po/.map), Stage 3 (Babel/backup), and Stage 4 (dev tool) deletions will be skipped unless -ForceUntrackedCheck is specified." -ForegroundColor Yellow
 }
 $skippedTrackedCount = 0
 $failedDeleteCount = 0
@@ -130,12 +130,27 @@ foreach ($f in $pycFiles) {
     Remove-FileSafe -FilePath $f.FullName | Out-Null
 }
 
-# 1.3 Remove stale temporary files (.tmp_* older than 10 minutes to avoid racing active atomic writes)
-$tmpCutoff = (Get-Date).AddMinutes(-10)
-$tmpFiles = Get-ChildItem -LiteralPath $workspaceRoot -Recurse -File -Filter ".tmp_*" -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -notmatch '\\\.git\\' -and $_.LastWriteTime -lt $tmpCutoff }
-foreach ($tmp in $tmpFiles) {
-    Remove-FileSafe -FilePath $tmp.FullName | Out-Null
+# 1.3 Remove stale repo-owned temporary files older than 10 minutes in known directories
+if (-not $trackedListAvailable -and -not $ForceUntrackedCheck) {
+    Write-Host "      Skipping .tmp_* cleanup (git tracked-file list unavailable; pass -ForceUntrackedCheck to override)." -ForegroundColor Yellow
+} else {
+    $tmpCutoff = (Get-Date).AddMinutes(-10)
+    $tmpPattern = '^\.tmp_(key|settings|patch|cfg|settings_sync|bundle)_'
+    $tmpSearchRoots = @(
+        (Join-Path $workspaceRoot "config"),
+        (Join-Path $workspaceRoot "data"),
+        (Join-Path $workspaceRoot "python"),
+        (Join-Path $workspaceRoot "tools")
+    )
+    foreach ($tmpRoot in $tmpSearchRoots) {
+        if (Test-Path -LiteralPath $tmpRoot) {
+            $tmpFiles = Get-ChildItem -LiteralPath $tmpRoot -Recurse -File -Filter ".tmp_*" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match $tmpPattern -and $_.FullName -notmatch '\\\.git\\' -and $_.LastWriteTime -lt $tmpCutoff }
+            foreach ($tmp in $tmpFiles) {
+                Remove-FileSafe -FilePath $tmp.FullName | Out-Null
+            }
+        }
+    }
 }
 
 # 1.4 Remove Ruff cache
@@ -175,21 +190,25 @@ if ($Deep -or $PruneBabel) {
     Write-Host "[3/5] Performing deep pruning (Babel locale-data & pip cache)..." -ForegroundColor Yellow
 
     # 3.1 Prune unneeded Babel locale-data files (keep root + major languages: en, ja, zh, de, fr, es, it, ko, ru, pt)
-    $babelLocaleDir = Join-Path $workspaceRoot "python\Lib\site-packages\babel\locale-data"
-    if (Test-Path -LiteralPath $babelLocaleDir) {
-        $allowedPrefixes = @('root', 'en', 'ja', 'zh', 'de', 'fr', 'es', 'it', 'ko', 'ru', 'pt')
-        $localeFiles = Get-ChildItem -LiteralPath $babelLocaleDir -File -Filter "*.dat" -ErrorAction SilentlyContinue
-        $babelPrunedCount = 0
-        foreach ($lf in $localeFiles) {
-            $baseName = $lf.BaseName.Split('_')[0].ToLower()
-            if ($allowedPrefixes -notcontains $baseName) {
-                if (Remove-FileSafe -FilePath $lf.FullName) {
-                    $babelPrunedCount++
+    if (-not $trackedListAvailable -and -not $ForceUntrackedCheck) {
+        Write-Host "      Skipping Babel locale pruning (git tracked-file list unavailable; pass -ForceUntrackedCheck to override)." -ForegroundColor Yellow
+    } else {
+        $babelLocaleDir = Join-Path $workspaceRoot "python\Lib\site-packages\babel\locale-data"
+        if (Test-Path -LiteralPath $babelLocaleDir) {
+            $allowedPrefixes = @('root', 'en', 'ja', 'zh', 'de', 'fr', 'es', 'it', 'ko', 'ru', 'pt')
+            $localeFiles = Get-ChildItem -LiteralPath $babelLocaleDir -File -Filter "*.dat" -ErrorAction SilentlyContinue
+            $babelPrunedCount = 0
+            foreach ($lf in $localeFiles) {
+                $baseName = $lf.BaseName.Split('_')[0].ToLower()
+                if ($allowedPrefixes -notcontains $baseName) {
+                    if (Remove-FileSafe -FilePath $lf.FullName) {
+                        $babelPrunedCount++
+                    }
                 }
             }
-        }
-        if ($babelPrunedCount -gt 0) {
-            Write-Host "      Pruned $babelPrunedCount unused Babel locale definitions." -ForegroundColor Gray
+            if ($babelPrunedCount -gt 0) {
+                Write-Host "      Pruned $babelPrunedCount unused Babel locale definitions." -ForegroundColor Gray
+            }
         }
     }
 
@@ -204,10 +223,14 @@ if ($Deep -or $PruneBabel) {
 
     # 3.3 Purge patch rollback backups (only with -Deep)
     if ($Deep) {
-        $patchBackup = Join-Path $workspaceRoot "python\.patches_backup"
-        if (Test-Path -LiteralPath $patchBackup) {
-            Remove-DirectorySafe -DirPath $patchBackup | Out-Null
-            Write-Host "      Purged patch rollback backups." -ForegroundColor Gray
+        if (-not $trackedListAvailable -and -not $ForceUntrackedCheck) {
+            Write-Host "      Skipping patch backup purge (git tracked-file list unavailable; pass -ForceUntrackedCheck to override)." -ForegroundColor Yellow
+        } else {
+            $patchBackup = Join-Path $workspaceRoot "python\.patches_backup"
+            if (Test-Path -LiteralPath $patchBackup) {
+                Remove-DirectorySafe -DirPath $patchBackup | Out-Null
+                Write-Host "      Purged patch rollback backups." -ForegroundColor Gray
+            }
         }
     }
 } else {
@@ -217,17 +240,21 @@ if ($Deep -or $PruneBabel) {
 
 # --- Stage 4: Dev Tools Trimming (Optional / -UninstallDev) ---
 if ($UninstallDev) {
-    Write-Host "[4/5] Removing optional development tools..." -ForegroundColor Yellow
-    if (Test-Path -LiteralPath $pythonExe) {
-        Write-Host "      Uninstalling pyrefly and ruff..." -ForegroundColor Gray
-        & $pythonExe -m pip uninstall -y pyrefly ruff --quiet 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "      [WARN] pip uninstall exited with code $LASTEXITCODE." -ForegroundColor Yellow
-        }
-        foreach ($devExeName in @("pyrefly.exe", "ruff.exe")) {
-            $devExe = Join-Path $workspaceRoot ("python\Scripts\" + $devExeName)
-            if (Test-Path -LiteralPath $devExe) {
-                Remove-FileSafe -FilePath $devExe | Out-Null
+    if (-not $trackedListAvailable -and -not $ForceUntrackedCheck) {
+        Write-Host "[4/5] Skipping dev tools trimming (git tracked-file list unavailable; pass -ForceUntrackedCheck to override)." -ForegroundColor Yellow
+    } else {
+        Write-Host "[4/5] Removing optional development tools..." -ForegroundColor Yellow
+        if (Test-Path -LiteralPath $pythonExe) {
+            Write-Host "      Uninstalling pyrefly and ruff..." -ForegroundColor Gray
+            & $pythonExe -m pip uninstall -y pyrefly ruff --quiet 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "      [WARN] pip uninstall exited with code $LASTEXITCODE." -ForegroundColor Yellow
+            }
+            foreach ($devExeName in @("pyrefly.exe", "ruff.exe")) {
+                $devExe = Join-Path $workspaceRoot ("python\Scripts\" + $devExeName)
+                if (Test-Path -LiteralPath $devExe) {
+                    Remove-FileSafe -FilePath $devExe | Out-Null
+                }
             }
         }
     }

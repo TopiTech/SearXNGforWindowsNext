@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import ipaddress
 import json
 import logging
 import os
+import secrets
 import socketserver
 import subprocess
 import sys
@@ -23,6 +25,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from typing import Any
 
 # Determine workspace root
@@ -74,17 +77,78 @@ class E2EResponse:
         return f"<E2EResponse [{self.status_code}] length={len(self.data)}>"
 
 
+def _validate_http_url(url: str) -> urllib.parse.SplitResult:
+    """Ensure target URL uses http/https scheme with a non-empty host."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported URL scheme or missing host: {url!r}")
+    return parsed
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True only when url resolves syntactically to a loopback host."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").strip().strip("[]").lower().rstrip(".")
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _merge_no_proxy_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return NO_PROXY/no_proxy entries ensuring localhost bypasses proxies."""
+    base = env if env is not None else os.environ
+    existing_raw = base.get("NO_PROXY") or base.get("no_proxy") or ""
+    items = [tok.strip() for tok in existing_raw.split(",") if tok.strip()]
+    for required in ("127.0.0.1", "localhost", "::1"):
+        if required not in items:
+            items.append(required)
+    merged = ",".join(items)
+    return {"NO_PROXY": merged, "no_proxy": merged}
+
+
+def _shutdown_ephemeral_server_locked() -> None:
+    """Shut down and clear any active ephemeral server (caller holds _SERVER_LOCK)."""
+    global _EPHEMERAL_SERVER, _EPHEMERAL_SERVER_THREAD
+    if _EPHEMERAL_SERVER:
+        with contextlib.suppress(Exception):
+            _EPHEMERAL_SERVER.shutdown()
+        with contextlib.suppress(Exception):
+            _EPHEMERAL_SERVER.server_close()
+        if _EPHEMERAL_SERVER_THREAD is not None:
+            with contextlib.suppress(Exception):
+                _EPHEMERAL_SERVER_THREAD.join(timeout=5.0)
+        _EPHEMERAL_SERVER = None
+        _EPHEMERAL_SERVER_THREAD = None
+
+
+def _restore_env_locked() -> None:
+    """Restore saved environment variables (caller holds _SERVER_LOCK)."""
+    if _PREV_ENV:
+        for env_key, prev_val in _PREV_ENV.items():
+            if prev_val is None:
+                os.environ.pop(env_key, None)
+            else:
+                os.environ[env_key] = prev_val
+        _PREV_ENV.clear()
+
+
 def _is_url_healthy(url: str, timeout: float = 1.0) -> bool:
     """Check if a SearXNG instance responds at url/healthz."""
-    health_url = f"{url.rstrip('/')}/healthz"
     try:
-        req = urllib.request.Request(
-            health_url,
-            headers={
-                "User-Agent": "SearXNG-E2E-Probe/1.0",
-                "X-Forwarded-For": "127.0.0.1",
-            },
-        )
+        _validate_http_url(url)
+    except ValueError:
+        return False
+    health_url = f"{url.rstrip('/')}/healthz"
+    headers = {"User-Agent": "SearXNG-E2E-Probe/1.0"}
+    if _is_loopback_url(health_url):
+        headers["X-Forwarded-For"] = "127.0.0.1"
+    try:
+        req = urllib.request.Request(health_url, headers=headers)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=timeout) as resp:
             return resp.status == 200
@@ -100,6 +164,10 @@ def start_test_server() -> str:
         if _RESOLVED_BASE_URL and _is_url_healthy(_RESOLVED_BASE_URL):
             return _RESOLVED_BASE_URL
 
+        # Clean up any stale in-process server before probing or restarting
+        _shutdown_ephemeral_server_locked()
+        _RESOLVED_BASE_URL = None
+
         # 1. Check if configured SEARXNG_BASE_URL or default 8888 is active
         configured_url = os.environ.get("SEARXNG_BASE_URL", "http://127.0.0.1:8888").rstrip("/")
         if _is_url_healthy(configured_url):
@@ -112,61 +180,52 @@ def start_test_server() -> str:
                 )
             return _RESOLVED_BASE_URL
 
-        # 2. Save original environment and set up test environment for local SearXNG
-        _PREV_ENV.clear()
-        for env_key in _SAVED_ENV_KEYS:
-            _PREV_ENV[env_key] = os.environ.get(env_key)
+        # 2. Save original environment only once and configure ephemeral local SearXNG
+        if not _PREV_ENV:
+            for env_key in _SAVED_ENV_KEYS:
+                _PREV_ENV[env_key] = os.environ.get(env_key)
 
-        if not os.environ.get("SEARXNG_SECRET"):
-            os.environ["SEARXNG_SECRET"] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        if not os.environ.get("SEARXNG_SETTINGS_PATH") and os.path.exists(SETTINGS_PATH):
-            os.environ["SEARXNG_SETTINGS_PATH"] = SETTINGS_PATH
-        os.environ["SEARXNG_LIMITER"] = "false"
-        os.environ["SEARXNG_RATE_LIMIT"] = "false"
+        try:
+            if not os.environ.get("SEARXNG_SECRET"):
+                os.environ["SEARXNG_SECRET"] = secrets.token_hex(32)
+            if not os.environ.get("SEARXNG_SETTINGS_PATH") and os.path.exists(SETTINGS_PATH):
+                os.environ["SEARXNG_SETTINGS_PATH"] = SETTINGS_PATH
+            os.environ["SEARXNG_LIMITER"] = "false"
+            os.environ["SEARXNG_RATE_LIMIT"] = "false"
 
-        # Suppress noisy logging during tests
-        logging.getLogger("werkzeug").setLevel(logging.ERROR)
+            # Suppress noisy logging during tests
+            logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
-        from searx.webapp import app
-        from werkzeug.serving import make_server
+            from searx.webapp import app
+            from werkzeug.serving import make_server
 
-        srv = make_server("127.0.0.1", 0, app, threaded=True)
-        if isinstance(srv, socketserver.ThreadingMixIn):
-            srv.daemon_threads = True
-        port = srv.port
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
+            srv = make_server("127.0.0.1", 0, app, threaded=True)
+            if isinstance(srv, socketserver.ThreadingMixIn):
+                srv.daemon_threads = True
+            port = srv.port
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
 
-        _EPHEMERAL_SERVER = srv
-        _EPHEMERAL_SERVER_THREAD = t
-        _RESOLVED_BASE_URL = f"http://127.0.0.1:{port}"
-        os.environ["SEARXNG_BASE_URL"] = _RESOLVED_BASE_URL
-        return _RESOLVED_BASE_URL
+            _EPHEMERAL_SERVER = srv
+            _EPHEMERAL_SERVER_THREAD = t
+            _RESOLVED_BASE_URL = f"http://127.0.0.1:{port}"
+            os.environ["SEARXNG_BASE_URL"] = _RESOLVED_BASE_URL
+            return _RESOLVED_BASE_URL
+        except BaseException:
+            _shutdown_ephemeral_server_locked()
+            _RESOLVED_BASE_URL = None
+            _restore_env_locked()
+            raise
 
 
 def stop_test_server() -> None:
     """Shut down the ephemeral background test server and restore env if started."""
-    global _EPHEMERAL_SERVER, _EPHEMERAL_SERVER_THREAD, _RESOLVED_BASE_URL
+    global _RESOLVED_BASE_URL
 
     with _SERVER_LOCK:
-        if _EPHEMERAL_SERVER:
-            with contextlib.suppress(Exception):
-                _EPHEMERAL_SERVER.shutdown()
-            with contextlib.suppress(Exception):
-                _EPHEMERAL_SERVER.server_close()
-            if _EPHEMERAL_SERVER_THREAD is not None:
-                with contextlib.suppress(Exception):
-                    _EPHEMERAL_SERVER_THREAD.join(timeout=5.0)
-            _EPHEMERAL_SERVER = None
-            _EPHEMERAL_SERVER_THREAD = None
+        _shutdown_ephemeral_server_locked()
         _RESOLVED_BASE_URL = None
-        if _PREV_ENV:
-            for env_key, prev_val in _PREV_ENV.items():
-                if prev_val is None:
-                    os.environ.pop(env_key, None)
-                else:
-                    os.environ[env_key] = prev_val
-            _PREV_ENV.clear()
+        _restore_env_locked()
 
 
 atexit.register(stop_test_server)
@@ -177,9 +236,20 @@ class E2EClient:
 
     def __init__(self, base_url: str | None = None) -> None:
         if base_url:
+            _validate_http_url(base_url)
             self.base_url = base_url.rstrip("/")
         else:
             self.base_url = start_test_server()
+            _validate_http_url(self.base_url)
+
+    def _base_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        req_headers = {"User-Agent": "SearXNG-E2E-Test/1.0"}
+        if _is_loopback_url(self.base_url):
+            req_headers["X-Forwarded-For"] = "127.0.0.1"
+            req_headers["X-Real-IP"] = "127.0.0.1"
+        if extra:
+            req_headers.update(extra)
+        return req_headers
 
     def get(
         self,
@@ -196,13 +266,7 @@ class E2EClient:
         else:
             query_str = ""
         full_url = f"{self.base_url}{path}{query_str}"
-        req_headers = {
-            "User-Agent": "SearXNG-E2E-Test/1.0",
-            "X-Forwarded-For": "127.0.0.1",
-            "X-Real-IP": "127.0.0.1",
-        }
-        if headers:
-            req_headers.update(headers)
+        req_headers = self._base_headers(headers)
 
         req = urllib.request.Request(full_url, headers=req_headers)
         opener = (
@@ -235,23 +299,20 @@ class E2EClient:
     ) -> E2EResponse:
         """Execute HTTP POST request."""
         full_url = f"{self.base_url}{path}"
-        req_headers = {
-            "User-Agent": "SearXNG-E2E-Test/1.0",
-            "X-Forwarded-For": "127.0.0.1",
-            "X-Real-IP": "127.0.0.1",
-        }
-        if headers:
-            req_headers.update(headers)
+        req_headers = self._base_headers(headers)
+        has_content_type = any(k.lower() == "content-type" for k in req_headers)
 
         body_bytes = b""
         if raw_body is not None:
             body_bytes = raw_body
         elif json_data is not None:
             body_bytes = json.dumps(json_data).encode("utf-8")
-            req_headers["Content-Type"] = "application/json"
+            if not has_content_type:
+                req_headers["Content-Type"] = "application/json"
         elif data is not None:
             body_bytes = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
-            req_headers["Content-Type"] = "application/x-www-form-urlencoded"
+            if not has_content_type:
+                req_headers["Content-Type"] = "application/x-www-form-urlencoded"
 
         req = urllib.request.Request(full_url, data=body_bytes, headers=req_headers, method="POST")
         opener = (
@@ -286,7 +347,7 @@ class E2ECLIRunner:
     @staticmethod
     def run_cmd(
         args: list[str],
-        env: dict[str, str] | None = None,
+        env: Mapping[str, str] | None = None,
         timeout: float = 30.0,
     ) -> subprocess.CompletedProcess:
         """Run an arbitrary command with python executable."""
@@ -311,8 +372,10 @@ class E2ECLIRunner:
         """Execute tools/searxng_cli.py with optional base_url."""
         cli_py = os.path.join(TOOLS_DIR, "searxng_cli.py")
         url = base_url or os.environ.get("SEARXNG_BASE_URL") or start_test_server()
+        _validate_http_url(url)
         args = [PYTHON_EXE, cli_py, "--base-url", url] + subcommand_args
-        return E2ECLIRunner.run_cmd(args)
+        extra_env = _merge_no_proxy_env() if _is_loopback_url(url) else None
+        return E2ECLIRunner.run_cmd(args, env=extra_env)
 
     @staticmethod
     def run_apply_patches(patch_args: list[str]) -> subprocess.CompletedProcess:
@@ -324,7 +387,7 @@ class E2ECLIRunner:
     @staticmethod
     def run_ensure_secret_key(
         key_args: list[str] | None = None,
-        env: dict[str, str] | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
         """Execute tools/ensure-secret-key.py."""
         script_py = os.path.join(TOOLS_DIR, "ensure-secret-key.py")
