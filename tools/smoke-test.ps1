@@ -1,4 +1,7 @@
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+﻿try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+} catch [System.IO.IOException] {
+}
 $OutputEncoding = [System.Text.UTF8Encoding]::new()
 $ErrorActionPreference = "Stop"
 
@@ -6,7 +9,7 @@ $port = if ($env:SEARXNG_PORT) { $env:SEARXNG_PORT } else { "8888" }
 $base = if ($env:SEARXNG_BASE_URL) { $env:SEARXNG_BASE_URL } else { "http://127.0.0.1:$port" }
 $base = $base.TrimEnd("/")
 $scriptDir = Split-Path -Parent $PSCommandPath
-$repoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir "..")).Path
 
 Write-Host "Smoke Test: SearXNG for Windows" -ForegroundColor Cyan
 Write-Host "================================" -ForegroundColor Cyan

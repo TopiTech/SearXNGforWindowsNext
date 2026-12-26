@@ -70,7 +70,7 @@
           delete drawer.dataset.loading;
           drawer.dataset.failed = '1';
           drawer.textContent = '抽出が中断されました。再試行できます。';
-          var card = drawer.closest('.result-card');
+          var card = drawer.closest('.result-card, .classic-card');
           if (card) {
             var btn = card.querySelector('[data-action="toggle-scrape"]');
             if (btn) btn.disabled = false;
@@ -2064,12 +2064,13 @@
         var params = new URLSearchParams({
           q: query,
           mode: 'classic',
-          categories: cat,
-          category: cat,
           time_range: tr,
           count: count,
           page: String(page)
         });
+        if (cat) {
+          params.set('categories', cat);
+        }
 
         fetchJson('/deep_search?' + params.toString(), { signal: signal })
           .then(function (res) {

@@ -1041,10 +1041,12 @@ class RetrievalService:
             auto_routed_categories = True
 
         explicit_inc_domains = set(processed_q.include_domains + normalize_domain_list(include_domains))
-        all_exc_domains = sorted(set(processed_q.exclude_domains + normalize_domain_list(exclude_domains)))
+        all_exc_domains: list[str] = sorted(set(processed_q.exclude_domains + normalize_domain_list(exclude_domains)))
         # Vertical hints are advisory and must never override explicit caller include/exclude filters.
-        hint_domains = list(route.include_domains_hint) if not explicit_inc_domains and not all_exc_domains else []
-        all_inc_domains = sorted((explicit_inc_domains | set(hint_domains)) - set(all_exc_domains))
+        hint_domains: list[str] = (
+            list(route.include_domains_hint) if not explicit_inc_domains and not all_exc_domains else []
+        )
+        all_inc_domains: list[str] = sorted((explicit_inc_domains | set(hint_domains)) - set(all_exc_domains))
 
         # 2. Deterministic Query Expansion (budget-limited)
         expanded_q_list = self.query_processor.expand_query(processed_q, mode=norm_mode)
@@ -1170,388 +1172,390 @@ class RetrievalService:
 
         # Execute primary query first (deterministic deadline gate + early scrape trigger)
         speculative_futures: dict[str, Any] = {}
-        primary_q = all_search_queries[0]
-        remaining_s = deadline_at - time.perf_counter()
-        if remaining_s <= 0:
-            warnings_list.append("Request deadline reached before primary query executed.")
-            is_partial = True
-        else:
-            executed_queries.append(primary_q)
-            t_primary_start = time.perf_counter()
-            primary_res = self._fetch_query_results_cached(
-                max_age_sec=max_age_sec,
-                livecrawl=norm_livecrawl,
-                country=safe_country,
-                **_build_search_args(primary_q, remaining_s),
-            )
-            primary_elapsed_ms = (time.perf_counter() - t_primary_start) * 1000.0
-            primary_hits = _ingest_run_response(primary_q, primary_res)
-
-            # Automatic failover: if auto-routed categories succeeded with zero results, retry unrestricted
+        try:
+            primary_q = all_search_queries[0]
             remaining_s = deadline_at - time.perf_counter()
-            if (
-                not primary_hits
-                and not primary_res.get("error")
-                and auto_routed_categories
-                and not safe_engines.strip()
-                and remaining_s > 0.5
-            ):
-                eff_categories = ""
-                retry_args = _build_search_args(primary_q, remaining_s)
-                retry_res = self._fetch_query_results_cached(
+            if remaining_s <= 0:
+                warnings_list.append("Request deadline reached before primary query executed.")
+                is_partial = True
+            else:
+                executed_queries.append(primary_q)
+                t_primary_start = time.perf_counter()
+                primary_res = self._fetch_query_results_cached(
                     max_age_sec=max_age_sec,
                     livecrawl=norm_livecrawl,
                     country=safe_country,
-                    **retry_args,
+                    **_build_search_args(primary_q, remaining_s),
                 )
-                primary_hits = _ingest_run_response(primary_q, retry_res)
+                primary_elapsed_ms = (time.perf_counter() - t_primary_start) * 1000.0
+                primary_hits = _ingest_run_response(primary_q, primary_res)
 
-            # Dispatch speculative early scrapes + parallel expanded queries concurrently
-            remaining_s = deadline_at - time.perf_counter()
-            if len(all_search_queries) > 1:
-                if remaining_s <= 0:
-                    warnings_list.append("Request deadline reached before all query variants were executed.")
-                    is_partial = True
-                else:
-                    if budget.max_pages > 0 and self.scrape_func is not None and primary_hits:
-                        speculative_futures = self._start_speculative_scrapes(
-                            primary_hits,
-                            inc_domains=all_inc_domains,
-                            exc_domains=all_exc_domains,
-                            max_speculative=min(2, budget.max_pages),
-                            scrape_length=budget.max_total_chars,
-                            timeout=max(0.05, min(float(budget.scrape_timeout_ms / 1000.0), remaining_s)),
-                            base_url=base_url,
-                            livecrawl=norm_livecrawl,
-                            max_age_sec=max_age_sec,
-                            output_format=eff_out_fmt,
-                            include_images=include_images,
-                            max_concurrency=budget.max_concurrency,
-                        )
-
-                    tail_queries = all_search_queries[1:]
-                    use_stagger = primary_elapsed_ms > 50.0
-                    if len(tail_queries) == 1:
-                        q_tail = tail_queries[0]
-                        if use_stagger and remaining_s > 0.5:
-                            time.sleep(random.uniform(0.08, 0.15))
-                        executed_queries.append(q_tail)
-                        tail_res = self._fetch_query_results_cached(
-                            max_age_sec=max_age_sec,
-                            livecrawl=norm_livecrawl,
-                            country=safe_country,
-                            **_build_search_args(q_tail, max(0.05, deadline_at - time.perf_counter())),
-                        )
-                        _ingest_run_response(q_tail, tail_res)
-                    else:
-                        max_w = max(1, min(len(tail_queries), budget.max_concurrency))
-
-                        def _make_tail_task(
-                            q_exec: str, search_args: dict[str, Any], idx: int
-                        ) -> Callable[[], dict[str, Any]]:
-                            def _run() -> dict[str, Any]:
-                                if use_stagger and idx > 0:
-                                    time.sleep(idx * random.uniform(0.08, 0.15))
-                                return self._fetch_query_results_cached(
-                                    max_age_sec=max_age_sec,
-                                    livecrawl=norm_livecrawl,
-                                    country=safe_country,
-                                    **search_args,
-                                )
-
-                            return _run
-
-                        tail_tasks = [
-                            (q_tail, _make_tail_task(q_tail, _build_search_args(q_tail, remaining_s), idx))
-                            for idx, q_tail in enumerate(tail_queries)
-                        ]
-                        completed_runs, failed_runs, timed_out_runs = run_daemon_tasks(
-                            tail_tasks,
-                            max_workers=max_w,
-                            timeout=max(0.05, remaining_s),
-                            thread_prefix="retrieval-query",
-                        )
-                        for q_tail, res in completed_runs:
-                            executed_queries.append(q_tail)
-                            _ingest_run_response(q_tail, res)
-                        for q_tail, exc in failed_runs:
-                            executed_queries.append(q_tail)
-                            warnings_list.append(f"Query '{q_tail}' error: {sanitize_error_text(exc)}")
-                            is_partial = True
-                        if timed_out_runs:
-                            is_partial = True
-                            warnings_list.append("Request deadline reached while executing expanded queries.")
-
-        # 4. Domain, Safety & Text Constraint Filtering
-        def _filter_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            out_runs: list[dict[str, Any]] = []
-            for run in runs:
-                f_results: list[dict[str, Any]] = []
-                for r in run["results"]:
-                    if not isinstance(r, dict):
-                        continue
-                    u = str(r.get("url") or "").strip()
-                    if not u or not is_safe_retrieval_url(u, resolve_dns=False):
-                        continue
-                    d = extract_domain(u)
-                    if all_inc_domains and not any(d == inc or d.endswith("." + inc) for inc in all_inc_domains):
-                        continue
-                    if all_exc_domains and any(d == exc or d.endswith("." + exc) for exc in all_exc_domains):
-                        continue
-                    f_results.append(r)
-                out_runs.append({"query": run["query"], "results": f_results})
-            return out_runs
-
-        filtered_runs = _filter_runs(query_runs)
-        engine_weights = self.cache.get_engine_weights() if (self.cache is not None and self.cache.enabled) else None
-
-        # 5. Reciprocal Rank Fusion & Cross-Query Deduplication
-        fused_items = self.rank_fusion.fuse_query_runs(filtered_runs, engine_weights=engine_weights)
-        if fused_items:
-            fused_items = self.deduplicator.deduplicate(fused_items)
-
-        # Parse requested count once before Round-2 check so count="0" skips Round 2 consistently
-        parsed_count: int | None
-        if count is None:
-            parsed_count = None
-        elif isinstance(count, int) and not isinstance(count, bool):
-            parsed_count = max(0, count)
-        elif isinstance(count, bool):
-            parsed_count = None
-        else:
-            try:
-                parsed_count = max(0, int(str(count).strip()))
-            except ValueError, TypeError, OverflowError:
-                parsed_count = None
-
-        # 5b. Enforced Round-2 Gap Search (deep mode when Round 1 coverage is thin)
-        ranking_query = processed_q.clean_no_quotes or processed_q.clean_text
-        remaining_s = deadline_at - time.perf_counter()
-        if (
-            budget.max_search_rounds >= 2
-            and len(executed_queries) < budget.max_queries
-            and remaining_s > 2.5
-            and (parsed_count is None or parsed_count != 0)
-        ):
-            eff_count_r2 = max(1, min(parsed_count if parsed_count is not None else 5, 100))
-            need_round2 = len(fused_items) < max(3, eff_count_r2)
-            if not need_round2 and fused_items:
-                # Check if top-3 snippets cover key query tokens
-                q_toks = set(MultilingualTokenizer.tokenize(ranking_query))
-                top_text = " ".join(f"{it.get('title') or ''} {it.get('content') or ''}" for it in fused_items[:3])
-                covered = len(q_toks & set(MultilingualTokenizer.tokenize(top_text)))
-                if q_toks and (covered / len(q_toks)) < 0.45:
-                    need_round2 = True
-            if need_round2:
-                # Construct targeted gap query with uncovered query tokens
-                q_toks_ordered = MultilingualTokenizer.tokenize(ranking_query)
-                seen_toks = set(
-                    MultilingualTokenizer.tokenize(
-                        " ".join(f"{it.get('title') or ''} {it.get('content') or ''}" for it in fused_items[:3])
-                    )
-                )
-                missing_toks = [t for t in q_toks_ordered if t not in seen_toks]
-                gap_suffix = (
-                    "解説" if processed_q.language == "ja" else "指南" if processed_q.language == "zh" else "guide"
-                )
-                gap_q = " ".join(missing_toks[:5]) if len(missing_toks) >= 2 else f"{ranking_query} {gap_suffix}"
-                if gap_q and gap_q.lower() != ranking_query.lower() and gap_q not in executed_queries:
-                    executed_queries.append(gap_q)
-                    r2_res = self._fetch_query_results_cached(
+                # Automatic failover: if auto-routed categories succeeded with zero results, retry unrestricted
+                remaining_s = deadline_at - time.perf_counter()
+                if (
+                    not primary_hits
+                    and not primary_res.get("error")
+                    and auto_routed_categories
+                    and not safe_engines.strip()
+                    and remaining_s > 0.5
+                ):
+                    eff_categories = ""
+                    retry_args = _build_search_args(primary_q, remaining_s)
+                    retry_res = self._fetch_query_results_cached(
                         max_age_sec=max_age_sec,
                         livecrawl=norm_livecrawl,
                         country=safe_country,
-                        **_build_search_args(gap_q, remaining_s),
+                        **retry_args,
                     )
-                    _ingest_run_response(gap_q, r2_res)
-                    filtered_runs = _filter_runs(query_runs)
-                    fused_items = self.rank_fusion.fuse_query_runs(filtered_runs, engine_weights=engine_weights)
-                    if fused_items:
-                        fused_items = self.deduplicator.deduplicate(fused_items)
+                    primary_hits = _ingest_run_response(primary_q, retry_res)
 
-        actual_expanded_q_list = executed_queries[1:]
+                # Dispatch speculative early scrapes + parallel expanded queries concurrently
+                remaining_s = deadline_at - time.perf_counter()
+                if len(all_search_queries) > 1:
+                    if remaining_s <= 0:
+                        warnings_list.append("Request deadline reached before all query variants were executed.")
+                        is_partial = True
+                    else:
+                        if budget.max_pages > 0 and self.scrape_func is not None and primary_hits:
+                            speculative_futures = self._start_speculative_scrapes(
+                                primary_hits,
+                                inc_domains=all_inc_domains,
+                                exc_domains=all_exc_domains,
+                                max_speculative=min(2, budget.max_pages),
+                                scrape_length=budget.max_total_chars,
+                                timeout=max(0.05, min(float(budget.scrape_timeout_ms / 1000.0), remaining_s)),
+                                base_url=base_url,
+                                livecrawl=norm_livecrawl,
+                                max_age_sec=max_age_sec,
+                                output_format=eff_out_fmt,
+                                include_images=include_images,
+                                max_concurrency=budget.max_concurrency,
+                            )
 
-        if not fused_items:
-            for sf in speculative_futures.values():
-                if isinstance(sf, Future):
-                    sf.cancel()
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            telemetry.record_request("/api/retrieval", norm_mode, elapsed_ms, error=is_partial)
-            return RetrievalResponse(
-                query=processed_q,
-                mode=norm_mode,
-                expanded_queries=actual_expanded_q_list,
-                engines_used=sorted(engines_used_set),
-                partial=is_partial,
-                elapsed_ms=elapsed_ms,
-                results=[],
-                warnings=warnings_list,
-                answers=direct_answers,
-                infoboxes=infoboxes,
-                cache_hit=any_cache_hit,
+                        tail_queries = all_search_queries[1:]
+                        use_stagger = primary_elapsed_ms > 50.0
+                        if len(tail_queries) == 1:
+                            q_tail = tail_queries[0]
+                            if use_stagger and remaining_s > 0.5:
+                                time.sleep(random.uniform(0.08, 0.15))
+                            executed_queries.append(q_tail)
+                            tail_res = self._fetch_query_results_cached(
+                                max_age_sec=max_age_sec,
+                                livecrawl=norm_livecrawl,
+                                country=safe_country,
+                                **_build_search_args(q_tail, max(0.05, deadline_at - time.perf_counter())),
+                            )
+                            _ingest_run_response(q_tail, tail_res)
+                        else:
+                            max_w = max(1, min(len(tail_queries), budget.max_concurrency))
+
+                            def _make_tail_task(
+                                q_exec: str, search_args: dict[str, Any], idx: int
+                            ) -> Callable[[], dict[str, Any]]:
+                                def _run() -> dict[str, Any]:
+                                    if use_stagger and idx > 0:
+                                        time.sleep(idx * random.uniform(0.08, 0.15))
+                                    return self._fetch_query_results_cached(
+                                        max_age_sec=max_age_sec,
+                                        livecrawl=norm_livecrawl,
+                                        country=safe_country,
+                                        **search_args,
+                                    )
+
+                                return _run
+
+                            tail_tasks = [
+                                (q_tail, _make_tail_task(q_tail, _build_search_args(q_tail, remaining_s), idx))
+                                for idx, q_tail in enumerate(tail_queries)
+                            ]
+                            completed_runs, failed_runs, timed_out_runs = run_daemon_tasks(
+                                tail_tasks,
+                                max_workers=max_w,
+                                timeout=max(0.05, remaining_s),
+                                thread_prefix="retrieval-query",
+                            )
+                            for q_tail, res in completed_runs:
+                                executed_queries.append(q_tail)
+                                _ingest_run_response(q_tail, res)
+                            for q_tail, exc in failed_runs:
+                                executed_queries.append(q_tail)
+                                warnings_list.append(f"Query '{q_tail}' error: {sanitize_error_text(exc)}")
+                                is_partial = True
+                            if timed_out_runs:
+                                is_partial = True
+                                warnings_list.append("Request deadline reached while executing expanded queries.")
+
+            # 4. Domain, Safety & Text Constraint Filtering
+            def _filter_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                out_runs: list[dict[str, Any]] = []
+                for run in runs:
+                    f_results: list[dict[str, Any]] = []
+                    for r in run["results"]:
+                        if not isinstance(r, dict):
+                            continue
+                        u = str(r.get("url") or "").strip()
+                        if not u or not is_safe_retrieval_url(u, resolve_dns=False):
+                            continue
+                        d = extract_domain(u)
+                        if all_inc_domains and not any(d == inc or d.endswith("." + inc) for inc in all_inc_domains):
+                            continue
+                        if all_exc_domains and any(d == exc or d.endswith("." + exc) for exc in all_exc_domains):
+                            continue
+                        f_results.append(r)
+                    out_runs.append({"query": run["query"], "results": f_results})
+                return out_runs
+
+            filtered_runs = _filter_runs(query_runs)
+            engine_weights = (
+                self.cache.get_engine_weights() if (self.cache is not None and self.cache.enabled) else None
             )
 
-        candidate_items = fused_items[: budget.max_candidate_results]
+            # 5. Reciprocal Rank Fusion & Cross-Query Deduplication
+            fused_items = self.rank_fusion.fuse_query_runs(filtered_runs, engine_weights=engine_weights)
+            if fused_items:
+                fused_items = self.deduplicator.deduplicate(fused_items)
 
-        # 6. Stage-1 Lexical BM25 + Semantic Pre-Scrape Candidate Reranking (all <= 30 candidates)
-        self.lexical_reranker.rerank(
-            ranking_query,
-            candidate_items,
-            exact_phrases=processed_q.exact_phrases or None,
-        )
-        use_dedicated_ce = self.cross_encoder.is_available()
-        self.semantic_reranker.score_candidates(
-            ranking_query,
-            candidate_items,
-            skip_cross_encoder=use_dedicated_ce,
-        )
+            # Parse requested count once before Round-2 check so count="0" skips Round 2 consistently
+            parsed_count: int | None
+            if count is None:
+                parsed_count = None
+            elif isinstance(count, int) and not isinstance(count, bool):
+                parsed_count = max(0, count)
+            elif isinstance(count, bool):
+                parsed_count = None
+            else:
+                try:
+                    parsed_count = max(0, int(str(count).strip()))
+                except ValueError, TypeError, OverflowError:
+                    parsed_count = None
 
-        # 7. Compute Blended Composite Score (with intent-aware weights + vertical routing boost + freshness)
-        eff_freshness_q = processed_q.freshness or ("month" if route.vertical == "news" else None)
-        if self._has_explicit_weights:
-            w = self.score_weights
-        else:
-            w = _INTENT_WEIGHTS.get(route.vertical) or _INTENT_WEIGHTS.get(processed_q.intent) or self.score_weights
-        for item in candidate_items:
-            comps: ScoreComponents = item["score_components"]
-            dom = item.get("domain") or extract_domain(str(item.get("url") or ""))
-            sq = min(1.0, compute_source_quality(dom) + compute_vertical_boost(dom, route))
-            comps.source_quality = round(sq, 4)
+            # 5b. Enforced Round-2 Gap Search (deep mode when Round 1 coverage is thin)
+            ranking_query = processed_q.clean_no_quotes or processed_q.clean_text
+            remaining_s = deadline_at - time.perf_counter()
+            if (
+                budget.max_search_rounds >= 2
+                and len(executed_queries) < budget.max_queries
+                and remaining_s > 2.5
+                and (parsed_count is None or parsed_count != 0)
+            ):
+                eff_count_r2 = max(1, min(parsed_count if parsed_count is not None else 5, 100))
+                need_round2 = len(fused_items) < max(3, eff_count_r2)
+                if not need_round2 and fused_items:
+                    # Check if top-3 snippets cover key query tokens
+                    q_toks = set(MultilingualTokenizer.tokenize(ranking_query))
+                    top_text = " ".join(f"{it.get('title') or ''} {it.get('content') or ''}" for it in fused_items[:3])
+                    covered = len(q_toks & set(MultilingualTokenizer.tokenize(top_text)))
+                    if q_toks and (covered / len(q_toks)) < 0.45:
+                        need_round2 = True
+                if need_round2:
+                    # Construct targeted gap query with uncovered query tokens
+                    q_toks_ordered = MultilingualTokenizer.tokenize(ranking_query)
+                    seen_toks = set(
+                        MultilingualTokenizer.tokenize(
+                            " ".join(f"{it.get('title') or ''} {it.get('content') or ''}" for it in fused_items[:3])
+                        )
+                    )
+                    missing_toks = [t for t in q_toks_ordered if t not in seen_toks]
+                    gap_suffix = (
+                        "解説" if processed_q.language == "ja" else "指南" if processed_q.language == "zh" else "guide"
+                    )
+                    gap_q = " ".join(missing_toks[:5]) if len(missing_toks) >= 2 else f"{ranking_query} {gap_suffix}"
+                    if gap_q and gap_q.lower() != ranking_query.lower() and gap_q not in executed_queries:
+                        executed_queries.append(gap_q)
+                        r2_res = self._fetch_query_results_cached(
+                            max_age_sec=max_age_sec,
+                            livecrawl=norm_livecrawl,
+                            country=safe_country,
+                            **_build_search_args(gap_q, remaining_s),
+                        )
+                        _ingest_run_response(gap_q, r2_res)
+                        filtered_runs = _filter_runs(query_runs)
+                        fused_items = self.rank_fusion.fuse_query_runs(filtered_runs, engine_weights=engine_weights)
+                        if fused_items:
+                            fused_items = self.deduplicator.deduplicate(fused_items)
 
-            pub_date = self._coerce_pub_date(
-                item.get("published_date")
-                or item.get("published_at")
-                or item.get("publishedDate")
-                or item.get("pubdate")
-            )
-            fresh_score = self._compute_freshness_score(processed_q.freshness, pub_date)
-            if not processed_q.freshness and eff_freshness_q and pub_date:
-                # Soft freshness nudge for news vertical without changing explicit-freshness semantics
-                fresh_score = round(self._compute_freshness_score(eff_freshness_q, pub_date) * 0.6, 4)
-            comps.freshness = fresh_score
+            actual_expanded_q_list = executed_queries[1:]
 
-            composite_score = (
-                w["fusion"] * min(comps.fusion, 2.0)
-                + w["lexical"] * comps.lexical_relevance
-                + w["semantic"] * comps.semantic_relevance
-                + (w["source_quality"] + 0.0) * comps.source_quality
-                + (w["freshness"] + route.freshness_bias) * comps.freshness
-            )
-            item["score"] = composite_score
+            if not fused_items:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                telemetry.record_request("/api/retrieval", norm_mode, elapsed_ms, error=is_partial)
+                return RetrievalResponse(
+                    query=processed_q,
+                    mode=norm_mode,
+                    expanded_queries=actual_expanded_q_list,
+                    engines_used=sorted(engines_used_set),
+                    partial=is_partial,
+                    elapsed_ms=elapsed_ms,
+                    results=[],
+                    warnings=warnings_list,
+                    answers=direct_answers,
+                    infoboxes=infoboxes,
+                    cache_hit=any_cache_hit,
+                )
 
-        candidate_items.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+            candidate_items = fused_items[: budget.max_candidate_results]
 
-        # Optional Cross-Encoder reranking on top candidates (avoid running it twice when
-        # semantic_reranker shares the same CrossEncoder instance).
-        use_dedicated_ce = self.cross_encoder.is_available()
-        if use_dedicated_ce:
-            candidate_items = self.cross_encoder.rerank(
+            # 6. Stage-1 Lexical BM25 + Semantic Pre-Scrape Candidate Reranking (all <= 30 candidates)
+            self.lexical_reranker.rerank(
                 ranking_query,
                 candidate_items,
-                top_k=min(12, len(candidate_items)),
+                exact_phrases=processed_q.exact_phrases or None,
             )
-            max_base = max((float(it.get("score") or 0.0) for it in candidate_items), default=1.0) or 1.0
-            scored_slice: list[dict[str, Any]] = []
-            unscored_tail: list[dict[str, Any]] = []
-            for item in candidate_items:
-                ce_raw = item.get("cross_encoder_score")
-                if isinstance(ce_raw, (int, float)) and not isinstance(ce_raw, bool) and math.isfinite(float(ce_raw)):
-                    ce_norm = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(ce_raw)))))
-                    base_norm = max(0.0, float(item.get("score") or 0.0)) / max_base
-                    item["score"] = round(0.60 * ce_norm + 0.40 * base_norm, 4)
-                    scored_slice.append(item)
-                else:
-                    unscored_tail.append(item)
-            scored_slice.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
-            unscored_tail.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
-            if unscored_tail:
-                # Normalize unscored tail strictly onto [0, min_scored] so scale mismatch
-                # never lets unscored items past top_k leapfrog scored items.
-                min_scored = float(scored_slice[-1]["score"]) if scored_slice else 1.0
-                max_unscored = max((float(it.get("score") or 0.0) for it in unscored_tail), default=1.0) or 1.0
-                for item in unscored_tail:
-                    norm_u_score = max(0.0, float(item.get("score") or 0.0)) / max_unscored
-                    item["score"] = round(min_scored * norm_u_score, 4)
-            candidate_items = scored_slice + unscored_tail
-
-        # Pre-scrape date / exclude_text filtering so matching items ranked #6-#10 can surface
-        start_dt = parse_iso_datetime(safe_start_date) if safe_start_date else None
-        if safe_start_date and start_dt is None:
-            warnings_list.append(f"Ignoring unparseable start_date: {safe_start_date[:40]}")
-        end_dt = parse_iso_datetime(safe_end_date) if safe_end_date else None
-        if safe_end_date and end_dt is None:
-            warnings_list.append(f"Ignoring unparseable end_date: {safe_end_date[:40]}")
-        if end_dt is not None and safe_end_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", safe_end_date):
-            end_dt = end_dt + timedelta(days=1) - timedelta(microseconds=1)
-        if start_dt and end_dt and start_dt > end_dt:
-            for sf in speculative_futures.values():
-                if isinstance(sf, Future):
-                    sf.cancel()
-            warnings_list.append("start_date is after end_date; returning empty results.")
-            telemetry.record_request("/api/retrieval", norm_mode, (time.perf_counter() - t0) * 1000.0, error=True)
-            return RetrievalResponse(
-                schema_version="1.0",
-                query=processed_q,
-                mode=norm_mode,
-                expanded_queries=actual_expanded_q_list,
-                engines_used=sorted(engines_used_set),
-                partial=is_partial,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                results=[],
-                warnings=warnings_list,
-                answers=direct_answers,
-                infoboxes=infoboxes,
-                cache_hit=any_cache_hit,
-                include_raw_content=include_raw_content,
-                include_images=include_images,
-                include_favicon=include_favicon,
+            use_dedicated_ce = self.cross_encoder.is_available()
+            self.semantic_reranker.score_candidates(
+                ranking_query,
+                candidate_items,
+                skip_cross_encoder=use_dedicated_ce,
             )
 
-        inc_raw = [include_text] if isinstance(include_text, str) else list(include_text or [])
-        exc_raw = [exclude_text] if isinstance(exclude_text, str) else list(exclude_text or [])
-        inc_phrases = [p.strip().lower() for p in inc_raw if isinstance(p, str) and p.strip()]
-        exc_phrases = [p.strip().lower() for p in exc_raw if isinstance(p, str) and p.strip()]
-
-        if start_dt or end_dt or exc_phrases:
-            pre_filtered: list[dict[str, Any]] = []
+            # 7. Compute Blended Composite Score (with intent-aware weights + vertical routing boost + freshness)
+            eff_freshness_q = processed_q.freshness or ("month" if route.vertical == "news" else None)
+            if self._has_explicit_weights:
+                w = self.score_weights
+            else:
+                w = _INTENT_WEIGHTS.get(route.vertical) or _INTENT_WEIGHTS.get(processed_q.intent) or self.score_weights
             for item in candidate_items:
-                p_str = self._coerce_pub_date(
+                comps: ScoreComponents = item["score_components"]
+                dom = item.get("domain") or extract_domain(str(item.get("url") or ""))
+                sq = min(1.0, compute_source_quality(dom) + compute_vertical_boost(dom, route))
+                comps.source_quality = round(sq, 4)
+
+                pub_date = self._coerce_pub_date(
                     item.get("published_date")
                     or item.get("published_at")
                     or item.get("publishedDate")
                     or item.get("pubdate")
                 )
-                if (start_dt or end_dt) and p_str:
-                    p_dt = parse_iso_datetime(p_str)
-                    if p_dt is not None and ((start_dt and p_dt < start_dt) or (end_dt and p_dt > end_dt)):
-                        continue
-                if exc_phrases:
-                    snip_low = f"{item.get('title') or ''}\n{item.get('content') or item.get('snippet') or ''}".lower()
-                    if any(p in snip_low for p in exc_phrases):
-                        continue
-                pre_filtered.append(item)
-            candidate_items = pre_filtered
+                fresh_score = self._compute_freshness_score(processed_q.freshness, pub_date)
+                if not processed_q.freshness and eff_freshness_q and pub_date:
+                    # Soft freshness nudge for news vertical without changing explicit-freshness semantics
+                    fresh_score = round(self._compute_freshness_score(eff_freshness_q, pub_date) * 0.6, 4)
+                comps.freshness = fresh_score
 
-        # Cap results to requested count or budget limit
-        if parsed_count is None:
-            final_count = budget.max_candidate_results
-        else:
-            final_count = max(0, min(parsed_count, len(candidate_items)))
+                composite_score = (
+                    w["fusion"] * min(comps.fusion, 2.0)
+                    + w["lexical"] * comps.lexical_relevance
+                    + w["semantic"] * comps.semantic_relevance
+                    + (w["source_quality"] + 0.0) * comps.source_quality
+                    + (w["freshness"] + route.freshness_bias) * comps.freshness
+                )
+                item["score"] = composite_score
 
-        # Apply MMR diversity lightly when candidate pool exceeds final_count
-        if final_count > 0 and len(candidate_items) > final_count:
-            selected_candidates = apply_mmr_diversity(
-                candidate_items[: max(final_count * 2, final_count + 4)],
-                score_getter=lambda x: float(x.get("score") or 0.0),
-                text_getter=lambda x: f"{x.get('title') or ''} {x.get('content') or x.get('snippet') or ''}",
-                limit=final_count,
-                lambda_param=0.84,
-            )
-        else:
-            selected_candidates = candidate_items[:final_count]
+            candidate_items.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
 
-        # 8. Speculative Scraping & SimHash Mirror Collapse
-        try:
+            # Optional Cross-Encoder reranking on top candidates (avoid running it twice when
+            # semantic_reranker shares the same CrossEncoder instance).
+            use_dedicated_ce = self.cross_encoder.is_available()
+            if use_dedicated_ce:
+                candidate_items = self.cross_encoder.rerank(
+                    ranking_query,
+                    candidate_items,
+                    top_k=min(12, len(candidate_items)),
+                )
+                max_base = max((float(it.get("score") or 0.0) for it in candidate_items), default=1.0) or 1.0
+                scored_slice: list[dict[str, Any]] = []
+                unscored_tail: list[dict[str, Any]] = []
+                for item in candidate_items:
+                    ce_raw = item.get("cross_encoder_score")
+                    if (
+                        isinstance(ce_raw, (int, float))
+                        and not isinstance(ce_raw, bool)
+                        and math.isfinite(float(ce_raw))
+                    ):
+                        ce_norm = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(ce_raw)))))
+                        base_norm = max(0.0, float(item.get("score") or 0.0)) / max_base
+                        item["score"] = round(0.60 * ce_norm + 0.40 * base_norm, 4)
+                        scored_slice.append(item)
+                    else:
+                        unscored_tail.append(item)
+                scored_slice.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+                unscored_tail.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+                if unscored_tail:
+                    # Normalize unscored tail strictly onto [0, min_scored] so scale mismatch
+                    # never lets unscored items past top_k leapfrog scored items.
+                    min_scored = float(scored_slice[-1]["score"]) if scored_slice else 1.0
+                    max_unscored = max((float(it.get("score") or 0.0) for it in unscored_tail), default=1.0) or 1.0
+                    for item in unscored_tail:
+                        norm_u_score = max(0.0, float(item.get("score") or 0.0)) / max_unscored
+                        item["score"] = round(min_scored * norm_u_score, 4)
+                candidate_items = scored_slice + unscored_tail
+
+            # Pre-scrape date / exclude_text filtering so matching items ranked #6-#10 can surface
+            start_dt = parse_iso_datetime(safe_start_date) if safe_start_date else None
+            if safe_start_date and start_dt is None:
+                warnings_list.append(f"Ignoring unparseable start_date: {safe_start_date[:40]}")
+            end_dt = parse_iso_datetime(safe_end_date) if safe_end_date else None
+            if safe_end_date and end_dt is None:
+                warnings_list.append(f"Ignoring unparseable end_date: {safe_end_date[:40]}")
+            if end_dt is not None and safe_end_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", safe_end_date):
+                end_dt = end_dt + timedelta(days=1) - timedelta(microseconds=1)
+            if start_dt and end_dt and start_dt > end_dt:
+                warnings_list.append("start_date is after end_date; returning empty results.")
+                telemetry.record_request("/api/retrieval", norm_mode, (time.perf_counter() - t0) * 1000.0, error=True)
+                return RetrievalResponse(
+                    schema_version="1.0",
+                    query=processed_q,
+                    mode=norm_mode,
+                    expanded_queries=actual_expanded_q_list,
+                    engines_used=sorted(engines_used_set),
+                    partial=is_partial,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    results=[],
+                    warnings=warnings_list,
+                    answers=direct_answers,
+                    infoboxes=infoboxes,
+                    cache_hit=any_cache_hit,
+                    include_raw_content=include_raw_content,
+                    include_images=include_images,
+                    include_favicon=include_favicon,
+                )
+
+            inc_raw = [include_text] if isinstance(include_text, str) else list(include_text or [])
+            exc_raw = [exclude_text] if isinstance(exclude_text, str) else list(exclude_text or [])
+            inc_phrases = [p.strip().lower() for p in inc_raw if isinstance(p, str) and p.strip()]
+            exc_phrases = [p.strip().lower() for p in exc_raw if isinstance(p, str) and p.strip()]
+
+            if start_dt or end_dt or exc_phrases:
+                pre_filtered: list[dict[str, Any]] = []
+                for item in candidate_items:
+                    p_str = self._coerce_pub_date(
+                        item.get("published_date")
+                        or item.get("published_at")
+                        or item.get("publishedDate")
+                        or item.get("pubdate")
+                    )
+                    if (start_dt or end_dt) and p_str:
+                        p_dt = parse_iso_datetime(p_str)
+                        if p_dt is not None and ((start_dt and p_dt < start_dt) or (end_dt and p_dt > end_dt)):
+                            continue
+                    if exc_phrases:
+                        snip_low = (
+                            f"{item.get('title') or ''}\n{item.get('content') or item.get('snippet') or ''}".lower()
+                        )
+                        if any(p in snip_low for p in exc_phrases):
+                            continue
+                    pre_filtered.append(item)
+                candidate_items = pre_filtered
+
+            # Cap results to requested count or budget limit
+            if parsed_count is None:
+                final_count = budget.max_candidate_results
+            else:
+                final_count = max(0, min(parsed_count, len(candidate_items)))
+
+            # Apply MMR diversity lightly when candidate pool exceeds final_count
+            if final_count > 0 and len(candidate_items) > final_count:
+                selected_candidates = apply_mmr_diversity(
+                    candidate_items[: max(final_count * 2, final_count + 4)],
+                    score_getter=lambda x: float(x.get("score") or 0.0),
+                    text_getter=lambda x: f"{x.get('title') or ''} {x.get('content') or x.get('snippet') or ''}",
+                    limit=final_count,
+                    lambda_param=0.84,
+                )
+            else:
+                selected_candidates = candidate_items[:final_count]
+
+            # 8. Speculative Scraping & SimHash Mirror Collapse
             if budget.max_pages > 0 and selected_candidates:
                 remaining_s = deadline_at - time.perf_counter()
                 if remaining_s > 0:

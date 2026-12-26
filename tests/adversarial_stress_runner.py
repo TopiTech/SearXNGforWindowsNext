@@ -280,7 +280,8 @@ def run_benchmark(output_path: str | None = None):
         t_start = time.perf_counter()
         try:
             res = QueryProcessor.parse_and_normalize(q)
-            assert len(res.original) <= 2000
+            if len(res.original) > 2000:
+                raise ValueError(f"Expected original length <= 2000, got {len(res.original)}")
         except Exception as ex:  # noqa: BLE001
             with errors_lock:
                 errors.append(str(ex))
@@ -302,7 +303,7 @@ def run_benchmark(output_path: str | None = None):
     p90_lat = latencies[int(len(latencies) * 0.90)]
     p95_lat = latencies[int(len(latencies) * 0.95)]
     p99_lat = latencies[int(len(latencies) * 0.99)]
-    qps = total_reqs / t_wall_total
+    qps = total_reqs / max(t_wall_total, 1e-9)
 
     results["concurrency_stress"] = {
         "total_requests": total_reqs,

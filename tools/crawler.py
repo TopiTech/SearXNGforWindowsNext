@@ -765,6 +765,9 @@ def find_similar(
     start_published_date: str | None = None,
     end_published_date: str | None = None,
     category: str = "",
+    include_raw_content: bool = False,
+    include_images: bool = False,
+    include_favicon: bool = False,
     timeout: float = 15.0,
     cache: Any = None,
 ) -> RetrievalResponse:
@@ -815,6 +818,9 @@ def find_similar(
             start_date=start_published_date,
             end_date=end_published_date,
             category=category,
+            include_raw_content=include_raw_content,
+            include_images=include_images,
+            include_favicon=include_favicon,
         )
 
     # Filter out the seed URL itself & re-rank by semantic similarity to seed document

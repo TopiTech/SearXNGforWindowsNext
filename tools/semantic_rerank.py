@@ -12,6 +12,7 @@ Combines:
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import importlib
 import json
@@ -22,6 +23,7 @@ import re
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
@@ -32,7 +34,7 @@ from cross_encoder_rerank import CrossEncoderConfig, CrossEncoderReranker
 from cross_encoder_rerank import config_from_env as cross_encoder_env_config
 from lexical_rerank import MultilingualTokenizer
 from rank_fusion import ScoreComponents
-from searxng_client import _is_link_local_or_metadata_host, _safe_urlopen
+from searxng_client import _is_link_local_or_metadata_host, _is_loopback_host, _origin_tuple, _safe_urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,18 @@ _WORD_OR_SUB_RE = re.compile(r"[\w+#.-]{2,}", re.UNICODE)
 
 def _strip_header_value(raw: str) -> str:
     return (raw or "").replace("\r", "").replace("\n", "").strip()
+
+
+def _attach_bearer_auth(headers: dict[str, str], url: str, api_key: str, label: str) -> None:
+    """Attach Authorization Bearer header only for HTTPS or loopback HTTP targets."""
+    clean_key = _strip_header_value(api_key)
+    if not clean_key:
+        return
+    origin = _origin_tuple(url)
+    if origin is not None and origin[0] == "http" and not _is_loopback_host(origin[1]):
+        logger.warning("Refusing to send %s API key over plaintext HTTP to non-loopback host.", label)
+        return
+    headers["Authorization"] = f"Bearer {clean_key}"
 
 
 def _env_truthy(name: str, default: bool = False) -> bool:
@@ -309,14 +323,16 @@ class SemanticReranker:
             return None
         body = json.dumps({"input": [t[:4000] for t in texts], "model": self.config.embed_model}).encode("utf-8")
         headers = {"Content-Type": "application/json"}
-        clean_key = _strip_header_value(self.config.embed_api_key)
-        if clean_key:
-            headers["Authorization"] = f"Bearer {clean_key}"
+        _attach_bearer_auth(headers, url, self.config.embed_api_key, "embeddings")
 
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
             with _safe_urlopen(req, timeout=self._effective_timeout(), allow_redirects=False) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            with contextlib.closing(exc):
+                logger.debug("HTTP embeddings request failed (HTTP %s).", exc.code)
+            return None
         except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError) as exc:
             logger.debug("HTTP embeddings request failed (%s).", type(exc).__name__)
             return None
@@ -376,14 +392,16 @@ class SemanticReranker:
         if self.config.rerank_model:
             payload["model"] = self.config.rerank_model
         headers = {"Content-Type": "application/json"}
-        clean_key = _strip_header_value(self.config.rerank_api_key)
-        if clean_key:
-            headers["Authorization"] = f"Bearer {clean_key}"
+        _attach_bearer_auth(headers, url, self.config.rerank_api_key, "rerank")
 
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         try:
             with _safe_urlopen(req, timeout=self._effective_timeout(), allow_redirects=False) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            with contextlib.closing(exc):
+                logger.debug("HTTP rerank request failed (HTTP %s).", exc.code)
+            return None
         except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError) as exc:
             logger.debug("HTTP rerank request failed (%s).", type(exc).__name__)
             return None

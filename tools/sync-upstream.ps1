@@ -362,6 +362,8 @@ try {
     Backup-SyncTarget -TargetPath $setupUpstreamPath -BackupName "config/setup.upstream.py"
     Backup-SyncTarget -TargetPath $readmeUpstreamPath -BackupName "config/README.upstream.rst"
     Backup-SyncTarget -TargetPath $versionPath -BackupName "UPSTREAM_VERSION.txt"
+    Backup-SyncTarget -TargetPath (Join-Path $repoRoot "python\.patches_backup") -BackupName "python/.patches_backup"
+    Backup-SyncTarget -TargetPath (Join-Path $repoRoot "python\.patches_cache.json") -BackupName "python/.patches_cache.json"
 
     $syncMutated = $true
     Sync-MirrorItem -Src $srcSearx -Dst $dstSearx

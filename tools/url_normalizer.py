@@ -328,9 +328,10 @@ class URLNormalizer:
 
         # Normalize path (preserve embedded URL scheme separators like web.archive.org/.../https://...)
         raw_path = parsed.path or "/"
-        path = re.sub(r"(?<!:)/{2,}", "/", raw_path)
+        path = cls.normalize_percent_encoding(raw_path)
+        path = re.sub(r"(?<!:)/{2,}", "/", path)
         path = cls._collapse_dot_segments(path)
-        path = cls.normalize_percent_encoding(path)
+        path = re.sub(r"(?<!:)/{2,}", "/", path)
 
         # Remove trailing slash unless it is root '/' or indicates a directory
         if len(path) > 1 and path.endswith("/"):

@@ -28,6 +28,10 @@ _SENSITIVE_QUERY_PARAM_RE = re.compile(
 _AUTH_HEADER_RE = re.compile(
     r"(?im)(\bauthorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token|apikey)\s+)([^\r\n\"',;}\]]+)"
 )
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)([^\s\"',;}\]]+)")
+_API_KEY_HEADER_RE = re.compile(
+    r"(?i)(\b(?:x-api-key|x-subscription-token|x-goog-api-key)[\"']?\s*[:=]\s*[\"']?)([^\r\n\"',;}\]]+)"
+)
 _WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>|]{2,}")
 _POSIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/\-])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
 
@@ -47,6 +51,8 @@ def sanitize_error_text(exc: BaseException | str) -> str:
     """
     text = str(exc)[:4096]
     text = _AUTH_HEADER_RE.sub(r"\1***", text)
+    text = _BEARER_TOKEN_RE.sub(r"\1***", text)
+    text = _API_KEY_HEADER_RE.sub(r"\1***", text)
     text = _CREDENTIAL_IN_URL_RE.sub(_redact_url_userinfo, text)
     text = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1***", text)
     text = _WINDOWS_PATH_RE.sub("<path>", text)

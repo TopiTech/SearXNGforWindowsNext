@@ -1826,6 +1826,8 @@ def _create_mcp_http_handler(
                         return
                     raw_chunks.append(chunk)
                     read_bytes += len(chunk)
+                with contextlib.suppress(OSError):
+                    self.connection.settimeout(read_timeout)
                 try:
                     raw_body = b"".join(raw_chunks).decode("utf-8", errors="strict") if length > 0 else ""
                 except UnicodeDecodeError:

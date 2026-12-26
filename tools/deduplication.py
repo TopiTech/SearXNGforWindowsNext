@@ -349,7 +349,7 @@ class ResultDeduplicator:
 
         def _index_cluster_snippet(idx: int, norm_snip_text: str) -> None:
             old_bgs = cluster_snip_bgs[idx]
-            new_bgs = (
+            new_bgs: set[str] = (
                 _bigrams(norm_snip_text[: min(300, fuzzy_cap)])
                 if len(norm_snip_text) >= self.config.min_snippet_length_for_fuzzy
                 else set()
@@ -371,7 +371,7 @@ class ResultDeduplicator:
             cluster_idx_map[id(c)] = idx
             if c.norm_title:
                 exact_title_index.setdefault(c.norm_title, []).append(c)
-            t_bgs = (
+            t_bgs: set[str] = (
                 _bigrams(c.norm_title[:fuzzy_cap])
                 if len(c.norm_title) >= self.config.min_title_length_for_fuzzy
                 else set()

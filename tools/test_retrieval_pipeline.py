@@ -2802,18 +2802,18 @@ class TestLayerBCFixes(unittest.TestCase):
         import retrieval_service
         from retrieval_cache import RetrievalCache
 
-        cache = RetrievalCache(db_path=":memory:", enabled=True)
-        calls: list[str] = []
+        with RetrievalCache(db_path=":memory:", enabled=True) as cache:
+            calls: list[str] = []
 
-        def _search(**kwargs: Any) -> dict[str, Any]:
-            calls.append(kwargs["query"])
-            return {"results": [{"url": "https://example.com/a", "title": "A", "content": "a"}]}
+            def _search(**kwargs: Any) -> dict[str, Any]:
+                calls.append(kwargs["query"])
+                return {"results": [{"url": "https://example.com/a", "title": "A", "content": "a"}]}
 
-        svc = RetrievalService(search_func=_search, cache=cache)
-        with patch.object(retrieval_service, "has_official_apis_configured", return_value=False):
-            svc._fetch_query_results_cached(query="asyncio", country="JP")
-            svc._fetch_query_results_cached(query="asyncio", country="US")
-        self.assertEqual(len(calls), 1)
+            svc = RetrievalService(search_func=_search, cache=cache)
+            with patch.object(retrieval_service, "has_official_apis_configured", return_value=False):
+                svc._fetch_query_results_cached(query="asyncio", country="JP")
+                svc._fetch_query_results_cached(query="asyncio", country="US")
+            self.assertEqual(len(calls), 1)
 
     def test_narrow_scrape_backend_is_bounded_by_wall_clock(self) -> None:
         def _slow_scrape(url: str) -> dict[str, Any]:
@@ -3212,6 +3212,72 @@ class TestLayerBCFixes(unittest.TestCase):
                 "<html><body>x</body></html>", fallback_url="https://example.com/"
             )
         self.assertEqual(meta["canonical_url"], "https://example.com/")
+
+    def test_unit2_audit_regressions(self) -> None:
+        import sqlite3
+
+        from retrieval_cache import RetrievalCache
+        from retrieval_models import sanitize_error_text
+        from url_normalizer import URLNormalizer
+
+        # 1) sanitize_error_text redacts standalone Bearer & API-key headers
+        raw_err = "Bearer secretTok123 x-api-key: keyABC x-subscription-token=subXYZ x-goog-api-key: gKey999"
+        redacted = sanitize_error_text(raw_err)
+        for secret in ("secretTok123", "keyABC", "subXYZ", "gKey999"):
+            self.assertNotIn(secret, redacted)
+
+        # 2) RFC 3986 percent-encoding decoded BEFORE dot-segment collapse
+        norm = URLNormalizer.normalize_url("https://example.com/a/%2e%2e/b")
+        self.assertEqual(norm, "https://example.com/b")
+
+        # 3) RetrievalCache._open_memory closes connection on setup failure and get_search rolls back on commit error
+        real_connect = sqlite3.connect
+        closed_flag: list[bool] = []
+
+        class _TrackedConn:
+            def __init__(self, real: sqlite3.Connection) -> None:
+                self._real = real
+
+            def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                if "PRAGMA user_version" in sql:
+                    raise sqlite3.OperationalError("boom")
+                return self._real.execute(sql, *args, **kwargs)
+
+            def executescript(self, script: str) -> Any:
+                return self._real.executescript(script)
+
+            def commit(self) -> None:
+                self._real.commit()
+
+            def close(self) -> None:
+                closed_flag.append(True)
+                self._real.close()
+
+        def _fake_connect(*args: Any, **kwargs: Any) -> Any:
+            return _TrackedConn(real_connect(*args, **kwargs))
+
+        with (
+            patch("retrieval_cache.sqlite3.connect", side_effect=_fake_connect),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            RetrievalCache(db_path=":memory:", enabled=True)
+        self.assertTrue(closed_flag)
+
+        # 4) Speculative scrape futures cancelled even if exception occurs before scrape stage
+        from concurrent.futures import Future
+
+        real_fut: Future[dict[str, Any]] = Future()
+        svc = RetrievalService(
+            search_func=lambda **_kw: {"results": [{"url": "https://example.com/a", "title": "A", "content": "a"}]},
+            scrape_func=lambda *_a, **_kw: {"content": "ok"},
+        )
+        with (
+            patch.object(svc, "_start_speculative_scrapes", return_value={"https://example.com/a": real_fut}),
+            patch.object(svc.deduplicator, "deduplicate", side_effect=RuntimeError("dedup boom")),
+            self.assertRaises(RuntimeError),
+        ):
+            svc.search("python asyncio", mode="balanced")
+        self.assertTrue(real_fut.cancelled())
 
 
 if __name__ == "__main__":

@@ -152,6 +152,9 @@ def _is_url_healthy(url: str, timeout: float = 1.0) -> bool:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=timeout) as resp:
             return resp.status == 200
+    except urllib.error.HTTPError as exc:
+        with contextlib.closing(exc):
+            return False
     except urllib.error.URLError, TimeoutError, OSError, ValueError:
         return False
 

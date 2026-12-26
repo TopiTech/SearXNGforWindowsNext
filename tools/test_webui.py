@@ -419,7 +419,14 @@ class TestWebUIColorContrast(unittest.TestCase):
         self.assertGreaterEqual(self._contrast_ratio(amber_hex, "#ffffff"), 4.5)
 
     def test_amber_contrast_ratio_against_white(self) -> None:
-        amber_new = "#b45309"
+        html = webui_next.AI_WORKSPACE_HTML
+        light_theme_match = re.search(r'\[data-theme=["\']light["\']\]\s*\{(.*?)\}', html, re.DOTALL)
+        self.assertIsNotNone(light_theme_match, "Light theme CSS block not found")
+        assert light_theme_match is not None
+        amber_match = re.search(r"--amber:\s*(#[0-9a-fA-F]{6});", light_theme_match.group(1))
+        self.assertIsNotNone(amber_match, "--amber variable not defined in light theme")
+        assert amber_match is not None
+        amber_new = amber_match.group(1).lower()
         amber_old = "#d97706"
         white = "#ffffff"
 
@@ -3545,6 +3552,8 @@ class TestComprehensiveReviewWebUIRegressions(unittest.TestCase):
         assert err is not None
         self.assertEqual(err[0], 403)
 
+        import contextlib
+
         http_err = urllib.error.HTTPError(
             "http://127.0.0.1:8888/tavily/search",
             400,
@@ -3552,7 +3561,7 @@ class TestComprehensiveReviewWebUIRegressions(unittest.TestCase):
             email.message.Message(),
             io.BytesIO(b'{"error":"Invalid query syntax"}'),
         )
-        with patch("searxng_client._safe_urlopen", side_effect=http_err):
+        with contextlib.closing(http_err), patch("searxng_client._safe_urlopen", side_effect=http_err):
             out = searxng_client._post_local_json("/tavily/search", {"query": ""})
         self.assertIn("Invalid query syntax", out["error"])
 
@@ -4706,6 +4715,48 @@ class TestLayer6And7Fixes(unittest.TestCase):
             res = webui_next._scrape_url_direct(fake_webapp, "https://example.com/", max_length=2000)
         self.assertIsNone(res.get("error"), res)
         self.assertIn("Hello deflate body content.", res.get("content", ""))
+
+    def test_unit4_audit_regressions(self) -> None:
+        # 1) POST /autocompleter rejects cross-site requests via sxng_state_change_guard
+        app = Flask(__name__)
+        webui_next.register_next_webui(app, None)
+        client = app.test_client()
+        resp = client.post(
+            "/autocompleter",
+            data={"q": "python"},
+            headers={"Host": "127.0.0.1:8888", "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(resp.status_code, 403)
+
+        # 2) _set_cookie_bounded deletes stale cookie when present, skips emitting when absent
+        from unittest import mock
+
+        cookie_opts = {"max_age": 100, "path": "/", "samesite": "Lax", "httponly": True}
+        oversized = "x" * (webui_next._MAX_COOKIE_VALUE_BYTES + 10)
+        fake_resp_stale = mock.MagicMock()
+        with app.test_request_context("/api/settings/engines", headers={"Cookie": "disabled_engines=google"}):
+            webui_next._set_cookie_bounded(fake_resp_stale, "disabled_engines", oversized, cookie_opts)
+        fake_resp_stale.delete_cookie.assert_called_once_with(
+            "disabled_engines", path="/", samesite="Lax", httponly=True
+        )
+        fake_resp_stale.set_cookie.assert_not_called()
+
+        fake_resp_clean = mock.MagicMock()
+        webui_next._set_cookie_bounded(fake_resp_clean, "disabled_engines", oversized, cookie_opts)
+        fake_resp_clean.delete_cookie.assert_not_called()
+        fake_resp_clean.set_cookie.assert_not_called()
+
+        # 3) _parse_csv_param_list deduplicates preserving order
+        self.assertEqual(webui_next._parse_csv_param_list(["images,it", "images", "news,it"]), "images,it,news")
+
+        # 4) SIMPLE_EMBED_JS avoids inline style="color:#ef4444;" (CSP clean)
+        self.assertNotIn('style="color:#ef4444;"', webui_next.SIMPLE_EMBED_JS)
+        self.assertIn(".sxng-ai-error", webui_next.SIMPLE_EMBED_CSS)
+
+        # 5) app.js cancelInlineRequests matches .classic-card and runClassicSearch avoids duplicate category param
+        app_js = (Path(__file__).resolve().parent / "webui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("drawer.closest('.result-card, .classic-card')", app_js)
+        self.assertNotIn("category: cat,", app_js)
 
 
 if __name__ == "__main__":

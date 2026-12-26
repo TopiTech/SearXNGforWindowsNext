@@ -5,17 +5,21 @@ param(
     [switch]$RequireLint
 )
 
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+} catch [System.IO.IOException] {
+}
 $OutputEncoding = [System.Text.UTF8Encoding]::new()
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
 $ErrorActionPreference = "Stop"
 
 # Determine workspace root directory
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 Push-Location $repoRoot
 
 $serverProcess = $null
+$tempCacheDb = $null
 $testExitCode = 0
 $savedEnv = @{}
 foreach ($envName in @(
@@ -96,8 +100,12 @@ try {
     Write-Host "[3/6] Securing instance secret key..." -ForegroundColor Green
     if ($NoMutate) {
         if (-not $env:SEARXNG_SECRET) {
-            if (Test-Path "config\secret.key") {
-                $env:SEARXNG_SECRET = (Get-Content "config\secret.key" -Raw).Trim()
+            $rawKey = $null
+            if (Test-Path -LiteralPath "config\secret.key") {
+                $rawKey = Get-Content -LiteralPath "config\secret.key" -Raw -ErrorAction SilentlyContinue
+            }
+            if (-not [string]::IsNullOrWhiteSpace($rawKey)) {
+                $env:SEARXNG_SECRET = $rawKey.Trim()
             } else {
                 $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
                 try {
@@ -334,9 +342,9 @@ finally {
     if (-not $Offline) {
         Stop-PortListeners -Port 8888
     }
-    if ($NoMutate -and $env:SEARXNG_CACHE_DB) {
+    if ($NoMutate -and -not [string]::IsNullOrWhiteSpace($tempCacheDb)) {
         foreach ($suffix in @("", "-wal", "-shm", "-journal")) {
-            $candidateDb = "$($env:SEARXNG_CACHE_DB)$suffix"
+            $candidateDb = "$tempCacheDb$suffix"
             if (Test-Path -LiteralPath $candidateDb) {
                 Remove-Item -LiteralPath $candidateDb -Force -ErrorAction SilentlyContinue
             }

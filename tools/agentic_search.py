@@ -871,7 +871,7 @@ def _coerce_scrape_result(raw: Any) -> dict[str, Any]:
         # Preserve the machine-readable error_code (e.g. "blocked") so callers
         # do not have to re-derive the failure class from localized message text.
         return {
-            "error": str(raw_error),
+            "error": sanitize_error_text(raw_error),
             "content": "",
             "is_truncated": False,
             "original_length": 0,
@@ -997,7 +997,8 @@ class SpeculativeFetcher:
         for item, outcome in completed:
             item.is_scraped = bool(outcome.get("is_scraped", False))
             item.full_content = str(outcome.get("full_content") or "")
-            item.scrape_error = str(outcome.get("scrape_error") or "")
+            raw_err = outcome.get("scrape_error")
+            item.scrape_error = sanitize_error_text(raw_err) if raw_err else ""
         for item, exc in errors:
             item.is_scraped = False
             item.scrape_error = sanitize_error_text(exc)
@@ -1643,10 +1644,11 @@ def execute_unified_search(
     if final_inc or final_exc:
         filter_ops: list[str] = []
         if len(final_inc) + len(final_exc) <= 4:
-            for d in final_inc:
-                op = f"site:{d}"
-                if op.lower() not in dispatch_query.lower():
-                    filter_ops.append(op)
+            inc_missing = [d for d in final_inc if f"site:{d}".lower() not in dispatch_query.lower()]
+            if len(inc_missing) == 1:
+                filter_ops.append(f"site:{inc_missing[0]}")
+            elif len(inc_missing) >= 2:
+                filter_ops.append("(" + " OR ".join(f"site:{d}" for d in inc_missing) + ")")
             for d in final_exc:
                 op = f"-site:{d}"
                 if op.lower() not in dispatch_query.lower():
@@ -1677,7 +1679,7 @@ def execute_unified_search(
         search_res = {"error": "検索バックエンドが不正なレスポンスを返しました。"}
 
     if search_res.get("error"):
-        err_text = str(search_res["error"])
+        err_text = sanitize_error_text(search_res["error"])
         return {
             "mode": norm_mode,
             "search_depth": norm_depth,

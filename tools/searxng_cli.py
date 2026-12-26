@@ -469,6 +469,8 @@ def cmd_search(args: argparse.Namespace) -> int:
             ret_mode = mode
         elif depth == "fast":
             ret_mode = "fast"
+        elif depth in ("advanced", "code"):
+            ret_mode = "deep"
         else:
             ret_mode = "balanced"
         res = searxng_client.retrieval_search(

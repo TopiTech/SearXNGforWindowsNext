@@ -323,7 +323,12 @@ class _LinearMarkdownHTMLParser(HTMLParser):
                     self._code_lang = lang_m.group(1).lower()
                     self._out[self._pre_open_idx] = f"\n\n```{self._code_lang}\n"
             elif self._pre_depth == 0:
-                self._out.append("`")
+                if self._link_href is not None:
+                    self._link_text.append("`")
+                elif self._in_cell:
+                    self._cell_buf.append("`")
+                else:
+                    self._out.append("`")
         elif tag_l in ("p", "div", "section", "article"):
             if self._pre_depth == 0:
                 self._out.append("\n\n")
@@ -376,7 +381,12 @@ class _LinearMarkdownHTMLParser(HTMLParser):
                     self._out.append("\n```\n\n")
         elif tag_l == "code":
             if self._pre_depth == 0 and self._in_code:
-                self._out.append("`")
+                if self._link_href is not None:
+                    self._link_text.append("`")
+                elif self._in_cell:
+                    self._cell_buf.append("`")
+                else:
+                    self._out.append("`")
             self._in_code = False
         elif tag_l in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
             self._flush_link()

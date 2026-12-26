@@ -181,20 +181,23 @@ class TestSearXNGClient(unittest.TestCase):
         self.assertTrue(res["is_truncated"])
         self.assertEqual(res["original_length"], 5000)
 
+    @patch("url_normalizer.is_safe_retrieval_url", return_value=True)
     @patch("searxng_client._safe_urlopen")
-    def test_scrape_mocked_ssrf_block(self, mock_urlopen: MagicMock) -> None:
+    def test_scrape_mocked_ssrf_block(self, mock_urlopen: MagicMock, _mock_safe: MagicMock) -> None:
+        import contextlib
         import urllib.error
 
         err = urllib.error.HTTPError(
-            "http://127.0.0.1:8888/scrape?url=http://127.0.0.1",
+            "http://127.0.0.1:8888/scrape?url=https://example.com",
             400,
             "Bad Request",
             hdrs=email.message.Message(),
             fp=io.BytesIO(b"Blocked"),
         )
-        mock_urlopen.side_effect = err
-
-        res = searxng_client.scrape("http://127.0.0.1")
+        with contextlib.closing(err):
+            mock_urlopen.side_effect = err
+            res = searxng_client.scrape("https://example.com")
+        mock_urlopen.assert_called_once()
         self.assertIn("error", res)
         self.assertIn("SSRF対策", res["error"])
 
@@ -1447,20 +1450,19 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         bad_search = searxng_client.search("python", base_url="ftp://bad.local:8888")
         self.assertIn("error", bad_search)
 
+        import contextlib
         import email.message
         import io
         import urllib.error
 
-        with patch(
-            "searxng_client._safe_urlopen",
-            side_effect=urllib.error.HTTPError(
-                "http://127.0.0.1:8888/healthz",
-                500,
-                "Err",
-                email.message.Message(),
-                io.BytesIO(b"fail"),
-            ),
-        ) as mock_open:
+        http_500 = urllib.error.HTTPError(
+            "http://127.0.0.1:8888/healthz",
+            500,
+            "Err",
+            email.message.Message(),
+            io.BytesIO(b"fail"),
+        )
+        with contextlib.closing(http_500), patch("searxng_client._safe_urlopen", side_effect=http_500) as mock_open:
             ok, msg = searxng_client.check_health("http://127.0.0.1:8888")
             self.assertFalse(ok)
             self.assertIn("500", msg)
@@ -1902,6 +1904,7 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         self.assertIn("[Example Source](https://example.org)", md_text)
 
     def test_search_retries_on_429_and_preserves_unresponsive_engines(self) -> None:
+        import contextlib
         import email.message
         import io
         import urllib.error
@@ -1934,6 +1937,7 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
                 return ok_body
 
         with (
+            contextlib.closing(err_429),
             patch("searxng_client._safe_urlopen", side_effect=[err_429, _FakeResp()]) as mock_open,
             patch("searxng_client.time.sleep"),
         ):
@@ -2737,6 +2741,63 @@ class TestLayer5SecurityAndCorrectnessRegressions(unittest.TestCase):
             self.assertIn(kw, ws_desc.lower())
         for kw in ("read contents", "fetch page"):
             self.assertIn(kw, we_desc.lower())
+
+    def test_unit2_unit3_audit_regressions(self) -> None:
+        import ipaddress
+        import urllib.request
+
+        # 1) CGNAT & Alibaba IMDS 100.100.100.200 blocked in SSRF helpers
+        self.assertTrue(searxng_client._is_ip_link_local_or_metadata(ipaddress.IPv4Address("100.100.100.200")))
+        self.assertTrue(searxng_client._is_ip_link_local_or_metadata(ipaddress.IPv6Address("::ffff:100.100.100.200")))
+        self.assertTrue(searxng_client._is_ip_non_public(ipaddress.IPv4Address("100.64.0.1")))
+        self.assertTrue(searxng_client._is_ip_non_public(ipaddress.IPv4Address("100.100.100.200")))
+
+        # 2) SafeRedirectHandler rejects redirect targets with embedded userinfo
+        handler = searxng_client.SafeRedirectHandler(allow_redirects=True)
+        orig_req = urllib.request.Request("https://example.com/start")
+        self.assertIsNone(handler.redirect_request(orig_req, None, 302, "Found", {}, "https://user:pass@example.org/x"))
+        self.assertIsNone(handler.redirect_request(orig_req, None, 302, "Found", {}, "https://@example.org/x"))
+
+        # 3) sanitize_error_text redacts API-key headers
+        redacted = searxng_client.sanitize_error_text("x-api-key: sec123 x-goog-api-key=gsec456")
+        self.assertNotIn("sec123", redacted)
+        self.assertNotIn("gsec456", redacted)
+
+        # 4) CLI --ai with default mode=auto maps --depth advanced/code to mode=deep
+        for d in ("advanced", "code"):
+            with patch("searxng_client.retrieval_search", return_value={"results": []}) as mock_rs:
+                code = searxng_cli.main(["search", "python", "--ai", "--depth", d, "--json"])
+            self.assertEqual(code, 0)
+            self.assertEqual(mock_rs.call_args.kwargs.get("mode"), "deep")
+
+        # 5) MCP HTTP do_POST restores socket timeout after body read loop
+        import io as _io
+
+        sock_timeouts: list[float | None] = []
+
+        class _FakeConn:
+            def settimeout(self, t: float | None) -> None:
+                sock_timeouts.append(t)
+
+        body = b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
+        handler_cls = mcp_server._create_mcp_http_handler(use_consolidated=True)
+        fake_handler = object.__new__(handler_cls)
+        fake_handler.path = "/mcp"
+        fake_handler.headers = {
+            "Host": "127.0.0.1:8889",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+        }
+        fake_handler.connection = _FakeConn()
+        fake_handler.client_address = ("127.0.0.1", 54321)
+        fake_handler.rfile = _io.BytesIO(body)
+        fake_handler.wfile = _io.BytesIO()
+        fake_handler.send_response = lambda *_a, **_kw: None
+        fake_handler.send_header = lambda *_a, **_kw: None
+        fake_handler.end_headers = lambda *_a, **_kw: None
+        fake_handler.do_POST()
+        self.assertGreaterEqual(len(sock_timeouts), 2)
+        self.assertEqual(sock_timeouts[-1], fake_handler.timeout)
 
 
 if __name__ == "__main__":

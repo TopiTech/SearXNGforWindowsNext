@@ -3939,22 +3939,19 @@ def patch_raise_for_httperror(content, path):
 
 # --- Patch 12: settings.yml / settings_defaults.py (reduce suspended_times) ---
 def patch_settings_yml(content, path):
-    targets = (
-        "SearxEngineCaptcha: 900",
-        "SearxEngineAccessDenied: 900",
-        "SearxEngineTooManyRequests: 600",
-        "cf_SearxEngineCaptcha: 3600",
-        "cf_SearxEngineAccessDenied: 1800",
-        "recaptcha_SearxEngineCaptcha: 3600",
+    rules = (
+        ("SearxEngineCaptcha", "900"),
+        ("SearxEngineAccessDenied", "900"),
+        ("SearxEngineTooManyRequests", "600"),
+        ("cf_SearxEngineCaptcha", "3600"),
+        ("cf_SearxEngineAccessDenied", "1800"),
+        ("recaptcha_SearxEngineCaptcha", "3600"),
     )
-    if all(target in content for target in targets):
+    if all(re.search(rf"(?m)^[ \t]*{re.escape(key)}:\s*{val}\b", content) for key, val in rules):
         return "ALREADY_APPLIED"
-    patched = re.sub(r"SearxEngineCaptcha:\s*\d+", "SearxEngineCaptcha: 900", content)
-    patched = re.sub(r"SearxEngineAccessDenied:\s*\d+", "SearxEngineAccessDenied: 900", patched)
-    patched = re.sub(r"SearxEngineTooManyRequests:\s*\d+", "SearxEngineTooManyRequests: 600", patched)
-    patched = re.sub(r"cf_SearxEngineCaptcha:\s*\d+", "cf_SearxEngineCaptcha: 3600", patched)
-    patched = re.sub(r"cf_SearxEngineAccessDenied:\s*\d+", "cf_SearxEngineAccessDenied: 1800", patched)
-    patched = re.sub(r"recaptcha_SearxEngineCaptcha:\s*\d+", "recaptcha_SearxEngineCaptcha: 3600", patched)
+    patched = content
+    for key, val in rules:
+        patched = re.sub(rf"(?m)^([ \t]*){re.escape(key)}:\s*\d+", rf"\g<1>{key}: {val}", patched)
     if patched == content:
         return "ALREADY_APPLIED"
     return patched
@@ -3969,7 +3966,7 @@ def patch_config_settings_yml_json_lite_format(content, path):
         if re.match(r"^search[ \t]*:(?:[ \t]*(?:#[^\r\n]*)?)?$", line):
             in_search = True
             continue
-        if in_search and re.match(r"^\S", line):
+        if in_search and re.match(r"^(?!#)\S", line):
             in_search = False
         if not in_search:
             continue
@@ -5252,6 +5249,7 @@ def patch_network_resilience(content: str, path: str) -> str:
             "            _retired = getattr(self, '_retired_clients', None)\n"
             "            if _retired is None:\n"
             "                _retired = []\n"
+            "                self._retired_clients = _retired\n"
             "            _to_close_now = []\n"
             "            while _retired and (_retired[0][0] <= _evict_now or len(_retired) > _MAX_CACHED_CLIENTS):\n"
             "                _to_close_now.append(_retired.pop(0)[1])\n"
@@ -5265,6 +5263,7 @@ def patch_network_resilience(content: str, path: str) -> str:
             "            while len(_retired) > _MAX_CACHED_CLIENTS:\n"
             "                _to_close_now.append(_retired.pop(0)[1])\n"
             "            self._clients[key] = client\n"
+            "            _cl = client\n"
             "            for _rcl in _to_close_now:\n"
             "                try:\n"
             "                    if not getattr(_rcl, 'is_closed', False):\n"
@@ -5274,6 +5273,7 @@ def patch_network_resilience(content: str, path: str) -> str:
             "        else:\n"
             "            _hit_cl = self._clients.pop(key)\n"
             "            self._clients[key] = _hit_cl\n"
+            "            _cl = _hit_cl\n"
             "            _evict_now = _sxng_net_time.monotonic()\n"
             "            _retired = getattr(self, '_retired_clients', None)\n"
             "            if _retired:\n"
@@ -5286,7 +5286,6 @@ def patch_network_resilience(content: str, path: str) -> str:
             "                            await _rcl.aclose()\n"
             "                    except Exception:\n"
             "                        pass\n"
-            "        _cl = self._clients[key]\n"
         )
         if (
             "_MAX_CACHED_CLIENTS" in out
@@ -5294,6 +5293,34 @@ def patch_network_resilience(content: str, path: str) -> str:
             and _old_evict_block in out
         ):
             out = out.replace(_old_evict_block, _new_evict_block, 1)
+        elif "self._retired_clients = _retired" not in out:
+            out = out.replace(
+                "            if _retired is None:\n                _retired = []\n            _to_close_now = []\n",
+                "            if _retired is None:\n"
+                "                _retired = []\n"
+                "                self._retired_clients = _retired\n"
+                "            _to_close_now = []\n",
+                1,
+            )
+            out = out.replace(
+                "            self._clients[key] = client\n            for _rcl in _to_close_now:\n",
+                "            self._clients[key] = client\n"
+                "            _cl = client\n"
+                "            for _rcl in _to_close_now:\n",
+                1,
+            )
+            out = out.replace(
+                "            self._clients[key] = _hit_cl\n            _evict_now = _sxng_net_time.monotonic()\n",
+                "            self._clients[key] = _hit_cl\n"
+                "            _cl = _hit_cl\n"
+                "            _evict_now = _sxng_net_time.monotonic()\n",
+                1,
+            )
+            out = out.replace(
+                "        _cl = self._clients[key]\n",
+                "",
+                1,
+            )
 
         _old_aclose = "        await asyncio.gather(*[close_client(client) for client in self._clients.values()], return_exceptions=False)\n"
         _new_aclose = (

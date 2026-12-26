@@ -15,7 +15,10 @@ param(
     [switch]$ForceUntrackedCheck
 )
 
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+} catch [System.IO.IOException] {
+}
 $OutputEncoding = [System.Text.UTF8Encoding]::new()
 $ErrorActionPreference = "Continue"
 

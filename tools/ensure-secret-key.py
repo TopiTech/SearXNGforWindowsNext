@@ -219,6 +219,7 @@ def _is_allowed_principal(found_principal: str, allowed_principal: str) -> bool:
 
 def _extract_other_icacls_principals(stdout: str, path: str, allowed_principal: str) -> list[str]:
     """Parse ``icacls <path> /l`` output and return non-allowed ACE principals."""
+    path = os.path.normpath(path)
     path_cf = path.casefold()
     others: list[str] = []
     seen: set[str] = set()
@@ -282,6 +283,7 @@ def set_file_permissions(path: str) -> bool:
         return False
 
     if sys.platform == "win32":
+        path = os.path.normpath(path)
         principal = _resolve_windows_principal()
         if not principal:
             print(f"[ERROR] Could not determine current user for icacls on {path}", file=sys.stderr)

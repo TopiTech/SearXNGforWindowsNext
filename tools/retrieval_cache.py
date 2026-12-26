@@ -297,6 +297,10 @@ class RetrievalCache:
     def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
         self.close()
 
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
+
     def _log_db_error(self, op: str, exc: object, *, level: int = logging.WARNING) -> None:
         """Emit a rate-limited log entry for SQLite/corrupt-row issues."""
         now_m = time.monotonic()
@@ -412,11 +416,16 @@ class RetrievalCache:
 
         def _open_memory() -> sqlite3.Connection:
             mem_conn = sqlite3.connect(":memory:", check_same_thread=False, timeout=5.0)
-            _apply_pragmas(mem_conn, file_backed=False)
-            mem_conn.executescript(schema)
-            mem_conn.execute(f"PRAGMA user_version = {_CACHE_SCHEMA_VERSION}")
-            mem_conn.commit()
-            return mem_conn
+            try:
+                _apply_pragmas(mem_conn, file_backed=False)
+                mem_conn.executescript(schema)
+                mem_conn.execute(f"PRAGMA user_version = {_CACHE_SCHEMA_VERSION}")
+                mem_conn.commit()
+                return mem_conn
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    mem_conn.close()
+                raise
 
         def _quarantine_file(path: str) -> None:
             suffix = f"{int(time.time() * 1000)}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
@@ -607,6 +616,8 @@ class RetrievalCache:
                     self._conn.execute("DELETE FROM search_cache WHERE cache_key = ?", (cache_key,))
                     self._conn.commit()
                 except sqlite3.Error as del_exc:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.rollback()
                     self._log_db_error("get_search.delete_corrupt_json", del_exc)
                 self._pending_search_touch.pop(cache_key, None)
                 self._bump("_misses_search")
@@ -618,6 +629,8 @@ class RetrievalCache:
                     self._conn.execute("DELETE FROM search_cache WHERE cache_key = ?", (cache_key,))
                     self._conn.commit()
                 except sqlite3.Error as del_exc:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.rollback()
                     self._log_db_error("get_search.delete_non_dict", del_exc)
                 self._pending_search_touch.pop(cache_key, None)
                 self._bump("_misses_search")
@@ -631,6 +644,8 @@ class RetrievalCache:
                         self._flush_pending_touches("search_cache")
                         self._conn.commit()
                     except sqlite3.Error as fl_exc:
+                        with contextlib.suppress(sqlite3.Error):
+                            self._conn.rollback()
                         self._log_db_error("get_search.flush_touches", fl_exc, level=logging.DEBUG)
             data["_cache_hit"] = True
             if is_stale:
@@ -755,6 +770,8 @@ class RetrievalCache:
                     self._conn.execute("DELETE FROM page_cache WHERE url_key = ?", (url_key,))
                     self._conn.commit()
                 except sqlite3.Error as del_exc:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.rollback()
                     self._log_db_error("get_page.delete_corrupt", del_exc)
                 self._pending_page_touch.pop(url_key, None)
                 self._bump("_misses_page")
@@ -786,6 +803,8 @@ class RetrievalCache:
                         self._flush_pending_touches("page_cache")
                         self._conn.commit()
                     except sqlite3.Error as fl_exc:
+                        with contextlib.suppress(sqlite3.Error):
+                            self._conn.rollback()
                         self._log_db_error("get_page.flush_touches", fl_exc, level=logging.DEBUG)
             self._bump("_hits_page")
 
@@ -1016,6 +1035,8 @@ class RetrievalCache:
                     self._conn.executemany("DELETE FROM engine_stats WHERE engine = ?", [(e,) for e in corrupt_engines])
                     self._conn.commit()
                 except sqlite3.Error as del_exc:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.rollback()
                     self._log_db_error("get_engine_weights.delete_corrupt", del_exc)
             return weights
 

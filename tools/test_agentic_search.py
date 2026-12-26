@@ -1399,6 +1399,34 @@ class TestComprehensiveReviewAgenticRegressions(unittest.TestCase):
         )
         self.assertEqual(out_ib["infoboxes"], [])
 
+    def test_unit3_multidomain_site_or_and_error_sanitization(self) -> None:
+        captured_queries: list[str] = []
+
+        def _search(**kw: Any) -> dict[str, Any]:
+            captured_queries.append(str(kw.get("query") or ""))
+            return {"results": [{"url": "https://docs.python.org/3/", "title": "Docs", "content": "asyncio"}]}
+
+        agentic_search.execute_unified_search(
+            query="asyncio",
+            search_func=_search,
+            scrape_func=lambda *_a, **_k: {},
+            include_domains=["docs.python.org", "github.com"],
+            mode="fast",
+        )
+        self.assertTrue(captured_queries)
+        self.assertIn("(site:docs.python.org OR site:github.com)", captured_queries[0])
+
+        err_out = agentic_search.execute_unified_search(
+            query="asyncio",
+            search_func=lambda **_kw: {"error": "Bearer superSecretToken123 failed"},
+            scrape_func=lambda *_a, **_k: {},
+            mode="fast",
+        )
+        self.assertNotIn("superSecretToken123", err_out["error"])
+
+        sc_out = agentic_search._coerce_scrape_result({"error": "x-api-key: myApiKey999 denied"})
+        self.assertNotIn("myApiKey999", sc_out["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

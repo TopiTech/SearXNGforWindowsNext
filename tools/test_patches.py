@@ -6271,6 +6271,73 @@ class TestLayer2AndF101Regressions(unittest.TestCase):
         json.loads(out_buf.getvalue())
         self.assertIn("ERROR: Report output must reside", err_buf.getvalue())
 
+    def test_unit1_audit_regressions(self):
+        """Verify Unit 1 audit fixes: network get_client race, YAML comments/anchoring, icacls normpath."""
+        # 1) patch_settings_yml anchors keys and does not clobber custom prefixed keys
+        yml_in = (
+            "suspended_times:\n"
+            "  SearxEngineCaptcha: 86400\n"
+            "  SearxEngineAccessDenied: 86400\n"
+            "  SearxEngineTooManyRequests: 3600\n"
+            "  cf_SearxEngineCaptcha: 1296000\n"
+            "  cf_SearxEngineAccessDenied: 86400\n"
+            "  recaptcha_SearxEngineCaptcha: 604800\n"
+            "  custom_SearxEngineCaptcha: 4321\n"
+        )
+        yml_out = apply_patches.patch_settings_yml(yml_in, "settings.yml")
+        self.assertIn("  SearxEngineCaptcha: 900\n", yml_out)
+        self.assertIn("  cf_SearxEngineCaptcha: 3600\n", yml_out)
+        self.assertIn("  custom_SearxEngineCaptcha: 4321\n", yml_out)
+        self.assertEqual(apply_patches.patch_settings_yml(yml_out, "settings.yml"), "ALREADY_APPLIED")
+
+        # 2) patch_config_settings_yml_json_lite_format does not exit search: on col-0 comments
+        cfg_yml = "search:\n# column-zero comment\n  formats:\n    - html\n"
+        cfg_out = apply_patches.patch_config_settings_yml_json_lite_format(cfg_yml, "settings.yml")
+        self.assertIn("- json_lite", cfg_out)
+        self.assertEqual(
+            apply_patches.patch_config_settings_yml_json_lite_format(cfg_out, "settings.yml"), "ALREADY_APPLIED"
+        )
+
+        # 3) _extract_other_icacls_principals normalizes forward-slash Windows paths
+        fwd_path = "C:/repo/config/secret.key"
+        icacls_out = (
+            "C:\\repo\\config\\secret.key BUILTIN\\Users:(RX)\nC:\\repo\\config\\secret.key DOMAIN\\Alice:(R,W,D)\n"
+        )
+        others = ensure_secret_key._extract_other_icacls_principals(icacls_out, fwd_path, "DOMAIN\\Alice")
+        self.assertEqual(others, ["BUILTIN\\Users"])
+
+        # 4) patched Network.get_client persists _retired_clients and avoids KeyError on eviction during aclose()
+        net_path = os.path.join(
+            apply_patches.REPO_ROOT, "python", "Lib", "site-packages", "searx", "network", "network.py"
+        )
+        with open(net_path, encoding="utf-8") as fh:
+            net_src = fh.read()
+        self.assertIn("self._retired_clients = _retired", net_src)
+        self.assertNotIn("        _cl = self._clients[key]\n", net_src)
+        self.assertIn("            _cl = client\n", net_src)
+        self.assertIn("            _cl = _hit_cl\n", net_src)
+        self.assertEqual(apply_patches.patch_network_resilience(net_src, "network.py"), "ALREADY_APPLIED")
+
+        # Verify patch upgrades legacy v5 snippet missing _retired_clients persistence and local _cl binding
+        legacy_v5 = (
+            net_src.replace("                self._retired_clients = _retired\n", "")
+            .replace("            _cl = client\n", "")
+            .replace("            _cl = _hit_cl\n", "")
+            .replace(
+                "                    except Exception:\n                        pass\n        try:\n",
+                "                    except Exception:\n                        pass\n        _cl = self._clients[key]\n        try:\n",
+                1,
+            )
+        )
+        self.assertNotEqual(legacy_v5, net_src)
+        upgraded_v5 = apply_patches.patch_network_resilience(legacy_v5, "network.py")
+        self.assertNotEqual(upgraded_v5, "ALREADY_APPLIED")
+        self.assertIn("self._retired_clients = _retired", upgraded_v5)
+        self.assertIn("            _cl = client\n", upgraded_v5)
+        self.assertIn("            _cl = _hit_cl\n", upgraded_v5)
+        self.assertNotIn("        _cl = self._clients[key]\n", upgraded_v5)
+        self.assertEqual(apply_patches.patch_network_resilience(upgraded_v5, "network.py"), "ALREADY_APPLIED")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

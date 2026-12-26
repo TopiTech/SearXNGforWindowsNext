@@ -615,6 +615,15 @@ def _live_compare(
             report["local"].append(
                 {"id": q_entry["id"], "latency_ms": loc_ms, "count": len(loc_data.get("results") or [])}
             )
+        except urllib.error.HTTPError as exc:
+            with contextlib.closing(exc):
+                report["errors"].append(
+                    {
+                        "target": "local",
+                        "id": q_entry["id"],
+                        "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}",
+                    }
+                )
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
             report["errors"].append(
                 {"target": "local", "id": q_entry["id"], "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}"}
@@ -630,6 +639,15 @@ def _live_compare(
                 report["tavily"].append(
                     {"id": q_entry["id"], "latency_ms": tav_ms, "count": len(tav_data.get("results") or [])}
                 )
+            except urllib.error.HTTPError as exc:
+                with contextlib.closing(exc):
+                    report["errors"].append(
+                        {
+                            "target": "tavily",
+                            "id": q_entry["id"],
+                            "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}",
+                        }
+                    )
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
                 report["errors"].append(
                     {
@@ -649,6 +667,15 @@ def _live_compare(
                 report["exa"].append(
                     {"id": q_entry["id"], "latency_ms": exa_ms, "count": len(exa_data.get("results") or [])}
                 )
+            except urllib.error.HTTPError as exc:
+                with contextlib.closing(exc):
+                    report["errors"].append(
+                        {
+                            "target": "exa",
+                            "id": q_entry["id"],
+                            "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}",
+                        }
+                    )
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
                 report["errors"].append(
                     {"target": "exa", "id": q_entry["id"], "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}"}
@@ -1032,12 +1059,27 @@ def main() -> int:
                         ("recall_at_10", 0.02),
                         ("answerability", 0.02),
                     ):
+                        if metric_key not in mode_entry or metric_key not in summary_data[m]:
+                            print(
+                                f"BASELINE ERROR: missing metric {m}.{metric_key} in {args.baseline} or current summary",
+                                file=sys.stderr,
+                            )
+                            exit_code = 1
+                            continue
                         try:
-                            base_val = float(mode_entry.get(metric_key, 0.0))
-                            curr_val = float(summary_data[m].get(metric_key, 0.0))
+                            base_val = float(mode_entry[metric_key])
+                            curr_val = float(summary_data[m][metric_key])
                         except (TypeError, ValueError) as exc:
                             print(
                                 f"BASELINE ERROR: invalid metric {m}.{metric_key} in {args.baseline}: {exc}",
+                                file=sys.stderr,
+                            )
+                            exit_code = 1
+                            continue
+                        if not (math.isfinite(base_val) and math.isfinite(curr_val)):
+                            print(
+                                f"BASELINE ERROR: non-finite metric {m}.{metric_key} "
+                                f"(baseline={base_val}, current={curr_val})",
                                 file=sys.stderr,
                             )
                             exit_code = 1

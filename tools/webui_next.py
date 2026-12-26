@@ -278,14 +278,16 @@ def _parse_optional_int(val: Any, minimum: int, maximum: int) -> int | None:
 
 
 def _parse_csv_param_list(values: list[str]) -> str:
-    """Combine repeated query/form values into a normalized comma-separated parameter string."""
+    """Combine repeated query/form values into a normalized deduplicated comma-separated parameter string."""
     parts: list[str] = []
+    seen: set[str] = set()
     for raw in values:
         if not isinstance(raw, str):
             continue
         for item in raw.split(","):
             clean = item.strip()
-            if clean:
+            if clean and clean not in seen:
+                seen.add(clean)
                 parts.append(clean)
     return ",".join(parts)
 
@@ -2542,10 +2544,41 @@ def _validate_general_preferences_payload(payload: dict[str, Any]) -> tuple[dict
     return validated, reset_prefs, None
 
 
-def _set_cookie_bounded(response: Any, name: str, value: str, cookie_kwargs: dict[str, Any]) -> None:
+def _set_cookie_bounded(
+    response: Any,
+    name: str,
+    value: str,
+    cookie_kwargs: dict[str, Any],
+    *,
+    clear_existing: bool | None = None,
+) -> None:
     """Emit a cookie unless its encoded payload would risk overflowing the 4KB browser limit."""
     if len(value.encode("utf-8")) > _MAX_COOKIE_VALUE_BYTES:
-        logger.warning("Skipping oversized %s cookie (%d bytes); settings.yml remains authoritative", name, len(value))
+        should_clear = clear_existing
+        if should_clear is None:
+            try:
+                from flask import has_request_context, request
+
+                should_clear = has_request_context() and name in request.cookies
+            except ImportError, RuntimeError:
+                should_clear = False
+        if should_clear:
+            logger.warning(
+                "Skipping oversized %s cookie (%d bytes); deleting stale cookie so settings.yml remains authoritative",
+                name,
+                len(value),
+            )
+            del_path = cookie_kwargs.get("path", "/")
+            del_samesite = cookie_kwargs.get("samesite", "Lax")
+            del_httponly = cookie_kwargs.get("httponly", True)
+            if hasattr(response, "delete_cookie"):
+                response.delete_cookie(name, path=del_path, samesite=del_samesite, httponly=del_httponly)
+            elif hasattr(response, "set_cookie"):
+                response.set_cookie(name, "", max_age=0, path=del_path, samesite=del_samesite, httponly=del_httponly)
+        else:
+            logger.warning(
+                "Skipping oversized %s cookie (%d bytes); settings.yml remains authoritative", name, len(value)
+            )
         return
     response.set_cookie(name, value, **cookie_kwargs)
 
@@ -2762,6 +2795,9 @@ SIMPLE_EMBED_CSS = """/* SearXNG Next — Lightweight AI-First Integration Style
   --sxng-ai-bg-card: rgba(128, 128, 128, 0.06);
   --sxng-ai-text-muted: #6b7280;
   --sxng-ai-emerald: #10b981;
+}
+.sxng-ai-error {
+  color: #ef4444;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -3334,7 +3370,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
         var bar = document.getElementById('sxng-ai-results-bar');
         var q = (bar && bar.dataset.query) || (document.getElementById('q') ? document.getElementById('q').value : '');
         if (!q) {
-          deepDrawer.innerHTML = '<div style="color:#ef4444;">⚠️ 検索クエリが取得できませんでした。</div>';
+          deepDrawer.innerHTML = '<div class="sxng-ai-error">⚠️ 検索クエリが取得できませんでした。</div>';
           return;
         }
 
@@ -3358,7 +3394,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
             deepDrawer.dataset.loading = '0';
             inlineDeepBtn.disabled = false;
             if (res.error) {
-              deepDrawer.innerHTML = '<div style="color:#ef4444;">⚠️ ' + escapeHtml(res.error) + '</div>';
+              deepDrawer.innerHTML = '<div class="sxng-ai-error">⚠️ ' + escapeHtml(res.error) + '</div>';
               return;
             }
             deepDrawer.dataset.loaded = '1';
@@ -3410,7 +3446,7 @@ SIMPLE_EMBED_JS = """/* SearXNG Next — Progressive AI Enhancement for Simple T
             inlineDeepBtn.disabled = false;
             var label = (err && typeof err.status === 'number') ? 'Deep Search エラー: ' : 'Deep Search 通信エラー: ';
             var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
-            deepDrawer.innerHTML = '<div style="color:#ef4444;">⚠️ ' + label + escapeHtml(msg) + '</div>';
+            deepDrawer.innerHTML = '<div class="sxng-ai-error">⚠️ ' + label + escapeHtml(msg) + '</div>';
           });
       });
     }
@@ -5707,7 +5743,7 @@ footer.ws-footer {
           delete drawer.dataset.loading;
           drawer.dataset.failed = '1';
           drawer.textContent = '抽出が中断されました。再試行できます。';
-          var card = drawer.closest('.result-card');
+          var card = drawer.closest('.result-card, .classic-card');
           if (card) {
             var btn = card.querySelector('[data-action="toggle-scrape"]');
             if (btn) btn.disabled = false;
@@ -7701,12 +7737,13 @@ footer.ws-footer {
         var params = new URLSearchParams({
           q: query,
           mode: 'classic',
-          categories: cat,
-          category: cat,
           time_range: tr,
           count: count,
           page: String(page)
         });
+        if (cat) {
+          params.set('categories', cat);
+        }
 
         fetchJson('/deep_search?' + params.toString(), { signal: signal })
           .then(function (res) {
@@ -9236,7 +9273,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
     # must match a locally trusted name.
     _STATE_CHANGING_PATHS = frozenset({"/api/settings/engines", "/api/cache", "/preferences", "/clear_cookies"})
     _PROTECTED_PREFIXES = ("/api/", "/tavily/", "/exa/")
-    _PROTECTED_EXACT = frozenset({"/deep_search", "/scrape", "/mcp"})
+    _PROTECTED_EXACT = frozenset({"/deep_search", "/scrape", "/mcp", "/autocompleter"})
     _PROTECTED_GET_PATHS = frozenset(
         {
             "/clear_cookies",

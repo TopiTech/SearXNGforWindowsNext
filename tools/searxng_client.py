@@ -52,6 +52,10 @@ _AUTH_HEADER_RE = re.compile(
     r"(?im)(\bauthorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token|apikey)\s+)([^\r\n\"',;}\]]+)"
 )
 _BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)([^\s\"',;}\]]+)")
+_API_KEY_HEADER_RE = re.compile(
+    r"(?i)(\b(?:x-api-key|x-subscription-token|x-goog-api-key)[\"']?\s*[:=]\s*[\"']?)([^\r\n\"',;}\]]+)"
+)
+_ALIBABA_IMDS_V4 = ipaddress.IPv4Address("100.100.100.200")
 DEFAULT_HEADERS = {
     "User-Agent": "SearXNG-Agent-Client/1.0",
     "Accept": "application/json",
@@ -150,25 +154,33 @@ def _is_link_local_or_metadata_host(host: str) -> bool:
     return _is_ip_link_local_or_metadata(ip)
 
 
+def _is_v4_link_local_or_metadata(ip: ipaddress.IPv4Address) -> bool:
+    return ip.is_link_local or ip == _ALIBABA_IMDS_V4
+
+
 def _is_ip_link_local_or_metadata(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if ip.version == 4 and _is_v4_link_local_or_metadata(ip):
+        return True
     if ip.is_link_local:
         return True
     mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None and mapped.is_link_local:
+    if mapped is not None and _is_v4_link_local_or_metadata(mapped):
         return True
     s6to4 = getattr(ip, "sixtofour", None)
-    if s6to4 is not None and s6to4.is_link_local:
+    if s6to4 is not None and _is_v4_link_local_or_metadata(s6to4):
         return True
     teredo = getattr(ip, "teredo", None)
-    if teredo is not None and (teredo[0].is_link_local or teredo[1].is_link_local):
+    if teredo is not None and (_is_v4_link_local_or_metadata(teredo[0]) or _is_v4_link_local_or_metadata(teredo[1])):
         return True
     if ip.version == 6:
         ip_int = int(ip)
         # IPv4-compatible IPv6 ::/96 (e.g. ::a9fe:a9fe)
-        if (ip_int >> 32) == 0 and ipaddress.IPv4Address(ip_int & 0xFFFFFFFF).is_link_local:
+        if (ip_int >> 32) == 0 and _is_v4_link_local_or_metadata(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF)):
             return True
         # NAT64 Well-Known Prefix 64:ff9b::/96 (embedded IPv4 in low 32 bits)
-        if (ip_int >> 32) == 0x0064FF9B0000000000000000 and ipaddress.IPv4Address(ip_int & 0xFFFFFFFF).is_link_local:
+        if (ip_int >> 32) == 0x0064FF9B0000000000000000 and _is_v4_link_local_or_metadata(
+            ipaddress.IPv4Address(ip_int & 0xFFFFFFFF)
+        ):
             return True
         # Local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215, e.g. 64:ff9b:1::a9fe:a9fe)
         if (ip_int >> 80) == 0x0064FF9B0001:
@@ -181,7 +193,7 @@ def _is_ip_link_local_or_metadata(ip: ipaddress.IPv4Address | ipaddress.IPv6Addr
 def _is_ip_non_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if _is_ip_link_local_or_metadata(ip):
         return True
-    if ip.is_private or ip.is_loopback or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+    if ip.is_private or ip.is_loopback or ip.is_multicast or ip.is_reserved or ip.is_unspecified or not ip.is_global:
         return True
     mapped = getattr(ip, "ipv4_mapped", None)
     if mapped is not None and _is_ip_non_public(mapped):
@@ -272,6 +284,12 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if not self._allow_redirects:
             return None
         if not newurl or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" or ch.isspace() for ch in newurl):
+            return None
+        try:
+            parsed_new = urllib.parse.urlsplit(newurl)
+        except ValueError:
+            return None
+        if parsed_new.username is not None or parsed_new.password is not None or "@" in (parsed_new.netloc or ""):
             return None
         old_origin = _origin_tuple(req.full_url)
         new_origin = _origin_tuple(newurl)
@@ -726,6 +744,7 @@ def sanitize_error_text(exc: BaseException | str) -> str:
     text = str(exc)[:4096]
     text = _AUTH_HEADER_RE.sub(r"\1***", text)
     text = _BEARER_TOKEN_RE.sub(r"\1***", text)
+    text = _API_KEY_HEADER_RE.sub(r"\1***", text)
     text = _CREDENTIAL_IN_URL_RE.sub(_redact_url_userinfo_match, text)
     text = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1***", text)
     text = re.sub(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>|]{2,}", "<path>", text)

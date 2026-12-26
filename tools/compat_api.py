@@ -922,7 +922,7 @@ def handle_exa_find_similar(
     """Handle Exa ``POST /exa/findSimilar`` requests."""
     t0 = time.perf_counter()
     req_id = uuid.uuid4().hex
-    url = str(payload.get("url") or "").strip()
+    url = _coerce_str(payload.get("url"))
     if not url:
         return {"error": "Missing required field 'url'", "results": [], "requestId": req_id}, 400
     if not is_safe_retrieval_url(url, resolve_dns=True):
@@ -940,9 +940,14 @@ def handle_exa_find_similar(
     )
     if exc_err:
         return {"error": exc_err, "results": [], "requestId": req_id}, 400
-    start_pub = payload.get("startPublishedDate")
-    end_pub = payload.get("endPublishedDate")
-    category = str(payload.get("category") or "").strip()
+    start_pub = _coerce_str(payload.get("startPublishedDate")) or None
+    end_pub = _coerce_str(payload.get("endPublishedDate")) or None
+    category = _coerce_str(payload.get("category"))
+    contents_cfg = payload.get("contents")
+    wants_raw_content = contents_cfg is True or (
+        isinstance(contents_cfg, dict)
+        and any(v is True or isinstance(v, dict) for k, v in contents_cfg.items() if k in ("text", "summary"))
+    )
     resp = find_similar(
         url,
         search_func=search_func,
@@ -951,9 +956,12 @@ def handle_exa_find_similar(
         exclude_source_domain=exc_src,
         include_domains=inc_doms,
         exclude_domains=exc_doms,
-        start_published_date=str(start_pub) if start_pub else None,
-        end_published_date=str(end_pub) if end_pub else None,
+        start_published_date=start_pub,
+        end_published_date=end_pub,
         category=category,
+        include_raw_content=wants_raw_content,
+        include_images=True,
+        include_favicon=True,
         cache=cache,
     )
     exa_results = _format_exa_results(resp, contents_cfg=payload.get("contents"), query=url)
@@ -978,7 +986,7 @@ def handle_answer(
     """Handle ``/exa/answer`` and ``/api/answer`` requests."""
     t0 = time.perf_counter()
     req_id = uuid.uuid4().hex
-    query = str(payload.get("query") or payload.get("q") or "").strip()
+    query = _coerce_str(_first_not_none(payload.get("query"), payload.get("q")))
     if not query:
         return {"error": "Missing required field 'query'", "answer": "", "citations": [], "requestId": req_id}, 400
 
@@ -986,7 +994,7 @@ def handle_answer(
         _first_not_none(payload.get("numResults"), payload.get("count"), payload.get("max_results")), 6, 1, 20
     )
     include_text = _coerce_bool(payload.get("text"), False)
-    mode = str(payload.get("mode") or "balanced").strip().lower()
+    mode = (_coerce_str(payload.get("mode")) or "balanced").lower()
     if mode not in ("fast", "balanced", "deep"):
         mode = "balanced"
 

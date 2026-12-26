@@ -2453,15 +2453,21 @@ class TestUnit2And3GenaiRegressions(unittest.TestCase):
         with patch.dict(os.environ, {"SEARXNG_EMBED_API_KEY": "k1\r\nInjected: 1"}):
             self.assertEqual(semantic_rerank.semantic_config_from_env().embed_api_key, "k1Injected: 1")
         with semantic_rerank._SHARED_RERANKER_LOCK:
+            orig_cache = dict(semantic_rerank._SHARED_RERANKER_CACHE)
             semantic_rerank._SHARED_RERANKER_CACHE.clear()
-        for i in range(9):
-            with patch.dict(os.environ, {"SEARXNG_EMBED_MODEL": f"m{i}"}):
-                semantic_rerank.get_shared_semantic_reranker()
-        with semantic_rerank._SHARED_RERANKER_LOCK:
-            self.assertEqual(len(semantic_rerank._SHARED_RERANKER_CACHE), 8)
-            models = [k[0].embed_model for k in semantic_rerank._SHARED_RERANKER_CACHE]
-        self.assertNotIn("m0", models)
-        self.assertIn("m8", models)
+        try:
+            for i in range(9):
+                with patch.dict(os.environ, {"SEARXNG_EMBED_MODEL": f"m{i}"}):
+                    semantic_rerank.get_shared_semantic_reranker()
+            with semantic_rerank._SHARED_RERANKER_LOCK:
+                self.assertEqual(len(semantic_rerank._SHARED_RERANKER_CACHE), 8)
+                models = [k[0].embed_model for k in semantic_rerank._SHARED_RERANKER_CACHE]
+            self.assertNotIn("m0", models)
+            self.assertIn("m8", models)
+        finally:
+            with semantic_rerank._SHARED_RERANKER_LOCK:
+                semantic_rerank._SHARED_RERANKER_CACHE.clear()
+                semantic_rerank._SHARED_RERANKER_CACHE.update(orig_cache)
 
     def test_playwright_pinned_fetch_leading_empty_chunk_raw_deflate(self) -> None:
         """Audit polish: leading empty chunk must not disable raw-deflate fallback."""
@@ -2516,6 +2522,108 @@ class TestUnit2And3GenaiRegressions(unittest.TestCase):
             )
         assert res is not None
         self.assertEqual(res[2], b"<html><body>ok-deflate</body></html>")
+
+    def test_unit2_unit3_audit_regressions(self) -> None:
+        import email.message
+        import io
+        import urllib.error
+
+        import compat_api
+        import llm_layer
+
+        # 1) _LinearMarkdownHTMLParser keeps inline <code> inside <td> and <a>
+        md_tbl = content_extractor.html_to_markdown_fallback(
+            "<table><tr><th>Col</th></tr><tr><td>val <code>x()</code></td></tr></table>"
+            '<p><a href="https://example.com">go <code>now</code></a></p>',
+            base_url="https://example.com",
+        )
+        self.assertIn("val `x()`", md_tbl)
+        self.assertIn("[go `now`](https://example.com)", md_tbl)
+
+        # 2) SemanticReranker refuses plaintext HTTP Bearer auth to non-loopback host & closes HTTPError
+        hdrs: dict[str, str] = {}
+        semantic_rerank._attach_bearer_auth(hdrs, "http://api.example.com/v1/embeddings", "secret", "embeddings")
+        self.assertNotIn("Authorization", hdrs)
+        hdrs_local: dict[str, str] = {}
+        semantic_rerank._attach_bearer_auth(hdrs_local, "http://127.0.0.1:8080/v1/embeddings", "secret", "embeddings")
+        self.assertEqual(hdrs_local.get("Authorization"), "Bearer secret")
+
+        reranker = semantic_rerank.SemanticReranker(
+            semantic_rerank.SemanticConfig(embed_base_url="https://api.example.com/v1", embed_api_key="k")
+        )
+        http_err = urllib.error.HTTPError(
+            "https://api.example.com/v1/embeddings", 500, "Err", email.message.Message(), io.BytesIO(b"fail")
+        )
+        with patch("semantic_rerank._safe_urlopen", side_effect=http_err):
+            self.assertIsNone(reranker._http_embeddings(["hello"]))
+        self.assertTrue(http_err.closed)
+
+        # 3) OptionalLLMLayer.summarize_text tolerates invalid timeout types and run_research preserves operators
+        llm = llm_layer.OptionalLLMLayer()
+        bad_timeout: Any = "bad"
+        self.assertIsInstance(
+            llm.summarize_text("Alpha sentence for testing summary behavior.", timeout=bad_timeout), str
+        )
+
+        seen_calls: list[dict[str, Any]] = []
+
+        class _FakeSvc:
+            def search(self, **kw: Any) -> Any:
+                seen_calls.append(kw)
+                from retrieval_models import RetrievalResponse
+
+                return RetrievalResponse()
+
+        llm.run_research(
+            "asyncio site:docs.python.org -site:spam.example filetype:pdf",
+            retrieval_service=_FakeSvc(),
+            max_rounds=1,
+        )
+        self.assertTrue(seen_calls)
+        self.assertIn("docs.python.org", seen_calls[0].get("include_domains", []))
+        self.assertIn("spam.example", seen_calls[0].get("exclude_domains", []))
+        self.assertIn("filetype:pdf", seen_calls[0].get("query", "").lower())
+
+        # 4) /exa/findSimilar forwards include_raw_content when contents.text is requested & rejects non-str url/query
+        def _fake_search(**kw: Any) -> dict[str, Any]:
+            return {"results": [{"url": "https://other.example/doc", "title": "Other", "content": "short snippet"}]}
+
+        def _fake_scrape(url: str, **_kw: Any) -> dict[str, Any]:
+            if "seed.example" in url:
+                return {"url": url, "title": "Seed", "content": "seed python asyncio docs"}
+            return {"url": url, "title": "Other", "content": "FULL SCRAPED BODY TEXT FOR SIMILAR"}
+
+        with (
+            patch("compat_api.is_safe_retrieval_url", return_value=True),
+            patch("crawler.is_safe_retrieval_url", return_value=True),
+            patch("retrieval_service.is_safe_retrieval_url", return_value=True),
+        ):
+            sim_body, sim_status = compat_api.handle_exa_find_similar(
+                {"url": "https://seed.example/page", "contents": {"text": True}},
+                search_func=_fake_search,
+                scrape_func=_fake_scrape,
+            )
+        self.assertEqual(sim_status, 200)
+        self.assertTrue(sim_body["results"])
+        self.assertIn("FULL SCRAPED BODY TEXT", sim_body["results"][0]["text"])
+
+        bad_sim, bad_sim_status = compat_api.handle_exa_find_similar(
+            {"url": True}, search_func=_fake_search, scrape_func=_fake_scrape
+        )
+        self.assertEqual(bad_sim_status, 400)
+        self.assertIn("error", bad_sim)
+
+        bad_ans, bad_ans_status = compat_api.handle_answer(
+            {"query": True}, search_func=_fake_search, scrape_func=_fake_scrape
+        )
+        self.assertEqual(bad_ans_status, 400)
+        self.assertIn("error", bad_ans)
+
+        bad_ans_list, bad_ans_list_status = compat_api.handle_answer(
+            {"query": [123]}, search_func=_fake_search, scrape_func=_fake_scrape
+        )
+        self.assertEqual(bad_ans_list_status, 400)
+        self.assertIn("error", bad_ans_list)
 
 
 if __name__ == "__main__":
