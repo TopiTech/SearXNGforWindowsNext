@@ -90,6 +90,8 @@ htmlcov/
 /config/settings.yml.bak
 /config/secret.key
 /config/secret_key
+# Egress proxy pool (may contain proxy credentials) — see config/proxy_pool.example.txt
+/config/proxy_pool.txt
 
 # Environment files and credentials
 .env

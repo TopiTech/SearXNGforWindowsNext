@@ -1,0 +1,32 @@
+# SearXNG for Windows Next — egress proxy pool (optional)
+#
+# Copy this file to `config/proxy_pool.txt` and list one proxy URL per line.
+# When the pool is non-empty, SearXNG rotates outgoing engine requests across
+# the listed proxies, tracks failing proxies with exponential cooldown, and
+# automatically switches to another egress IP when an engine answers with
+# 429 / 403 / 405 / 503 or a Cloudflare / reCAPTCHA / hCaptcha / Turnstile /
+# DataDome / PerimeterX challenge page.
+#
+# Supported schemes (curl_cffi/libcurl):
+#   http://host:port
+#   http://<userinfo>@host:port     (userinfo = username and secret, URL-encoded)
+#   https://<userinfo>@host:port
+#   socks4://host:port
+#   socks5://host:port
+#   socks5h://host:port             (DNS resolved by the proxy — best for rotation)
+#
+# Bare `host:port` entries are treated as `http://host:port`.
+# Lines starting with `#` and anything after `#` on a line are ignored.
+# `,` and `;` are accepted as separators in addition to newlines.
+#
+# Alternative: set the environment variable SEARXNG_PROXY_POOL="url-a, url-b"
+# (or SEARXNG_PROXY_FILE=/path/to/file.txt) before starting the server.
+# The environment variable takes precedence over config/proxy_pool.txt.
+#
+# Examples (replace with your own proxies):
+# http://<userinfo>@proxy1.example.com:8080
+# http://<userinfo>@proxy2.example.com:8080
+# socks5h://<userinfo>@proxy3.example.com:1080
+#
+# Tip: use rotating residential/mobile proxies for search engines that apply
+# aggressive IP-based rate limits (Google, Bing, Startpage, Qwant, Brave).

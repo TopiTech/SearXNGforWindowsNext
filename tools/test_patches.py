@@ -5006,6 +5006,9 @@ class TestPy315LightweightResilienceAndRelevancePatches(unittest.TestCase):
         self.assertIn("_ENGINE_SEMAPHORES", patched)
         self.assertIn("_progressive_429_suspend", patched)
         self.assertIn("_jitter_suspend_seconds", patched)
+        self.assertIn("_get_engine_gap", patched)
+        self.assertIn("_bump_engine_gap", patched)
+        self.assertIn("SEARXNG_ENGINE_CONCURRENCY", patched)
         self.assertEqual(apply_patches.patch_online_captcha(patched, "online.py"), "ALREADY_APPLIED")
 
     def test_search_query_attach_and_results_relevance_boost(self) -> None:
@@ -5206,11 +5209,161 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
             "                    return self.patch_response(response, do_raise_for_httperror)\n"
         )
         v3 = apply_patches.patch_network_resilience(v2, "network.py")
-        self.assertIn("# --- SXNG Network 429 Resilience v3 ---", v3)
+        self.assertIn("# --- SXNG Network 429 Resilience v4 ---", v3)
         self.assertIn("response.status_code in (403, 405)", v3)
         self.assertIn("captcha-delivery.com", v3)
         self.assertIn('self._logger.debug("HTTP Request denied:', v3)
         self.assertEqual(apply_patches.patch_network_resilience(v3, "network.py"), "ALREADY_APPLIED")
+
+    def _v3_network_source(self) -> str:
+        return (
+            "# --- SXNG Network 429 Resilience v3 ---\n"
+            "def _is_hard_challenge_response(response: t.Any) -> bool:\n"
+            "    try:\n"
+            '        txt = (response.text or "")[:8192]\n'
+            "        if '<span class=\"cf-error-code\">1020</span>' in txt or '\"https://www.google.com/recaptcha/' in txt:\n"
+            "            return True\n"
+            '        if "__cf_chl_jschl_tk__=" in txt or "__cf_chl_captcha_tk__=" in txt:\n'
+            "            return True\n"
+            '        if "captcha-delivery.com" in txt or "cf-mitigated" in txt:\n'
+            "            return True\n"
+            '        if "/cdn-cgi/challenge-platform/" in txt and "orchestrate/jsch/v1" in txt and "window._cf_chl_enter(" in txt:\n'
+            "            return True\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    return False\n"
+            "_IMPERSONATE_POOL: tuple[str, ...] = _get_impersonate_pool()\n\n"
+            "def _parse_short_retry_after(response: t.Any) -> float | None:\n"
+            "    return None\n"
+            "class Network:\n"
+            "    async def get_client(self):\n"
+            "        local_address = next(self._local_addresses_cycle)\n"
+            "        proxies = next(self._proxies_cycle)  # is a tuple so it can be part of the key\n"
+            "            self._clients[key] = client\n"
+            "        return self._clients[key]\n"
+            "    async def call_client(self, stream, method, url, **kwargs):\n"
+            "        _did_429_retry = False\n"
+            "        while retries >= 0:  # pragma: no cover\n"
+            "            except CurlConnectionError as e:\n"
+            "                if not was_disconnected:\n"
+            "            except RequestException as e:\n"
+            "                if retries <= 0:\n"
+            "                    raise e\n"
+        )
+
+    def _full_v4_network_source(self) -> str:
+        return (
+            "@t.final\n"
+            "class Network:\n"
+            "    __slots__ = (\n"
+            "        '_clients',\n"
+            "        '_logger',\n"
+            "    )\n"
+            "    def __init__(self):\n"
+            "        self._clients = {}\n"
+            "    async def get_client(self):\n"
+            "        local_address = next(self._local_addresses_cycle)\n"
+            "        proxies = next(self._proxies_cycle)  # is a tuple so it can be part of the key\n"
+            "        if key not in self._clients or self._clients[key].is_closed:\n"
+            "            client = new_client()\n"
+            "            self._clients[key] = client\n"
+            "        return self._clients[key]\n"
+            "    async def call_client(self, stream, method, url, **kwargs):\n"
+            "        while retries >= 0:  # pragma: no cover\n"
+            "            client = await self.get_client(**kwargs_clients)\n"
+            "            try:\n"
+            "                method = method.upper()\n"
+            "                if stream:\n"
+            "                    return client.stream(method, url, **kwargs)\n"
+            "\n"
+            "                response = await client.request(method, url, **kwargs)\n"
+            "                if sxng_debug:\n"
+            "                    await self.log_response(response)\n"
+            "                if self.is_valid_response(response) or retries <= 0:\n"
+            "                    return self.patch_response(response, do_raise_for_httperror)\n"
+            "                await client.aclose()\n"
+            "            except Exception:\n"
+            "                raise\n"
+        )
+
+    def test_network_resilience_v4_proxy_pool_and_challenge_detection(self) -> None:
+        src = self._full_v4_network_source()
+        v4 = apply_patches.patch_network_resilience(src, "network.py")
+        self.assertIn("# --- SXNG Network 429 Resilience v4 ---", v4)
+        self.assertIn("_CHALLENGE_MARKERS", v4)
+        self.assertIn("Our systems have detected unusual traffic", v4)
+        self.assertIn("cf-turnstile", v4)
+        self.assertIn("px-captcha", v4)
+        self.assertIn("def _get_proxy_pool", v4)
+        self.assertIn("def _pick_pool_proxy", v4)
+        self.assertIn("def _penalize_proxy", v4)
+        self.assertIn("def _reward_proxy", v4)
+        self.assertIn("_pool_proxy = _pick_pool_proxy()", v4)
+        self.assertIn("proxies = (('all://', _pool_proxy),)", v4)
+        self.assertIn("_did_proxy_switch = False", v4)
+        self.assertIn("_switched_proxy", v4)
+        self.assertIn("Rotated egress proxy", v4)
+        self.assertEqual(apply_patches.patch_network_resilience(v4, "network.py"), "ALREADY_APPLIED")
+
+    def test_network_resilience_v3_to_v4_upgrade_path(self) -> None:
+        v3 = self._v3_network_source()
+        v4 = apply_patches.patch_network_resilience(v3, "network.py")
+        self.assertIn("# --- SXNG Network 429 Resilience v4 ---", v4)
+        self.assertIn("_CHALLENGE_MARKERS", v4)
+        self.assertIn("_pick_pool_proxy", v4)
+        self.assertIn("_penalize_proxy(getattr(client, '_sxng_proxy_url', None), base=15.0, cap=120.0)", v4)
+        self.assertEqual(apply_patches.patch_network_resilience(v4, "network.py"), "ALREADY_APPLIED")
+
+    def test_proxy_pool_rotation_runtime(self) -> None:
+        import random
+        import time
+        import typing
+
+        src = self._v3_network_source()
+        v4 = apply_patches.patch_network_resilience(src, "network.py")
+        start = v4.index("# --- SXNG Proxy Pool Rotation (v4) ---")
+        end = v4.index("def _parse_short_retry_after")
+        ns: dict = {
+            "t": typing,
+            "_sxng_net_time": time,
+            "_sxng_net_random": random,
+            "__name__": "sxng_pool_test",
+        }
+        exec(compile(v4[start:end], "pool", "exec"), ns)
+        old_env = os.environ.get("SEARXNG_PROXY_POOL")
+        self.addCleanup(
+            lambda: os.environ.__setitem__("SEARXNG_PROXY_POOL", old_env)
+            if old_env is not None
+            else os.environ.pop("SEARXNG_PROXY_POOL", None)
+        )
+        os.environ["SEARXNG_PROXY_POOL"] = "http://10.0.0.1:8080, 10.0.0.2:8080; socks5://10.0.0.3:1080\n# comment\n"
+        pool = ns["_get_proxy_pool"]()
+        self.assertEqual(
+            pool,
+            ("http://10.0.0.1:8080", "http://10.0.0.2:8080", "socks5://10.0.0.3:1080"),
+        )
+        picks = {ns["_pick_pool_proxy"]() for _ in range(3)}
+        self.assertEqual(picks, set(pool))
+        ns["_penalize_proxy"]("http://10.0.0.1:8080")
+        picks_after = {ns["_pick_pool_proxy"]() for _ in range(4)}
+        self.assertNotIn("http://10.0.0.1:8080", picks_after)
+        ns["_reward_proxy"]("http://10.0.0.1:8080")
+
+    def test_raise_for_httperror_generic_block_page_detection(self) -> None:
+        content = (
+            "def raise_for_httperror(resp: \"SXNG_Response\") -> None:\n"
+            "    \"\"\"Raise an exception if the HTTP response is an error.\"\"\"\n"
+            "    if resp.status_code and resp.status_code >= 400:\n"
+            "        raise_for_captcha(resp)\n"
+        )
+        res = apply_patches.patch_raise_for_httperror(content, "raise_for_httperror.py")
+        self.assertIn("is_anti_bot_block_page", res)
+        self.assertIn("raise_for_block_page", res)
+        self.assertIn("    raise_for_block_page(resp)\n", res)
+        self.assertIn("_BLOCK_PAGE_MARKERS", res)
+        self.assertIn("captcha-delivery.com", res)
+        self.assertIn("Our systems have detected unusual traffic", res)
+        self.assertEqual(apply_patches.patch_raise_for_httperror(res, "raise_for_httperror.py"), "ALREADY_APPLIED")
 
     def test_engine_resilience_patches_and_idempotency(self) -> None:
         brave = apply_patches.patch_brave_engine("enable_http3 = True\n", "brave.py")

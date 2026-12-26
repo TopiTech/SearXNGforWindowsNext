@@ -42,6 +42,36 @@ All modifications to upstream files are codified as **idempotent, atomic Python 
 
 ---
 
+## 🚦 Anti-Blocking Defenses (Max Resilience)
+
+SearXNG for Windows Next layers several defenses against engine-side rate limits
+(HTTP 429), IP blocks (403/405/503) and CAPTCHA/anti-bot walls (reCAPTCHA,
+hCaptcha, Cloudflare Turnstile / JS challenge, DataDome, PerimeterX, Google sorry).
+All of them are applied by `tools/apply-patches.py` and are active out of the box.
+
+| Layer | What it does | Env / config |
+|---|---|---|
+| Browser TLS/HTTP2 fingerprint rotation | `curl_cffi` impersonates Chrome/Firefox/Safari/Edge; on 429/403 the profile is re-rolled for a single transparent retry (`network/network.py`, patch `network_resilience` v4) | automatic |
+| Egress proxy pool | Round-robins outgoing engine requests across proxy URLs, penalizes blocked/dead proxies with exponential cooldown, and switches IP on 429/403/hard challenge | `config/proxy_pool.txt` (see `config/proxy_pool.example.txt`), or `SEARXNG_PROXY_POOL` / `SEARXNG_PROXY_FILE` |
+| Anti-bot challenge detection | Recognizes Cloudflare, reCAPTCHA, hCaptcha, Turnstile, DataDome, PerimeterX and Google sorry pages at the network layer, suspends the engine with the CAPTCHA back-off instead of parsing junk (`network/network.py` + `network/raise_for_httperror.py`) | automatic |
+| Retry-After aware suspension | Parses `Retry-After` (seconds or HTTP date), jitters it and applies to CAPTCHA/429/403 suspensions (`search/processors/online.py`) | automatic |
+| Progressive 429 back-off | Escalating suspension (60s → 180s → configured) for repeated 429s without Retry-After | `search.suspended_times.*` in `config/settings.yml` |
+| Per-engine pacing | Limits concurrent requests per engine and enforces a jittered minimum gap; the gap doubles on 429/CAPTCHA and decays after successes | `SEARXNG_ENGINE_CONCURRENCY` (default 2), `SEARXNG_ENGINE_MIN_GAP_MS` (default 120), `SEARXNG_ENGINE_MAX_GAP_MS` (default 2500) |
+| Engine-specific fixes | Brave forced to HTTP/2, Mojeek long cooldown on IP-level 403, Qwant DataDome cookie reset, Google/Sogou CAPTCHA detection | automatic |
+| Local rate limiter | `server.limiter: false` by default; `config/limiter.toml` passes localhost | `server.limiter` |
+| Client-side retries | `tools/searxng_client.py` retries transient 429/502/503/504 with `Retry-After` and jittered backoff | automatic |
+
+Quick start for IP rotation:
+
+```bash
+# Option A: file (auto-detected relative to the project root)
+cp config/proxy_pool.example.txt config/proxy_pool.txt
+# edit config/proxy_pool.txt and add one proxy URL per line
+
+# Option B: environment
+SEARXNG_PROXY_POOL="http://proxy1:8080,socks5h://proxy2:1080"
+```
+
 ## 🛠️ Verification & Patch Commands
 
 ```powershell

@@ -2753,6 +2753,7 @@ def patch_online_captcha(content, path):
         and ("if base <= 0:\n        return 0" in content or "class OnlineProcessor" not in content)
         and ("if not _acquired:" in content or "class OnlineProcessor" not in content)
         and ("with self.suspended_status.lock:" in content or "class OnlineProcessor" not in content)
+        and ("_get_engine_gap" in content or "class OnlineProcessor" not in content)
     ):
         return "ALREADY_APPLIED"
 
@@ -3001,12 +3002,13 @@ def patch_online_captcha(content, path):
             "                _eng_sem.release()\n",
             1,
         )
-        content = content.replace(
-            "                _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n",
-            "                with self.suspended_status.lock:\n"
-            "                    _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n",
-            1,
-        )
+        if "with self.suspended_status.lock:\n" not in content:
+            content = content.replace(
+                "                _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n",
+                "                with self.suspended_status.lock:\n"
+                "                    _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n",
+                1,
+            )
         old_429_handler = (
             "        except SearxEngineTooManyRequestsException as e:\n"
             "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
@@ -3047,6 +3049,128 @@ def patch_online_captcha(content, path):
         )
         if old_403_handler in content:
             content = content.replace(old_403_handler, new_403_handler, 1)
+
+    # Adaptive per-engine pacing (v2): env-tunable concurrency and a gap that grows on
+    # rate-limit / anti-bot responses and slowly decays after successful requests.
+    if "class OnlineProcessor" in content and "_get_engine_gap" not in content and "_ENGINE_SEMAPHORES" in content:
+        old_helpers = (
+            "import random as _sxng_random\n"
+            "import threading as _sxng_threading\n"
+            "import time as _sxng_time\n"
+            "\n"
+            "_ENGINE_SEMAPHORES: dict[str, _sxng_threading.BoundedSemaphore] = {}\n"
+            "_ENGINE_SEM_LOCK = _sxng_threading.Lock()\n"
+            "_ENGINE_LAST_REQ: dict[str, float] = {}\n"
+            "\n"
+            "\n"
+            "def _get_engine_semaphore(engine_name: str) -> _sxng_threading.BoundedSemaphore:\n"
+            "    with _ENGINE_SEM_LOCK:\n"
+            "        sem = _ENGINE_SEMAPHORES.get(engine_name)\n"
+            "        if sem is None:\n"
+            "            sem = _sxng_threading.BoundedSemaphore(2)\n"
+            "            _ENGINE_SEMAPHORES[engine_name] = sem\n"
+            "        return sem\n"
+        )
+        new_helpers = (
+            "import os as _sxng_os\n"
+            "import random as _sxng_random\n"
+            "import threading as _sxng_threading\n"
+            "import time as _sxng_time\n"
+            "\n"
+            "_ENGINE_SEMAPHORES: dict[str, _sxng_threading.BoundedSemaphore] = {}\n"
+            "_ENGINE_SEM_LOCK = _sxng_threading.Lock()\n"
+            "_ENGINE_LAST_REQ: dict[str, float] = {}\n"
+            "_ENGINE_MIN_GAP: dict[str, float] = {}\n"
+            "_ENGINE_GAP_LOCK = _sxng_threading.Lock()\n"
+            "\n"
+            "\n"
+            "def _engine_env_float(name: str, default: float, minimum: float, maximum: float) -> float:\n"
+            "    try:\n"
+            "        raw = _sxng_os.environ.get(name, '')\n"
+            "        if raw is None or str(raw).strip() == '':\n"
+            "            return default\n"
+            "        v = float(str(raw).strip())\n"
+            "        if v != v:\n"
+            "            return default\n"
+            "        return max(minimum, min(maximum, v))\n"
+            "    except Exception:\n"
+            "        return default\n"
+            "\n"
+            "\n"
+            "_ENGINE_BASE_GAP = _engine_env_float('SEARXNG_ENGINE_MIN_GAP_MS', 120.0, 0.0, 10000.0) / 1000.0\n"
+            "_ENGINE_MAX_GAP = _engine_env_float('SEARXNG_ENGINE_MAX_GAP_MS', 2500.0, 0.0, 30000.0) / 1000.0\n"
+            "if _ENGINE_MAX_GAP < _ENGINE_BASE_GAP:\n"
+            "    _ENGINE_MAX_GAP = _ENGINE_BASE_GAP\n"
+            "\n"
+            "\n"
+            "def _get_engine_semaphore(engine_name: str) -> _sxng_threading.BoundedSemaphore:\n"
+            "    with _ENGINE_SEM_LOCK:\n"
+            "        sem = _ENGINE_SEMAPHORES.get(engine_name)\n"
+            "        if sem is None:\n"
+            "            try:\n"
+            "                conc = int(float(_sxng_os.environ.get('SEARXNG_ENGINE_CONCURRENCY', '2')))\n"
+            "            except Exception:\n"
+            "                conc = 2\n"
+            "            sem = _sxng_threading.BoundedSemaphore(max(1, min(8, conc)))\n"
+            "            _ENGINE_SEMAPHORES[engine_name] = sem\n"
+            "        return sem\n"
+            "\n"
+            "\n"
+            "def _get_engine_gap(engine_name: str) -> float:\n"
+            "    with _ENGINE_GAP_LOCK:\n"
+            "        return _ENGINE_MIN_GAP.get(engine_name, _ENGINE_BASE_GAP)\n"
+            "\n"
+            "\n"
+            "def _bump_engine_gap(engine_name: str) -> float:\n"
+            "    with _ENGINE_GAP_LOCK:\n"
+            "        cur = _ENGINE_MIN_GAP.get(engine_name, _ENGINE_BASE_GAP)\n"
+            "        nxt = min(_ENGINE_MAX_GAP, max(_ENGINE_BASE_GAP, cur * 2.0 if cur > 0 else _ENGINE_BASE_GAP))\n"
+            "        _ENGINE_MIN_GAP[engine_name] = nxt\n"
+            "        return nxt\n"
+            "\n"
+            "\n"
+            "def _decay_engine_gap(engine_name: str) -> float:\n"
+            "    with _ENGINE_GAP_LOCK:\n"
+            "        cur = _ENGINE_MIN_GAP.get(engine_name)\n"
+            "        if cur is None:\n"
+            "            return _ENGINE_BASE_GAP\n"
+            "        nxt = max(_ENGINE_BASE_GAP, cur * 0.85)\n"
+            "        _ENGINE_MIN_GAP[engine_name] = nxt\n"
+            "        return nxt\n"
+        )
+        if old_helpers in content:
+            content = content.replace(old_helpers, new_helpers, 1)
+        old_pacing = (
+            "                _now_t = _sxng_time.monotonic()\n"
+            "                with _ENGINE_SEM_LOCK:\n"
+            "                    _prev_t = _ENGINE_LAST_REQ.get(self.engine.name, 0.0)\n"
+            "                    _ENGINE_LAST_REQ[self.engine.name] = _now_t\n"
+            "                if (_now_t - _prev_t) < 0.12:\n"
+            "                    _sxng_time.sleep(_sxng_random.uniform(0.08, 0.16))\n"
+            "                search_results = self._search_basic(query, params)\n"
+            "            finally:\n"
+            "                _eng_sem.release()\n"
+        )
+        new_pacing = (
+            "                _now_t = _sxng_time.monotonic()\n"
+            "                with _ENGINE_SEM_LOCK:\n"
+            "                    _prev_t = _ENGINE_LAST_REQ.get(self.engine.name, 0.0)\n"
+            "                    _ENGINE_LAST_REQ[self.engine.name] = _now_t\n"
+            "                _gap_s = _get_engine_gap(self.engine.name)\n"
+            "                _since = _now_t - _prev_t\n"
+            "                if _since < _gap_s:\n"
+            "                    _sxng_time.sleep(max(0.0, _gap_s - _since) + _sxng_random.uniform(0.02, 0.12))\n"
+            "                try:\n"
+            "                    search_results = self._search_basic(query, params)\n"
+            "                except (SearxEngineTooManyRequestsException, SearxEngineCaptchaException, SearxEngineAccessDeniedException):\n"
+            "                    _bump_engine_gap(self.engine.name)\n"
+            "                    raise\n"
+            "                _decay_engine_gap(self.engine.name)\n"
+            "            finally:\n"
+            "                _eng_sem.release()\n"
+        )
+        if old_pacing in content:
+            content = content.replace(old_pacing, new_pacing, 1)
 
     if content == original:
         return "ALREADY_APPLIED" if helper_present else content
@@ -3121,16 +3245,78 @@ def _attach_response_to_raises(content: str) -> tuple[str, bool]:
 
 
 def patch_raise_for_httperror(content, path):
-    """Attach the response to engine exceptions raised with a response in hand.
+    """Attach the response to engine exceptions raised with a response in hand
+    and detect generic anti-bot challenge pages (reCAPTCHA/hCaptcha/Turnstile/
+    Cloudflare/DataDome/PerimeterX/Google sorry) on any HTTP status.
 
-    Without this, ``SearxEngine*Exception`` instances never carry a
+    Without the attach, ``SearxEngine*Exception`` instances never carry a
     ``response`` attribute, so the Retry-After handling in
     ``search/processors/online.py`` can never fire.
     """
-    if "_exc.response = resp" in content:
-        return "ALREADY_APPLIED"
-    content, _ = _attach_response_to_raises(content)
-    return content  # unchanged content => update_file reports "anchor not found"
+    original = content
+    if "_exc.response = resp" not in content:
+        content, _ = _attach_response_to_raises(content)
+
+    if "raise_for_block_page" not in content:
+        block_code = (
+            "# --- SXNG Generic Anti-Bot Block Page Detection ---\n"
+            "_BLOCK_PAGE_MARKERS = (\n"
+            "    'Our systems have detected unusual traffic',\n"
+            "    '<title>Just a moment...</title>',\n"
+            "    '<title>Just a moment…</title>',\n"
+            "    'Attention Required! | Cloudflare',\n"
+            "    'captcha-delivery.com',\n"
+            "    'px-captcha',\n"
+            "    'challenges.cloudflare.com/turnstile',\n"
+            "    'cf-turnstile',\n"
+            "    'h-captcha',\n"
+            "    'Please verify you are a human',\n"
+            "    'Verify you are human',\n"
+            "    'Enable JavaScript and cookies to continue',\n"
+            "    'Access to this page has been denied',\n"
+            ")\n"
+            "\n"
+            "\n"
+            'def is_anti_bot_block_page(resp: "SXNG_Response") -> str | None:\n'
+            '    """Return the matched marker when *resp* is an anti-bot challenge/block page."""\n'
+            "    try:\n"
+            "        headers = getattr(resp, 'headers', None) or {}\n"
+            "        ctype = (headers.get('content-type') or headers.get('Content-Type') or '').lower()\n"
+            "        if ctype and 'html' not in ctype:\n"
+            "            return None\n"
+            "        text = resp.text or ''\n"
+            "        if not text or len(text) > 60000:\n"
+            "            return None\n"
+            "        status = int(getattr(resp, 'status_code', 0) or 0)\n"
+            "        if status < 400:\n"
+            "            # Only treat a successful response as a challenge page when it looks like a\n"
+            "            # small interstitial (few links) rather than a real search-result page.\n"
+            "            if len(text) > 25000 or text.count('<a ') > 4:\n"
+            "                return None\n"
+            "        for marker in _BLOCK_PAGE_MARKERS:\n"
+            "            if marker in text:\n"
+            "                return marker\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    return None\n"
+            "\n"
+            "\n"
+            'def raise_for_block_page(resp: "SXNG_Response") -> None:\n'
+            "    marker = is_anti_bot_block_page(resp)\n"
+            "    if marker is None:\n"
+            "        return\n"
+            "    _exc = SearxEngineCaptchaException(message='Anti-bot challenge page: ' + marker[:60])\n"
+            "    _exc.response = resp\n"
+            "    raise _exc\n"
+        )
+        anchor = 'def raise_for_httperror(resp: "SXNG_Response") -> None:\n'
+        if anchor in content:
+            content = content.replace(anchor, block_code + "\n\n" + anchor, 1)
+            call_anchor = "    if resp.status_code and resp.status_code >= 400:\n"
+            if call_anchor in content and "    raise_for_block_page(resp)\n" not in content:
+                content = content.replace(call_anchor, "    raise_for_block_page(resp)\n" + call_anchor, 1)
+
+    return "ALREADY_APPLIED" if content == original else content
 
 
 # --- Patch 12: settings.yml / settings_defaults.py (reduce suspended_times) ---
@@ -3595,6 +3781,7 @@ def patch_network_resilience(content: str, path: str) -> str:
     marker_v1 = "# --- SXNG Network 429 Resilience ---"
     marker_v2 = "# --- SXNG Network 429 Resilience v2 ---"
     marker_v3 = "# --- SXNG Network 429 Resilience v3 ---"
+    marker_v4 = "# --- SXNG Network 429 Resilience v4 ---"
     marker = marker_v2
 
     def _upgrade_v3(text: str) -> str:
@@ -3638,10 +3825,362 @@ def patch_network_resilience(content: str, path: str) -> str:
             out = out.replace(old_anchor, new_block, 1)
         return out
 
-    if marker_v3 in content:
+    proxy_pool_block = (
+        '\n\n# --- SXNG Proxy Pool Rotation (v4) ---\n'
+        'import os as _sxng_net_os\n'
+        'import threading as _sxng_net_threading\n'
+        '\n'
+        '_PROXY_POOL_LOCK = _sxng_net_threading.Lock()\n'
+        '_PROXY_POOL_STATE: dict[str, dict[str, float]] = {}\n'
+        '_PROXY_FILE_CACHE: dict[str, t.Any] = {"path": None, "mtime": None, "raw": ""}\n'
+        '\n'
+        '\n'
+        'def _read_proxy_file() -> str:\n'
+        '    candidates = []\n'
+        '    _env_path = _sxng_net_os.environ.get("SEARXNG_PROXY_FILE", "").strip()\n'
+        '    if _env_path:\n'
+        '        candidates.append(_env_path)\n'
+        '    candidates.append(_sxng_net_os.path.join(_sxng_net_os.getcwd(), "config", "proxy_pool.txt"))\n'
+        '    try:\n'
+        '        _here = _sxng_net_os.path.dirname(_sxng_net_os.path.abspath(__file__))\n'
+        '        _root = _sxng_net_os.path.abspath(_sxng_net_os.path.join(_here, "..", "..", "..", "..", ".."))\n'
+        '        candidates.append(_sxng_net_os.path.join(_root, "config", "proxy_pool.txt"))\n'
+        '    except Exception:\n'
+        '        pass\n'
+        '    for _cand in candidates:\n'
+        '        try:\n'
+        '            _st = _sxng_net_os.stat(_cand)\n'
+        '        except OSError:\n'
+        '            continue\n'
+        '        if _PROXY_FILE_CACHE["path"] == _cand and _PROXY_FILE_CACHE["mtime"] == _st.st_mtime_ns:\n'
+        '            return _PROXY_FILE_CACHE["raw"]\n'
+        '        try:\n'
+        '            with open(_cand, "r", encoding="utf-8") as _fh:\n'
+        '                _raw = _fh.read()\n'
+        '        except OSError:\n'
+        '            continue\n'
+        '        _PROXY_FILE_CACHE["path"] = _cand\n'
+        '        _PROXY_FILE_CACHE["mtime"] = _st.st_mtime_ns\n'
+        '        _PROXY_FILE_CACHE["raw"] = _raw\n'
+        '        return _raw\n'
+        '    return ""\n'
+        '\n'
+        '\n'
+        'def _get_proxy_pool() -> tuple[str, ...]:\n'
+        '    """Egress proxy pool from SEARXNG_PROXY_POOL env or config/proxy_pool.txt."""\n'
+        '    _raw = _sxng_net_os.environ.get("SEARXNG_PROXY_POOL", "") or _read_proxy_file()\n'
+        '    if not _raw or not _raw.strip():\n'
+        '        return ()\n'
+        '    _entries: list[str] = []\n'
+        '    _seen: set[str] = set()\n'
+        '    for _line in _raw.replace(",", "\\n").replace(";", "\\n").splitlines():\n'
+        '        _item = _line.split("#", 1)[0].strip()\n'
+        '        if not _item:\n'
+        '            continue\n'
+        '        if "://" not in _item:\n'
+        '            _item = "http://" + _item\n'
+        '        if _item not in _seen:\n'
+        '            _seen.add(_item)\n'
+        '            _entries.append(_item)\n'
+        '    return tuple(_entries)\n'
+        '\n'
+        '\n'
+        'def _pick_pool_proxy() -> str | None:\n'
+        '    _pool = _get_proxy_pool()\n'
+        '    if not _pool:\n'
+        '        return None\n'
+        '    _now = _sxng_net_time.monotonic()\n'
+        '    with _PROXY_POOL_LOCK:\n'
+        '        for _url in _pool:\n'
+        '            if _url not in _PROXY_POOL_STATE:\n'
+        '                _PROXY_POOL_STATE[_url] = {"fails": 0.0, "cooldown_until": 0.0, "last_used": 0.0}\n'
+        '        _usable = [u for u in _pool if _PROXY_POOL_STATE[u]["cooldown_until"] <= _now]\n'
+        '        if not _usable:\n'
+        '            _usable = sorted(_pool, key=lambda u: _PROXY_POOL_STATE[u]["cooldown_until"])[:1]\n'
+        '        _usable.sort(key=lambda u: _PROXY_POOL_STATE[u]["last_used"])\n'
+        '        _chosen = _usable[0]\n'
+        '        _PROXY_POOL_STATE[_chosen]["last_used"] = _now + 0.000001\n'
+        '        return _chosen\n'
+        '\n'
+        '\n'
+        'def _penalize_proxy(proxy_url: str | None, *, base: float = 45.0, cap: float = 900.0) -> None:\n'
+        '    if not proxy_url:\n'
+        '        return\n'
+        '    _now = _sxng_net_time.monotonic()\n'
+        '    with _PROXY_POOL_LOCK:\n'
+        '        _st = _PROXY_POOL_STATE.setdefault(proxy_url, {"fails": 0.0, "cooldown_until": 0.0, "last_used": 0.0})\n'
+        '        _st["fails"] = min(_st["fails"] + 1.0, 8.0)\n'
+        '        _delay = min(cap, base * (2.0 ** (_st["fails"] - 1.0)))\n'
+        '        _st["cooldown_until"] = _now + _delay + _sxng_net_random.uniform(0.0, 5.0)\n'
+        '\n'
+        '\n'
+        'def _reward_proxy(proxy_url: str | None) -> None:\n'
+        '    if not proxy_url:\n'
+        '        return\n'
+        '    with _PROXY_POOL_LOCK:\n'
+        '        _st = _PROXY_POOL_STATE.get(proxy_url)\n'
+        '        if _st is not None:\n'
+        '            _st["fails"] = max(0.0, _st["fails"] - 0.5)\n'
+        '\n'
+    )
+
+    challenge_fn_v4 = (
+        "def _is_hard_challenge_response(response: t.Any) -> bool:\n"
+        "    try:\n"
+        '        txt = (response.text or "")[:32768]\n'
+        "        if not txt:\n"
+        "            return False\n"
+        "        for _marker in _CHALLENGE_MARKERS:\n"
+        "            if _marker in txt:\n"
+        "                return True\n"
+        '        if len(txt) < 20000 and "g-recaptcha" in txt and "captcha" in txt.lower():\n'
+        "            return True\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return False\n\n\n"
+        "_CHALLENGE_MARKERS = (\n"
+        "    '<span class=\"cf-error-code\">1020</span>',\n"
+        "    '\"https://www.google.com/recaptcha/',\n"
+        "    '\"https://www.recaptcha.net/recaptcha/',\n"
+        "    '__cf_chl_jschl_tk__=',\n"
+        "    '__cf_chl_captcha_tk__=',\n"
+        "    'captcha-delivery.com',\n"
+        "    'cf-mitigated',\n"
+        "    '/cdn-cgi/challenge-platform/',\n"
+        "    '<title>Just a moment...</title>',\n"
+        "    'Attention Required! | Cloudflare',\n"
+        "    'challenges.cloudflare.com/turnstile',\n"
+        "    'cf-turnstile',\n"
+        "    'h-captcha',\n"
+        "    'px-captcha',\n"
+        "    'Our systems have detected unusual traffic',\n"
+        "    'Please verify you are a human',\n"
+        ")\n"
+    )
+
+    def _upgrade_v4(text: str) -> str:
+        if marker_v4 in text or marker_v3 not in text:
+            return text
+        out = text.replace(marker_v3, marker_v4, 1)
+
+        # 1) Broaden anti-bot challenge detection (Cloudflare, reCAPTCHA, hCaptcha, Turnstile, DataDome, PerimeterX, Google sorry).
+        if "_CHALLENGE_MARKERS" not in out:
+            out = re.sub(
+                r"(?s)def _is_hard_challenge_response\(response: t\.Any\) -> bool:.*?\n    return False\n",
+                challenge_fn_v4,
+                out,
+                count=1,
+            )
+
+        # 2) Inject the egress proxy pool helpers after the impersonation pool.
+        if "_get_proxy_pool" not in out:
+            anchor_imp = "_IMPERSONATE_POOL: tuple[str, ...] = _get_impersonate_pool()\n\n"
+            if anchor_imp in out:
+                out = out.replace(anchor_imp, anchor_imp + proxy_pool_block, 1)
+            else:
+                anchor_fn = "def _parse_short_retry_after(response: t.Any) -> float | None:\n"
+                if anchor_fn in out:
+                    out = out.replace(anchor_fn, proxy_pool_block + "\n" + anchor_fn, 1)
+
+        # 3) Health-aware proxy selection in get_client().
+        old_proxy_pick = (
+            "        local_address = next(self._local_addresses_cycle)\n"
+            "        proxies = next(self._proxies_cycle)  # is a tuple so it can be part of the key\n"
+        )
+        new_proxy_pick = (
+            "        local_address = next(self._local_addresses_cycle)\n"
+            "        _pool_proxy = _pick_pool_proxy()\n"
+            "        if _pool_proxy is not None:\n"
+            "            proxies = (('all://', _pool_proxy),)  # is a tuple so it can be part of the key\n"
+            "        else:\n"
+            "            proxies = next(self._proxies_cycle)  # is a tuple so it can be part of the key\n"
+        )
+        if old_proxy_pick in out:
+            out = out.replace(old_proxy_pick, new_proxy_pick, 1)
+        old_return_client = (
+            "            self._clients[key] = client\n"
+            "        return self._clients[key]\n"
+        )
+        new_return_client = (
+            "            self._clients[key] = client\n"
+            "        _cl = self._clients[key]\n"
+            "        try:\n"
+            "            _cl._sxng_proxy_url = _pool_proxy\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        return _cl\n"
+        )
+        if old_return_client in out:
+            out = out.replace(old_return_client, new_return_client, 1)
+
+        # 4) Rotate egress proxy on 429/503/403/anti-bot challenges; reward healthy proxies on success.
+        old_guard = (
+            "        _did_429_retry = False\n"
+            "        while retries >= 0:  # pragma: no cover\n"
+        )
+        new_guard = (
+            "        _did_429_retry = False\n"
+            "        _did_proxy_switch = False\n"
+            "        while retries >= 0:  # pragma: no cover\n"
+        )
+        if old_guard in out and "_did_proxy_switch = False\n        while retries" not in out:
+            out = out.replace(old_guard, new_guard, 1)
+
+        old_429_block = (
+            "                if response.status_code in (429, 503):\n"
+            "                    self._cooldown_until = _sxng_net_time.monotonic() + 30.0\n"
+            "                    _cur_imp = kwargs_clients.get('impersonate')\n"
+            "                    if (\n"
+            "                        not _did_429_retry\n"
+            "                        and _cur_imp not in ('none', '')\n"
+            "                        and len(_IMPERSONATE_POOL) > 1\n"
+            "                        and not _is_hard_challenge_response(response)\n"
+            "                    ):\n"
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        _req_to = kwargs.get('timeout')\n"
+            "                        _to_ok = True\n"
+            "                        if isinstance(_req_to, (int, float)) and not isinstance(_req_to, bool) and _req_to > 0:\n"
+            "                            _to_ok = (_req_to - (response.elapsed.total_seconds() if getattr(response, 'elapsed', None) is not None else 0.0)) > (float(_ra if _ra is not None else 0.4) + 0.8)\n"
+            "                        if _to_ok and (_ra is None or _ra <= 2.5):\n"
+            "                            _wait_s = min(_ra if _ra is not None else 0.4, 2.0) + _sxng_net_random.uniform(0.1, 0.45)\n"
+            "                            _did_429_retry = True\n"
+            "                            _alts = [p for p in _IMPERSONATE_POOL if p != (_cur_imp or DEFAULT_IMPERSONATE)]\n"
+            "                            kwargs_clients['impersonate'] = _sxng_net_random.choice(_alts)\n"
+            "                            self._logger.debug('Retrying %s after %s with profile %s (wait %.2fs)', url, response.status_code, kwargs_clients['impersonate'], _wait_s)\n"
+            "                            await asyncio.sleep(_wait_s)\n"
+            "                            continue\n"
+            "                if response.status_code in (403, 405) and not _did_429_retry:\n"
+            "                    _cur_imp = kwargs_clients.get('impersonate')\n"
+            "                    if (\n"
+            "                        _cur_imp not in ('none', '')\n"
+            "                        and len(_IMPERSONATE_POOL) > 1\n"
+            "                        and not _is_hard_challenge_response(response)\n"
+            "                    ):\n"
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        if _ra is None or _ra <= 2.5:\n"
+            "                            _did_429_retry = True\n"
+            "                            _alts = [p for p in _IMPERSONATE_POOL if p != (_cur_imp or DEFAULT_IMPERSONATE)]\n"
+            "                            kwargs_clients['impersonate'] = _sxng_net_random.choice(_alts)\n"
+            "                            await client.aclose()\n"
+            "                            self._logger.debug('Retrying %s after %s with profile %s', url, response.status_code, kwargs_clients['impersonate'])\n"
+            "                            await asyncio.sleep(_sxng_net_random.uniform(0.25, 0.6))\n"
+            "                            continue\n"
+            "                if self.is_valid_response(response) or retries <= 0:\n"
+            "                    return self.patch_response(response, do_raise_for_httperror)\n"
+            "                await client.aclose()\n"
+        )
+        new_429_block = (
+            "                _hard_ch = _is_hard_challenge_response(response)\n"
+            "                if response.status_code < 400 and not _hard_ch:\n"
+            "                    _reward_proxy(getattr(client, '_sxng_proxy_url', None))\n"
+            "                if response.status_code in (429, 503) or _hard_ch:\n"
+            "                    _pool_on = len(_get_proxy_pool()) > 1\n"
+            "                    self._cooldown_until = _sxng_net_time.monotonic() + (2.0 if _pool_on else 30.0)\n"
+            "                    _cur_imp = kwargs_clients.get('impersonate')\n"
+            "                    _cur_proxy = getattr(client, '_sxng_proxy_url', None)\n"
+            "                    _switched_proxy = False\n"
+            "                    if _cur_proxy and _pool_on and not _did_proxy_switch:\n"
+            "                        _did_proxy_switch = True\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                        await client.aclose()\n"
+            "                        _switched_proxy = True\n"
+            "                    if (\n"
+            "                        not _did_429_retry\n"
+            "                        and _cur_imp not in ('none', '')\n"
+            "                        and len(_IMPERSONATE_POOL) > 1\n"
+            "                        and not _hard_ch\n"
+            "                    ):\n"
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        _req_to = kwargs.get('timeout')\n"
+            "                        _to_ok = True\n"
+            "                        if isinstance(_req_to, (int, float)) and not isinstance(_req_to, bool) and _req_to > 0:\n"
+            "                            _to_ok = (_req_to - (response.elapsed.total_seconds() if getattr(response, 'elapsed', None) is not None else 0.0)) > (float(_ra if _ra is not None else 0.4) + 0.8)\n"
+            "                        if _to_ok and (_ra is None or _ra <= 2.5):\n"
+            "                            _wait_s = min(_ra if _ra is not None else 0.4, 2.0) + _sxng_net_random.uniform(0.1, 0.45)\n"
+            "                            _did_429_retry = True\n"
+            "                            _alts = [p for p in _IMPERSONATE_POOL if p != (_cur_imp or DEFAULT_IMPERSONATE)]\n"
+            "                            kwargs_clients['impersonate'] = _sxng_net_random.choice(_alts)\n"
+            "                            self._logger.debug('Retrying %s after %s with profile %s (wait %.2fs)', url, response.status_code, kwargs_clients['impersonate'], _wait_s)\n"
+            "                            if _switched_proxy:\n"
+            "                                continue\n"
+            "                            await asyncio.sleep(_wait_s)\n"
+            "                            continue\n"
+            "                    if _switched_proxy:\n"
+            "                        self._logger.debug('Rotated egress proxy after %s for %s', response.status_code, url)\n"
+            "                        await asyncio.sleep(_sxng_net_random.uniform(0.2, 0.5))\n"
+            "                        continue\n"
+            "                if response.status_code in (403, 405):\n"
+            "                    _cur_imp = kwargs_clients.get('impersonate')\n"
+            "                    _cur_proxy = getattr(client, '_sxng_proxy_url', None)\n"
+            "                    _switched_proxy = False\n"
+            "                    if _cur_proxy and len(_get_proxy_pool()) > 1 and not _did_proxy_switch:\n"
+            "                        _did_proxy_switch = True\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                        await client.aclose()\n"
+            "                        _switched_proxy = True\n"
+            "                    if (\n"
+            "                        not _did_429_retry\n"
+            "                        and _cur_imp not in ('none', '')\n"
+            "                        and len(_IMPERSONATE_POOL) > 1\n"
+            "                        and not _is_hard_challenge_response(response)\n"
+            "                    ):\n"
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        if _ra is None or _ra <= 2.5:\n"
+            "                            _did_429_retry = True\n"
+            "                            _alts = [p for p in _IMPERSONATE_POOL if p != (_cur_imp or DEFAULT_IMPERSONATE)]\n"
+            "                            kwargs_clients['impersonate'] = _sxng_net_random.choice(_alts)\n"
+            "                            await client.aclose()\n"
+            "                            self._logger.debug('Retrying %s after %s with profile %s', url, response.status_code, kwargs_clients['impersonate'])\n"
+            "                            if _switched_proxy:\n"
+            "                                continue\n"
+            "                            await asyncio.sleep(_sxng_net_random.uniform(0.25, 0.6))\n"
+            "                            continue\n"
+            "                    if _switched_proxy:\n"
+            "                        self._logger.debug('Rotated egress proxy after %s for %s', response.status_code, url)\n"
+            "                        await asyncio.sleep(_sxng_net_random.uniform(0.15, 0.45))\n"
+            "                        continue\n"
+            "                if self.is_valid_response(response) or retries <= 0:\n"
+            "                    return self.patch_response(response, do_raise_for_httperror)\n"
+            "                await client.aclose()\n"
+        )
+        if old_429_block in out:
+            out = out.replace(old_429_block, new_429_block, 1)
+
+        # 5) Penalize the current egress proxy on connection failures so the pool rotates away from dead proxies.
+        old_disconnect = (
+            "            except CurlConnectionError as e:\n"
+            "                if not was_disconnected:\n"
+        )
+        new_disconnect = (
+            "            except CurlConnectionError as e:\n"
+            "                _penalize_proxy(getattr(client, '_sxng_proxy_url', None), base=15.0, cap=120.0)\n"
+            "                if not was_disconnected:\n"
+        )
+        if old_disconnect in out and "_penalize_proxy(getattr(client, '_sxng_proxy_url', None), base=15.0" not in out:
+            out = out.replace(old_disconnect, new_disconnect, 1)
+        old_req_exc = (
+            "            except RequestException as e:\n"
+            "                if retries <= 0:\n"
+            "                    raise e\n"
+        )
+        new_req_exc = (
+            "            except RequestException as e:\n"
+            "                _penalize_proxy(getattr(client, '_sxng_proxy_url', None), base=15.0, cap=120.0)\n"
+            "                if retries <= 0:\n"
+            "                    raise e\n"
+        )
+        if old_req_exc in out and "_penalize_proxy(getattr(client, '_sxng_proxy_url', None), base=15.0" not in out.replace(new_disconnect, "", 1):
+            out = out.replace(old_req_exc, new_req_exc, 1)
+
+        return out
+
+    if marker_v4 in content:
         return "ALREADY_APPLIED"
+    if marker_v3 in content:
+        upgraded = _upgrade_v4(content)
+        return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v2 in content:
-        upgraded = _upgrade_v3(content)
+        upgraded = _upgrade_v4(_upgrade_v3(content))
         return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v1 in content:
         content = content.replace(marker_v1, marker, 1)
@@ -3672,7 +4211,7 @@ def patch_network_resilience(content: str, path: str) -> str:
             "                        if _to_ok and (_ra is None or _ra <= 2.5):\n",
             1,
         )
-        return _upgrade_v3(content)
+        return _upgrade_v4(_upgrade_v3(content))
 
     helper_block = f"""
 
@@ -3829,7 +4368,7 @@ def _is_hard_challenge_response(response: t.Any) -> bool:
     if old_call in updated:
         updated = updated.replace(old_call, new_call, 1)
 
-    updated = _upgrade_v3(updated)
+    updated = _upgrade_v4(_upgrade_v3(updated))
     return "ALREADY_APPLIED" if updated == content else updated
 
 
@@ -4133,11 +4672,11 @@ PATCH_SPECS = [
     PatchSpec(
         name="raise_for_httperror",
         target_path=os.path.join(SITE_PACKAGES, "searx", "network", "raise_for_httperror.py"),
-        description="network/raise_for_httperror.py (attach response for Retry-After)",
+        description="network/raise_for_httperror.py (Retry-After attach + generic anti-bot page detection)",
         patch_func=patch_raise_for_httperror,
         severity=PatchSeverity.FEATURE,
         required_file=True,
-        expected_anchors=["_exc.response = resp"],
+        expected_anchors=["_exc.response = resp", "raise_for_block_page"],
         diagnostic_hint="Attaches response object to SearxEngine* exceptions so online.py can inspect Retry-After headers.",
     ),
     PatchSpec(
