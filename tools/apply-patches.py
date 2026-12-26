@@ -1410,6 +1410,7 @@ def patch_webapp_scrape_route(content, path):
         "return True  # fail-closed on DNS resolution failure",
         "v25-hardened-scrape-fix",
         "v26-decomp-bomb-fix",
+        "v27-browser-tls-scrape-fix",
     ]
     if all(anchor in content for anchor in required_anchors) and (
         "def pinned_dns(" not in content or "prev_pin = getattr(_thread_local_dns, 'pin', None)" in content
@@ -1473,6 +1474,17 @@ def patch_webapp_scrape_route(content, path):
     scrape_route_code = r'''
 
 # --- GenAI Scrape Helpers ---
+# v27-browser-tls-scrape-fix
+import logging as _sxng_scrape_logging
+
+
+class _SxngQuietTrafilaturaEmptyLinks(_sxng_scrape_logging.Filter):
+    def filter(self, record):
+        return 'empty link:' not in record.getMessage()
+
+
+_sxng_scrape_logging.getLogger('trafilatura.xml').addFilter(_SxngQuietTrafilaturaEmptyLinks())
+
 # v23-hardened-scrape-fix
 # v20-redosos-scrape-fix: the former chained regex tag substitutions
 # (case-insensitive script/style/noscript/iframe/template removal plus a
@@ -2265,6 +2277,60 @@ def scrape():
             except Exception as e:
                 raise RuntimeError(f'DNS resolution failed for {host}: {e}')
 
+        def _curl_cffi_fallback(start_url, start_headers):
+            """Browser-TLS fallback pinned to validated IPs via CURLOPT_RESOLVE."""
+            try:
+                from curl_cffi import CurlOpt
+                from curl_cffi import requests as cffi_requests
+            except Exception:
+                return None
+            cur = start_url
+            hdrs = dict(start_headers)
+            for _ in range(5):
+                rem = _redirect_deadline - time.monotonic()
+                if rem <= 0:
+                    raise httpx.TimeoutException('Scrape redirect deadline exceeded')
+                fb_ips, fb_host, fb_port, fb_url = _get_safe_ip_url(cur)
+                opts = {
+                    CurlOpt.RESOLVE: [f'{fb_host}:{fb_port}:{ip}' for ip in fb_ips],
+                    CurlOpt.NOPROXY: '*',
+                    CurlOpt.PROXY: '',
+                    CurlOpt.DNS_CACHE_TIMEOUT: 0,
+                }
+                try:
+                    fb_resp = cffi_requests.get(
+                        fb_url,
+                        headers=hdrs,
+                        impersonate='chrome',
+                        allow_redirects=False,
+                        verify=verify_ssl,
+                        timeout=max(0.1, rem),
+                        curl_options=opts,
+                    )
+                except Exception:
+                    return None
+                if fb_resp.status_code in (301, 302, 303, 307, 308):
+                    loc = fb_resp.headers.get('location')
+                    if not loc or not loc.strip():
+                        return None
+                    try:
+                        cur = urllib.parse.urljoin(fb_url, loc.strip())
+                    except ValueError as exc:
+                        raise _ScrapeBlockedError(f'Invalid redirect URL: {exc}') from exc
+                    continue
+                body = fb_resp.content or b''
+                if len(body) > 5 * 1024 * 1024:
+                    raise _ScrapeResponseTooLargeError()
+                enc = 'utf-8'
+                _m = re.search(r'charset=([A-Za-z0-9_.-]+)', str(fb_resp.headers.get('content-type') or '').lower())
+                if _m:
+                    enc = _m.group(1)
+                try:
+                    return body.decode(enc, errors='replace')
+                except LookupError:
+                    return body.decode('utf-8', errors='replace')
+            return None
+
         try:
             _env_dur = float(os.environ.get('SEARXNG_SCRAPE_MAX_DURATION', '15.0'))
             _redirect_budget = _env_dur if (math.isfinite(_env_dur) and _env_dur > 0) else 15.0
@@ -2287,6 +2353,12 @@ def scrape():
                 'User-Agent': ua,
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
+                'Accept-Encoding': 'gzip, deflate, identity',
+                'Upgrade-Insecure-Requests': '1',
+                'Sec-Fetch-Dest': 'document',
+                'Sec-Fetch-Mode': 'navigate',
+                'Sec-Fetch-Site': 'none',
+                'Sec-Fetch-User': '?1',
             }
 
             remaining_dur = _redirect_deadline - time.monotonic()
@@ -2330,6 +2402,10 @@ def scrape():
                         _rem_after = _redirect_deadline - time.monotonic()
                         if _ra_sec is not None and _ra_sec <= 2.5 and _rem_after > (_ra_sec + 1.0):
                             _retry_wait = max(0.25, _ra_sec)
+                    if response.status_code in (403, 405, 429, 500, 502, 503, 504):
+                        _fb_text = _curl_cffi_fallback(current_url, headers)
+                        if _fb_text is not None:
+                            return _fb_text
                     if _retry_wait is None:
                         if response.status_code not in (301, 302, 303, 307, 308):
                             response.raise_for_status()
@@ -3513,13 +3589,60 @@ def patch_webapp_lightweight_runtime(content: str, path: str) -> str:
     return "ALREADY_APPLIED" if updated == content else updated
 
 
-# --- Patch 20: network/network.py (429/503 smart retry, TLS fingerprint rotation & rate pacing) ---
+# --- Patch 20: network/network.py (403/405/429/503 smart retry, TLS fingerprint rotation & rate pacing) ---
 def patch_network_resilience(content: str, path: str) -> str:
-    """Add bounded 429/503 retry with curl_cffi browser profile rotation and cooldown pacing."""
+    """Add bounded 403/405/429/503 retry with curl_cffi browser profile rotation and cooldown pacing."""
     marker_v1 = "# --- SXNG Network 429 Resilience ---"
-    marker = "# --- SXNG Network 429 Resilience v2 ---"
-    if marker in content:
+    marker_v2 = "# --- SXNG Network 429 Resilience v2 ---"
+    marker_v3 = "# --- SXNG Network 429 Resilience v3 ---"
+    marker = marker_v2
+
+    def _upgrade_v3(text: str) -> str:
+        if marker_v3 in text or marker_v2 not in text:
+            return text
+        out = text.replace(marker_v2, marker_v3, 1)
+        out = out.replace(
+            '        if "__cf_chl_jschl_tk__=" in txt or "__cf_chl_captcha_tk__=" in txt:\n            return True\n',
+            '        if "__cf_chl_jschl_tk__=" in txt or "__cf_chl_captcha_tk__=" in txt:\n            return True\n'
+            '        if "captcha-delivery.com" in txt or "cf-mitigated" in txt:\n            return True\n',
+            1,
+        )
+        out = out.replace(
+            '                self._logger.warning(f"HTTP Request failed: {method} {url}")\n',
+            "                if response.status_code in (403, 405, 429):\n"
+            '                    self._logger.debug("HTTP Request denied: %s %s (%s)", method, url, response.status_code)\n'
+            "                else:\n"
+            '                    self._logger.warning(f"HTTP Request failed: {method} {url}")\n',
+            1,
+        )
+        old_anchor = "                if self.is_valid_response(response) or retries <= 0:\n"
+        new_block = (
+            "                if response.status_code in (403, 405) and not _did_429_retry:\n"
+            "                    _cur_imp = kwargs_clients.get('impersonate')\n"
+            "                    if (\n"
+            "                        _cur_imp not in ('none', '')\n"
+            "                        and len(_IMPERSONATE_POOL) > 1\n"
+            "                        and not _is_hard_challenge_response(response)\n"
+            "                    ):\n"
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        if _ra is None or _ra <= 2.5:\n"
+            "                            _did_429_retry = True\n"
+            "                            _alts = [p for p in _IMPERSONATE_POOL if p != (_cur_imp or DEFAULT_IMPERSONATE)]\n"
+            "                            kwargs_clients['impersonate'] = _sxng_net_random.choice(_alts)\n"
+            "                            await client.aclose()\n"
+            "                            self._logger.debug('Retrying %s after %s with profile %s', url, response.status_code, kwargs_clients['impersonate'])\n"
+            "                            await asyncio.sleep(_sxng_net_random.uniform(0.25, 0.6))\n"
+            "                            continue\n" + old_anchor
+        )
+        if "response.status_code in (403, 405)" not in out and old_anchor in out:
+            out = out.replace(old_anchor, new_block, 1)
+        return out
+
+    if marker_v3 in content:
         return "ALREADY_APPLIED"
+    if marker_v2 in content:
+        upgraded = _upgrade_v3(content)
+        return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v1 in content:
         content = content.replace(marker_v1, marker, 1)
         content = content.replace(
@@ -3549,7 +3672,7 @@ def patch_network_resilience(content: str, path: str) -> str:
             "                        if _to_ok and (_ra is None or _ra <= 2.5):\n",
             1,
         )
-        return content
+        return _upgrade_v3(content)
 
     helper_block = f"""
 
@@ -3706,6 +3829,7 @@ def _is_hard_challenge_response(response: t.Any) -> bool:
     if old_call in updated:
         updated = updated.replace(old_call, new_call, 1)
 
+    updated = _upgrade_v3(updated)
     return "ALREADY_APPLIED" if updated == content else updated
 
 
@@ -3839,6 +3963,75 @@ def _compute_result_relevance_multiplier(query: str, result: t.Any) -> float:
         return content
     updated = updated.replace(old_close, new_close, 1)
     return updated
+
+
+# --- Patch 22-24: engine resilience for Brave, Mojeek and Qwant ---
+def patch_brave_engine(content: str, path: str) -> str:
+    """Force HTTP/2 for Brave; HTTP/3 reliably triggers 405/429 anti-bot responses."""
+    if "enable_http3 = False" in content:
+        return "ALREADY_APPLIED"
+    if "enable_http3 = True" not in content:
+        return content
+    return content.replace(
+        "enable_http3 = True",
+        "enable_http3 = False  # SXNG Windows: HTTP/3 triggers Brave 405/429; HTTP/2 succeeds",
+        1,
+    )
+
+
+def patch_mojeek_engine(content: str, path: str) -> str:
+    """Fix missing logger import and classify IP-level 403 with a long cooldown."""
+    marker = "# --- SXNG Mojeek anti-bot 403 handling ---"
+    if marker in content:
+        return "ALREADY_APPLIED"
+    updated = content
+    if "from searx import logger\n" not in updated:
+        anchor = "from searx.enginelib import EngineCache\n"
+        if anchor not in updated:
+            return content
+        updated = updated.replace(anchor, "from searx import logger\n" + anchor, 1)
+    updated = updated.replace(
+        "from searx.exceptions import SearxEngineAPIException\n",
+        "from searx.exceptions import SearxEngineAPIException, SearxEngineAccessDeniedException\n",
+        1,
+    )
+    old_req = '    params["url"] = f"{base_url}/search?{urlencode(args)}"\n'
+    new_req = '    params["raise_for_httperror"] = False\n' + old_req
+    if old_req in updated and 'params["raise_for_httperror"] = False' not in updated:
+        updated = updated.replace(old_req, new_req, 1)
+    old_resp = 'def response(resp: "SXNG_Response") -> EngineResults:\n    dom = resp.html()\n'
+    new_resp = (
+        'def response(resp: "SXNG_Response") -> EngineResults:\n'
+        "    " + marker + "\n"
+        "    if resp.status_code >= 300:\n"
+        '        if resp.status_code == 403 and "automated queries" in (resp.text or ""):\n'
+        '            CACHE.set("chllg", None)\n'
+        "            raise SearxEngineAccessDeniedException(suspended_time=3600)\n"
+        "        from searx.network import raise_for_httperror\n"
+        "        raise_for_httperror(resp)\n"
+        "    dom = resp.html()\n"
+    )
+    if old_resp not in updated:
+        return content
+    updated = updated.replace(old_resp, new_resp, 1)
+    return updated if updated != content else "ALREADY_APPLIED"
+
+
+def patch_qwant_engine(content: str, path: str) -> str:
+    """Invalidate stale DataDome cookies on 403 and back off longer for IP blocks."""
+    marker = "# --- SXNG Qwant DataDome recovery ---"
+    if marker in content:
+        return "ALREADY_APPLIED"
+    old = "        if resp.status_code == 403:\n            raise SearxEngineAccessDeniedException()\n"
+    new = (
+        "        if resp.status_code == 403:\n"
+        "            " + marker + "\n"
+        '            CACHE.set("datadome", None)\n'
+        "            raise SearxEngineAccessDeniedException(suspended_time=1800)\n"
+    )
+    if old not in content:
+        return content
+    return content.replace(old, new, 1)
 
 
 PATCH_SPECS = [
@@ -4177,7 +4370,40 @@ PATCH_SPECS = [
         severity=PatchSeverity.FEATURE,
         required_file=True,
         expected_anchors=["class Network:", "async def call_client("],
-        diagnostic_hint="Adds single bounded retry with curl_cffi browser profile rotation on transient 429/503.",
+        diagnostic_hint="Adds single bounded retry with curl_cffi browser profile rotation on 403/405/429/503.",
+    ),
+    PatchSpec(
+        name="brave_engine_http2",
+        target_path=os.path.join(SITE_PACKAGES, "searx", "engines", "brave.py"),
+        description="engines/brave.py (HTTP/2 instead of HTTP/3 to avoid 405/429)",
+        patch_func=patch_brave_engine,
+        severity=PatchSeverity.OPTIONAL,
+        required_file=False,
+        expected_anchors=["enable_http3 = True"],
+        diagnostic_hint="Brave returns 405/429 on HTTP/3; forcing enable_http3=False uses reliable HTTP/2.",
+    ),
+    PatchSpec(
+        name="mojeek_engine_antimbot",
+        target_path=os.path.join(SITE_PACKAGES, "searx", "engines", "mojeek.py"),
+        description="engines/mojeek.py (logger import & fast-fail on IP-level 403)",
+        patch_func=patch_mojeek_engine,
+        severity=PatchSeverity.OPTIONAL,
+        required_file=False,
+        expected_anchors=[
+            "from searx.enginelib import EngineCache",
+            'def response(resp: "SXNG_Response") -> EngineResults:',
+        ],
+        diagnostic_hint="Fixes missing logger import and suspends Mojeek for 1h on network-level automated-query 403.",
+    ),
+    PatchSpec(
+        name="qwant_engine_datadome",
+        target_path=os.path.join(SITE_PACKAGES, "searx", "engines", "qwant.py"),
+        description="engines/qwant.py (clear invalid DataDome cookie & back off on 403)",
+        patch_func=patch_qwant_engine,
+        severity=PatchSeverity.OPTIONAL,
+        required_file=False,
+        expected_anchors=["if resp.status_code == 403:"],
+        diagnostic_hint="Invalidates cached DataDome cookies on 403 and suspends Qwant for 30m on IP blocks.",
     ),
     PatchSpec(
         name="search_query_attach",

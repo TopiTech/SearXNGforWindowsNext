@@ -6,3 +6,5 @@ tzdata; platform_system == "Windows"
 trafilatura>=1.12.0
 idna>=3.7
 httpx>=0.28.1
+# trafilatura/downloads.py imports urllib3.contrib.socks (needs PySocks)
+PySocks>=1.7.1

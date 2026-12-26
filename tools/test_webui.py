@@ -3596,5 +3596,73 @@ class TestAutonomousFixCyclePhase56Regressions(unittest.TestCase):
         self.assertNotIn("/* var a = 1; */", out)
 
 
+class TestWebUIScrapeBrowserTLSFallback(unittest.TestCase):
+    def test_trafilatura_empty_link_filter(self) -> None:
+        import logging
+
+        flt = webui_next._QuietTrafilaturaEmptyLinks()
+        empty = logging.LogRecord("trafilatura.xml", logging.WARNING, "", 0, "empty link: %s", ("<a/>",), None)
+        other = logging.LogRecord("trafilatura.xml", logging.WARNING, "", 0, "invalid XML: %s", ("x",), None)
+        self.assertFalse(flt.filter(empty))
+        self.assertTrue(flt.filter(other))
+
+    def test_direct_scrape_curl_cffi_fallback_pins_dns(self) -> None:
+        import contextlib
+        import socket
+        import threading
+
+        import httpx
+        from curl_cffi import CurlOpt
+
+        class _FakeResponse:
+            def __init__(self):
+                self.status_code = 403
+                self.headers: dict[str, str] = {}
+
+            def raise_for_status(self):
+                raise httpx.HTTPStatusError("403 Forbidden", request=MagicMock(), response=MagicMock())
+
+        class _FakeClient:
+            @contextlib.contextmanager
+            def stream(self, *args, **kwargs):
+                yield _FakeResponse()
+
+        fake_webapp = types.SimpleNamespace(
+            httpx=httpx,
+            _scrape_client_lock=threading.Lock(),
+            _scrape_clients={},
+            _scrape_client=None,
+            _scrape_client_verify_ssl=True,
+            pinned_dns=lambda *a: contextlib.nullcontext(),
+            _read_scrape_response=MagicMock(),
+            _is_blocked_scrape_host=MagicMock(return_value=False),
+            _is_reserved_scrape_host=MagicMock(return_value=False),
+            _is_ip_blocked=MagicMock(return_value=False),
+            _ScrapeBlockedError=ValueError,
+            _ScrapeResponseTooLargeError=RuntimeError,
+            trafilatura=None,
+        )
+        fb_resp = types.SimpleNamespace(
+            status_code=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            content=b"<html><body>fallback body</body></html>",
+        )
+        addr = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        with (
+            patch.object(httpx, "Client", return_value=_FakeClient()),
+            patch("curl_cffi.requests.get", return_value=fb_resp) as mock_get,
+            patch.object(socket, "getaddrinfo", return_value=[addr]),
+        ):
+            result = webui_next._scrape_url_direct(fake_webapp, "https://example.com/page", max_length=200, timeout=5.0)
+        self.assertIn("fallback body", result.get("content") or "")
+        self.assertEqual(result.get("error_code"), None)
+        mock_get.assert_called_once()
+        opts = mock_get.call_args.kwargs["curl_options"]
+        self.assertIn("example.com:443:93.184.216.34", opts[CurlOpt.RESOLVE])
+        self.assertEqual(opts[CurlOpt.NOPROXY], "*")
+        self.assertEqual(mock_get.call_args.kwargs["impersonate"], "chrome")
+        self.assertFalse(mock_get.call_args.kwargs["allow_redirects"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -796,6 +796,7 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
             "import zlib\n"
             "v25-hardened-scrape-fix\n"
             "v26-decomp-bomb-fix\n"
+            "v27-browser-tls-scrape-fix\n"
         )
         self.assertEqual(self.fn(content, "webapp.py"), "ALREADY_APPLIED")
 
@@ -5188,6 +5189,61 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
         src = Path("tools/apply-patches.py").read_text(encoding="utf-8")
         self.assertIn("iter_raw", src)
         self.assertIn("v26-decomp-bomb-fix", src)
+
+    def test_network_resilience_v3_upgrade_and_idempotency(self) -> None:
+        v2 = (
+            "# --- SXNG Network 429 Resilience v2 ---\n"
+            "def _is_hard_challenge_response(response):\n"
+            '        if "__cf_chl_jschl_tk__=" in txt or "__cf_chl_captcha_tk__=" in txt:\n            return True\n'
+            "class Network:\n"
+            "    def patch_response(self, response, do_raise_for_httperror):\n"
+            '                self._logger.warning(f"HTTP Request failed: {method} {url}")\n'
+            "    async def call_client(self, stream, method, url, **kwargs):\n"
+            "        while retries >= 0:\n"
+            "                if response.status_code in (429, 503):\n"
+            "                    pass\n"
+            "                if self.is_valid_response(response) or retries <= 0:\n"
+            "                    return self.patch_response(response, do_raise_for_httperror)\n"
+        )
+        v3 = apply_patches.patch_network_resilience(v2, "network.py")
+        self.assertIn("# --- SXNG Network 429 Resilience v3 ---", v3)
+        self.assertIn("response.status_code in (403, 405)", v3)
+        self.assertIn("captcha-delivery.com", v3)
+        self.assertIn('self._logger.debug("HTTP Request denied:', v3)
+        self.assertEqual(apply_patches.patch_network_resilience(v3, "network.py"), "ALREADY_APPLIED")
+
+    def test_engine_resilience_patches_and_idempotency(self) -> None:
+        brave = apply_patches.patch_brave_engine("enable_http3 = True\n", "brave.py")
+        self.assertIn("enable_http3 = False", brave)
+        self.assertEqual(apply_patches.patch_brave_engine(brave, "brave.py"), "ALREADY_APPLIED")
+
+        mojeek_src = (
+            "from searx.exceptions import SearxEngineAPIException\n"
+            "from searx.enginelib import EngineCache\n"
+            '    params["url"] = f"{base_url}/search?{urlencode(args)}"\n'
+            'def response(resp: "SXNG_Response") -> EngineResults:\n'
+            "    dom = resp.html()\n"
+        )
+        mojeek = apply_patches.patch_mojeek_engine(mojeek_src, "mojeek.py")
+        self.assertIn("from searx import logger\n", mojeek)
+        self.assertIn("SearxEngineAccessDeniedException(suspended_time=3600)", mojeek)
+        self.assertEqual(apply_patches.patch_mojeek_engine(mojeek, "mojeek.py"), "ALREADY_APPLIED")
+
+        qwant_src = "        if resp.status_code == 403:\n            raise SearxEngineAccessDeniedException()\n"
+        qwant = apply_patches.patch_qwant_engine(qwant_src, "qwant.py")
+        self.assertIn('CACHE.set("datadome", None)', qwant)
+        self.assertIn("suspended_time=1800", qwant)
+        self.assertEqual(apply_patches.patch_qwant_engine(qwant, "qwant.py"), "ALREADY_APPLIED")
+
+    def test_scrape_route_v27_browser_tls_fallback(self) -> None:
+        from pathlib import Path
+
+        src = Path("tools/apply-patches.py").read_text(encoding="utf-8")
+        self.assertIn("v27-browser-tls-scrape-fix", src)
+        self.assertIn("CurlOpt.RESOLVE", src)
+        self.assertIn("CurlOpt.NOPROXY", src)
+        reqs = Path("config/requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("PySocks", reqs)
 
 
 if __name__ == "__main__":

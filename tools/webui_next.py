@@ -62,6 +62,16 @@ import url_normalizer
 logger = logging.getLogger(__name__)
 
 
+class _QuietTrafilaturaEmptyLinks(logging.Filter):
+    """Drop noisy trafilatura 'empty link' warnings for icon/image anchor tags."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "empty link:" not in record.getMessage()
+
+
+logging.getLogger("trafilatura.xml").addFilter(_QuietTrafilaturaEmptyLinks())
+
+
 class _HTMLTextExtractor(HTMLParser):
     """Linear-time HTML-to-text extractor used by the scrape fallback path.
 
@@ -416,6 +426,17 @@ def _scrape_url_direct(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
         )
+        base_headers = {
+            "User-Agent": ua,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+            "Accept-Encoding": "gzip, deflate, identity",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+        }
         with webapp_mod._scrape_client_lock:
             clients_map = getattr(webapp_mod, "_scrape_clients", None)
             if isinstance(clients_map, dict):
@@ -527,8 +548,87 @@ def _scrape_url_direct(
                 chunks_b.append(ch)
             return b"".join(chunks_b)
 
+        def _parse_retry_after_seconds(raw_ra: Any) -> float | None:
+            raw = str(raw_ra or "").strip()
+            if not raw:
+                return 0.6
+            if raw.isascii() and raw.isdigit() and len(raw) <= 6:
+                return float(int(raw))
+            try:
+                import datetime
+                import email.utils
+
+                dt = email.utils.parsedate_to_datetime(raw)
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=datetime.UTC)
+                    return max(0.0, (dt - datetime.datetime.now(datetime.UTC)).total_seconds())
+            except TypeError, ValueError, OverflowError:
+                pass
+            return None
+
+        def _fetch_via_curl_cffi(start_url: str, start_headers: dict[str, str]):
+            """Browser-TLS fallback pinned to validated IPs via CURLOPT_RESOLVE.
+
+            HTTP/1.1 clients with a non-browser TLS fingerprint are blocked by
+            WAFs (Akamai, Varnish, Cloudflare).  curl_cffi impersonates a real
+            browser TLS/JA3/JA4 profile while CURLOPT_RESOLVE + NOPROXY keep
+            the SSRF DNS-validation and pinning guarantees intact.
+            """
+            try:
+                from curl_cffi import CurlOpt
+                from curl_cffi import requests as cffi_requests
+                from curl_cffi.requests.exceptions import RequestException as CffiRequestException
+            except ImportError:
+                return None
+            cur_url = start_url
+            cur_headers = dict(start_headers)
+            for _ in range(5):
+                remaining_s = redirect_deadline - time.monotonic()
+                if remaining_s <= 0:
+                    raise TimeoutError("Scrape redirect deadline exceeded")
+                fb_ips, fb_host, fb_port, fb_safe_url = _resolve_safe_ip(cur_url)
+                pin_options = {
+                    CurlOpt.RESOLVE: [f"{fb_host}:{fb_port}:{ip}" for ip in fb_ips],
+                    CurlOpt.NOPROXY: "*",
+                    CurlOpt.PROXY: "",
+                    CurlOpt.DNS_CACHE_TIMEOUT: 0,
+                }
+                try:
+                    fb_resp = cffi_requests.get(
+                        fb_safe_url,
+                        headers=cur_headers,
+                        impersonate="chrome",
+                        allow_redirects=False,
+                        verify=verify_ssl,
+                        timeout=max(0.5, remaining_s),
+                        curl_options=pin_options,
+                    )
+                except (CffiRequestException, OSError, ValueError) as cexc:
+                    logger.debug("curl_cffi scrape fallback failed for %s: %s", fb_safe_url[:120], cexc)
+                    return None
+                if fb_resp.status_code in (301, 302, 303, 307, 308):
+                    location = fb_resp.headers.get("location")
+                    if not location or not location.strip():
+                        return fb_resp.status_code, fb_resp.headers, b"", fb_safe_url
+                    try:
+                        next_url = urllib.parse.urljoin(fb_safe_url, location.strip())
+                    except ValueError as exc:
+                        raise blocked_exc_cls(f"Invalid redirect URL: {exc}") from exc
+                    if searxng_client._origin_tuple(next_url) != searxng_client._origin_tuple(cur_url):
+                        cur_headers.pop("If-None-Match", None)
+                        cur_headers.pop("If-Modified-Since", None)
+                    cur_url = next_url
+                    continue
+                fb_body = fb_resp.content or b""
+                if len(fb_body) > 5 * 1024 * 1024:
+                    raise too_large_exc_cls()
+                return fb_resp.status_code, fb_resp.headers, fb_body, fb_safe_url
+            raise RuntimeError("Too many redirects")
+
         cur_etag = etag
         cur_last_modified = last_modified
+        _retried_429 = False
         final_url = clean_url
         for _ in range(5):
             remaining_s = redirect_deadline - time.monotonic()
@@ -545,7 +645,7 @@ def _scrape_url_direct(
                 raise blocked_exc_cls(f"Blocked invalid scheme during redirect: {cur_parsed.scheme}")
             safe_ips, original_host, port, safe_url = _resolve_safe_ip(current_url)
             final_url = safe_url
-            headers = {"User-Agent": ua, "Accept-Encoding": "gzip, deflate, identity"}
+            headers = dict(base_headers)
             if cur_etag:
                 headers["If-None-Match"] = cur_etag
             if cur_last_modified:
@@ -556,51 +656,98 @@ def _scrape_url_direct(
             ):
                 if response.status_code == 304:
                     return {"url": clean_url, "content": "", "not_modified": True}
-                if response.status_code not in (301, 302, 303, 307, 308):
-                    response.raise_for_status()
-                    read_budget = max(0.1, redirect_deadline - time.monotonic())
-                    resp_headers = getattr(response, "headers", {}) or {}
-                    resp_content_type = str(resp_headers.get("content-type") or "").lower()
-                    resp_etag = str(resp_headers.get("etag") or "")
-                    resp_last_modified = str(resp_headers.get("last-modified") or "")
-                    resp_enc_hint = str(resp_headers.get("content-encoding") or "").strip().lower()
-                    is_pdf_hint = (
-                        "application/pdf" in resp_content_type
-                        or "application/x-pdf" in resp_content_type
-                        or "application/octet-stream" in resp_content_type
-                        or current_url.split("?", 1)[0].split("#", 1)[0].lower().endswith(".pdf")
-                    )
-                    if (is_pdf_hint or resp_enc_hint in ("gzip", "deflate")) and (
-                        hasattr(response, "iter_raw") or hasattr(response, "iter_bytes")
-                    ):
-                        raw_bytes_payload = _read_stream_bytes_bounded(response, min(read_budget, 15.0))
-                        if not content_extractor.is_pdf_payload(raw_bytes_payload, resp_content_type, current_url):
-                            resp_charset = getattr(response, "encoding", None) or "utf-8"
-                            try:
-                                downloaded = raw_bytes_payload.decode(resp_charset, errors="replace")
-                            except LookupError, ValueError:
-                                downloaded = raw_bytes_payload.decode("utf-8", errors="replace")
-                            raw_bytes_payload = None
-                    else:
-                        downloaded = webapp_mod._read_scrape_response(response, max_duration=min(read_budget, 15.0))
-                    break
-                location = response.headers.get("location")
-                if not location or not location.strip():
-                    raise RuntimeError(f"Redirect without Location header (status {response.status_code})")
-                try:
-                    next_url = urllib.parse.urljoin(safe_url, location.strip())
-                except ValueError as exc:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if not location or not location.strip():
+                        raise RuntimeError(f"Redirect without Location header (status {response.status_code})")
+                    try:
+                        next_url = urllib.parse.urljoin(safe_url, location.strip())
+                    except ValueError as exc:
+                        return {
+                            "url": clean_url,
+                            "content": "",
+                            "error": f"リダイレクト先URLが不正です: {exc}",
+                            "error_code": "blocked",
+                        }
+                    # Strip conditional cache headers on cross-origin redirects.
+                    if searxng_client._origin_tuple(next_url) != searxng_client._origin_tuple(current_url):
+                        cur_etag = ""
+                        cur_last_modified = ""
+                    current_url = next_url
+                    continue
+                if response.status_code in (403, 405, 429, 500, 502, 503, 504):
+                    fb = _fetch_via_curl_cffi(current_url, headers)
+                    if fb is not None:
+                        fb_status, fb_headers, fb_body, fb_url = fb
+                        if fb_status == 304:
+                            return {"url": clean_url, "content": "", "not_modified": True}
+                        if 200 <= fb_status < 300:
+                            resp_headers = fb_headers or {}
+                            resp_content_type = str(resp_headers.get("content-type") or "").lower()
+                            resp_etag = str(resp_headers.get("etag") or "")
+                            resp_last_modified = str(resp_headers.get("last-modified") or "")
+                            resp_enc_hint = ""
+                            final_url = fb_url
+                            if content_extractor.is_pdf_payload(fb_body, resp_content_type, current_url):
+                                raw_bytes_payload = fb_body
+                            else:
+                                m_charset = re.search(r"charset=([A-Za-z0-9_.-]+)", resp_content_type)
+                                fb_charset = m_charset.group(1) if m_charset else "utf-8"
+                                try:
+                                    downloaded = fb_body.decode(fb_charset, errors="replace")
+                                except LookupError, ValueError:
+                                    downloaded = fb_body.decode("utf-8", errors="replace")
+                            break
+                        logger.warning("Direct scrape HTTP %s for %s", fb_status, clean_url[:120])
+                        return {
+                            "url": clean_url,
+                            "content": "",
+                            "error_code": "fetch_error",
+                            "status_code": fb_status,
+                            "error": f"取得失敗: HTTP {fb_status} (サイト側のアクセス制限または一時エラー)。",
+                        }
+                    if response.status_code in (429, 503) and not _retried_429:
+                        ra_sec = _parse_retry_after_seconds(response.headers.get("retry-after"))
+                        rem_s = redirect_deadline - time.monotonic()
+                        if ra_sec is not None and ra_sec <= 2.5 and rem_s > ra_sec + 1.0:
+                            _retried_429 = True
+                            time.sleep(max(0.25, ra_sec))
+                            continue
+                    logger.warning("Direct scrape HTTP %s for %s", response.status_code, clean_url[:120])
                     return {
                         "url": clean_url,
                         "content": "",
-                        "error": f"リダイレクト先URLが不正です: {exc}",
-                        "error_code": "blocked",
+                        "error_code": "fetch_error",
+                        "status_code": response.status_code,
+                        "error": f"取得失敗: HTTP {response.status_code} (サイト側のアクセス制限または一時エラー)。",
                     }
-                # Strip conditional cache headers on cross-origin redirects.
-                if searxng_client._origin_tuple(next_url) != searxng_client._origin_tuple(current_url):
-                    cur_etag = ""
-                    cur_last_modified = ""
-                current_url = next_url
+                response.raise_for_status()
+                read_budget = max(0.1, redirect_deadline - time.monotonic())
+                resp_headers = getattr(response, "headers", {}) or {}
+                resp_content_type = str(resp_headers.get("content-type") or "").lower()
+                resp_etag = str(resp_headers.get("etag") or "")
+                resp_last_modified = str(resp_headers.get("last-modified") or "")
+                resp_enc_hint = str(resp_headers.get("content-encoding") or "").strip().lower()
+                is_pdf_hint = (
+                    "application/pdf" in resp_content_type
+                    or "application/x-pdf" in resp_content_type
+                    or "application/octet-stream" in resp_content_type
+                    or current_url.split("?", 1)[0].split("#", 1)[0].lower().endswith(".pdf")
+                )
+                if (is_pdf_hint or resp_enc_hint in ("gzip", "deflate")) and (
+                    hasattr(response, "iter_raw") or hasattr(response, "iter_bytes")
+                ):
+                    raw_bytes_payload = _read_stream_bytes_bounded(response, min(read_budget, 15.0))
+                    if not content_extractor.is_pdf_payload(raw_bytes_payload, resp_content_type, current_url):
+                        resp_charset = getattr(response, "encoding", None) or "utf-8"
+                        try:
+                            downloaded = raw_bytes_payload.decode(resp_charset, errors="replace")
+                        except LookupError, ValueError:
+                            downloaded = raw_bytes_payload.decode("utf-8", errors="replace")
+                        raw_bytes_payload = None
+                else:
+                    downloaded = webapp_mod._read_scrape_response(response, max_duration=min(read_budget, 15.0))
+                break
         else:
             raise RuntimeError("Too many redirects")
 
@@ -751,11 +898,14 @@ def _scrape_url_direct(
             "error": "取得失敗: タイムアウトしました (deadline exceeded)。",
         }
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Direct scrape failed for %s (%s)", clean_url[:120], type(exc).__name__)
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        status_suffix = f" HTTP {status_code}" if isinstance(status_code, int) else ""
+        logger.warning("Direct scrape failed for %s (%s%s)", clean_url[:120], type(exc).__name__, status_suffix)
         return {
             "url": clean_url,
             "content": "",
             "error_code": "fetch_error",
+            **({"status_code": status_code} if isinstance(status_code, int) else {}),
             "error": "取得失敗: リモートページの取得中にエラーが発生しました。",
         }
 
