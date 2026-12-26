@@ -22,7 +22,9 @@ foreach ($envName in @(
     "SEARXNG_CACHE_DB",
     "PYTHONDONTWRITEBYTECODE",
     "SEARXNG_SETTINGS_PATH",
-    "SEARXNG_RATE_LIMIT"
+    "SEARXNG_RATE_LIMIT",
+    "SEARXNG_PORT",
+    "SEARXNG_BASE_URL"
 )) {
     $envItem = Get-Item -Path ("Env:" + $envName) -ErrorAction SilentlyContinue
     $savedEnv[$envName] = if ($null -ne $envItem) { $envItem.Value } else { $null }
@@ -213,7 +215,13 @@ try {
     } else {
     # 5. Start SearXNG server in the background
     Write-Host "[5/6] Starting SearXNG server in background..." -ForegroundColor Green
-    $env:SEARXNG_SETTINGS_PATH = "$repoRoot\config\settings.yml"
+    if ($NoMutate -and -not (Test-Path "$repoRoot\config\settings.yml")) {
+        $env:SEARXNG_SETTINGS_PATH = "$repoRoot\config\settings.yml.example"
+    } else {
+        $env:SEARXNG_SETTINGS_PATH = "$repoRoot\config\settings.yml"
+    }
+    $env:SEARXNG_PORT = "8888"
+    Remove-Item -Path "Env:SEARXNG_BASE_URL" -ErrorAction SilentlyContinue
     # The smoke suite deliberately fires dozens of /scrape and /api/scrape_analyze
     # requests in a burst (the SSRF matrix).  The WebUI token-bucket limiter would
     # start answering them with 429 after its 15-request burst, hiding the 400s the

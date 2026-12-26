@@ -77,7 +77,7 @@ class TestSecretKeyAdversarial(unittest.TestCase):
             username = os.environ.get("USERNAME", "")
             self.assertTrue(username, "USERNAME env var should be present on Windows")
             self.assertIn(username, output)
-            self.assertIn("(R,W)", output)
+            self.assertIn("(R,W,D)", output)
 
             # Ensure inheritance is stripped: '(I)' indicates inherited permission
             lines = [l for l in output.splitlines() if test_file in l or username in l]
@@ -103,19 +103,27 @@ class TestSecretKeyAdversarial(unittest.TestCase):
         keys = [f"{i:02x}" * 32 for i in range(num_threads)]
         results = []
         errors = []
+        state_lock = threading.Lock()
 
         def worker(idx):
             try:
                 success = self.esk._write_key(test_file, keys[idx])
-                results.append((idx, success))
+                with state_lock:
+                    results.append((idx, success))
             except Exception as exc:  # noqa: BLE001
-                errors.append((idx, exc))
+                with state_lock:
+                    errors.append((idx, exc))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
             futures = [executor.submit(worker, i) for i in range(num_threads)]
             concurrent.futures.wait(futures)
 
         self.assertEqual(errors, [], f"Unexpected exceptions during concurrent _write_key: {errors}")
+        self.assertEqual(len(results), num_threads)
+        self.assertTrue(
+            all(ok for _, ok in results),
+            f"Some concurrent _write_key calls failed: {[(idx, ok) for idx, ok in results if not ok]}",
+        )
         self.assertTrue(os.path.exists(test_file), "Target key file does not exist after concurrent writes")
         final_key = self.esk._read_key(test_file)
         self.assertIsNotNone(final_key)
@@ -354,6 +362,7 @@ class TestScrapeKeepaliveAdversarial(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+        cls.server_thread.join(timeout=5.0)
 
     def setUp(self):
         KeepaliveTrackingHandler.requests_received.clear()

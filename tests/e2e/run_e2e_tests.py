@@ -127,10 +127,16 @@ def run_e2e_tests(
             tier_elapsed = time.time() - tier_start
 
             skipped_count = len(result.skipped)
+            expected_failures_count = len(result.expectedFailures)
             unexpected_count = len(result.unexpectedSuccesses)
             passed_count = max(
                 0,
-                result.testsRun - len(result.failures) - len(result.errors) - skipped_count - unexpected_count,
+                result.testsRun
+                - len(result.failures)
+                - len(result.errors)
+                - skipped_count
+                - expected_failures_count
+                - unexpected_count,
             )
             failed_count = len(result.failures)
             error_count = len(result.errors)

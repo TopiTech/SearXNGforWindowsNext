@@ -298,10 +298,9 @@ try {
 
     # Track requirements changes for user notification
     $oldReqPath = Join-Path $repoRoot "config\requirements.upstream.txt"
-    $oldReqHash = ""
-    if (Test-Path -LiteralPath $oldReqPath) {
-        $oldReqHash = (Get-FileHash -LiteralPath $oldReqPath).Hash
-    }
+    $oldSrvReqPath = Join-Path $repoRoot "config\requirements-server.upstream.txt"
+    $oldReqHash = if (Test-Path -LiteralPath $oldReqPath) { (Get-FileHash -LiteralPath $oldReqPath).Hash } else { "" }
+    $oldSrvReqHash = if (Test-Path -LiteralPath $oldSrvReqPath) { (Get-FileHash -LiteralPath $oldSrvReqPath).Hash } else { "" }
 
     # Copy requirements and other metadata
     Write-Host "Syncing configuration files..." -ForegroundColor Green
@@ -309,8 +308,7 @@ try {
     Write-Host "  -> requirements.txt"
 
     if (Test-Path -LiteralPath (Join-Path $tempRoot "requirements-server.txt")) {
-        Copy-Item -LiteralPath (Join-Path $tempRoot "requirements-server.txt") `
-            (Join-Path $repoRoot "config\requirements-server.upstream.txt") -Force
+        Copy-Item -LiteralPath (Join-Path $tempRoot "requirements-server.txt") $oldSrvReqPath -Force
     }
     if (Test-Path -LiteralPath (Join-Path $tempRoot "setup.py")) {
         Copy-Item -LiteralPath (Join-Path $tempRoot "setup.py") (Join-Path $repoRoot "config\setup.upstream.py") -Force
@@ -319,9 +317,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $tempRoot "README.rst") (Join-Path $repoRoot "config\README.upstream.rst") -Force
     }
 
-    # Install updated dependencies when requirements changed
+    # Install updated dependencies when requirements or server requirements changed
     $newReqHash = (Get-FileHash -LiteralPath $oldReqPath).Hash
-    $requirementsChanged = ($oldReqHash -ne "" -and ($oldReqHash -ne $newReqHash))
+    $newSrvReqHash = if (Test-Path -LiteralPath $oldSrvReqPath) { (Get-FileHash -LiteralPath $oldSrvReqPath).Hash } else { "" }
+    $requirementsChanged = ($oldReqHash -ne $newReqHash) -or ($oldSrvReqHash -ne $newSrvReqHash)
     if ($requirementsChanged) {
         Write-Host ""
         Write-Host "[WARN] NOTICE: Upstream requirements.txt has changed; updating dependencies..." -ForegroundColor Yellow

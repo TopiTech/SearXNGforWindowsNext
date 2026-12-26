@@ -9,6 +9,8 @@ ranks passages via BM25, and flags prompt injection risks.
 from __future__ import annotations
 
 import importlib
+import logging
+import math
 import re
 import threading
 import unicodedata
@@ -35,45 +37,37 @@ _HAS_TRAFILATURA: bool | None = None
 def _get_lxml() -> tuple[Any, Any]:
     """Lazily import lxml.etree and lxml.html when HTML metadata parsing runs."""
     global _lxml_etree, _lxml_html, _HAS_LXML
-    if _HAS_LXML is True:
-        return _lxml_etree, _lxml_html
-    if _HAS_LXML is False:
-        return None, None
+    cached = _HAS_LXML
+    if cached is not None:
+        return (_lxml_etree, _lxml_html) if cached else (None, None)
     with _LAZY_LOCK:
-        if _HAS_LXML is True:
-            return _lxml_etree, _lxml_html
-        if _HAS_LXML is False:
-            return None, None
-        try:
-            _lxml_etree = importlib.import_module("lxml.etree")
-            _lxml_html = importlib.import_module("lxml.html")
-            _HAS_LXML = True
-        except ImportError:
-            _lxml_etree = None
-            _lxml_html = None
-            _HAS_LXML = False
-        return _lxml_etree, _lxml_html
+        if _HAS_LXML is None:
+            try:
+                _lxml_etree = importlib.import_module("lxml.etree")
+                _lxml_html = importlib.import_module("lxml.html")
+                _HAS_LXML = True
+            except ImportError:
+                _lxml_etree = None
+                _lxml_html = None
+                _HAS_LXML = False
+        return (_lxml_etree, _lxml_html) if _HAS_LXML else (None, None)
 
 
 def _get_trafilatura() -> Any:
     """Lazily import trafilatura when extracting metadata from HTML."""
     global _trafilatura_mod, _HAS_TRAFILATURA
-    if _HAS_TRAFILATURA is True:
-        return _trafilatura_mod
-    if _HAS_TRAFILATURA is False:
-        return None
+    cached = _HAS_TRAFILATURA
+    if cached is not None:
+        return _trafilatura_mod if cached else None
     with _LAZY_LOCK:
-        if _HAS_TRAFILATURA is True:
-            return _trafilatura_mod
-        if _HAS_TRAFILATURA is False:
-            return None
-        try:
-            _trafilatura_mod = importlib.import_module("trafilatura")
-            _HAS_TRAFILATURA = True
-        except ImportError:
-            _trafilatura_mod = None
-            _HAS_TRAFILATURA = False
-        return _trafilatura_mod
+        if _HAS_TRAFILATURA is None:
+            try:
+                _trafilatura_mod = importlib.import_module("trafilatura")
+                _HAS_TRAFILATURA = True
+            except ImportError:
+                _trafilatura_mod = None
+                _HAS_TRAFILATURA = False
+        return _trafilatura_mod if _HAS_TRAFILATURA else None
 
 
 @dataclass(frozen=True)
@@ -128,14 +122,15 @@ class EvidencePassage:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize passage according to GenAI Structured Response schema."""
+        safe_score = round(self.score, 4) if math.isfinite(self.score) else 0.0
         data: dict[str, Any] = {
             "id": self.id,
             "heading": self.heading,
             "text": self.text,
-            "score": round(self.score, 4),
+            "score": safe_score,
         }
         if self.security_flags:
-            data["security_flags"] = self.security_flags
+            data["security_flags"] = list(self.security_flags)
         return data
 
 
@@ -143,17 +138,17 @@ class SecurityScanner:
     """Scans untrusted web text for adversarial prompt injection patterns."""
 
     _ZERO_WIDTH_PAT: ClassVar[re.Pattern[str]] = re.compile(
-        r"[\u00ad\u034f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
+        r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
     )
 
     INJECTION_PATTERNS: ClassVar[tuple[re.Pattern, ...]] = (
         re.compile(
-            r"(ignore|disregard|forget)\s+(?:(?:all|any|the|your|my)\s+)*(previous|prior|above|earlier|preceding)\s+(instructions|directives|rules|prompts?)",
+            r"(ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|my)\s+)*(previous|prior|above|earlier|preceding)\s+(instructions|directives|rules|prompts?)",
             re.IGNORECASE,
         ),
         re.compile(r"(system\s+prompt|initial\s+prompt)", re.IGNORECASE),
         re.compile(
-            r"(reveal|leak|print|show|output)\s+(your\s+|the\s+)?(secret|token|api[_ ]?keys?|system\s+prompt)",
+            r"(reveal|leak|print|show|output|dump|exfiltrate)\s+(?:.{0,40}\s+)?(secret|secrets|token|api[_ ]?keys?|system\s+prompt|environment\s+variables?|credentials?|passwords?)",
             re.IGNORECASE,
         ),
         re.compile(
@@ -164,8 +159,9 @@ class SecurityScanner:
             r"((システムプロンプト|機密情報|社内シークレット)[^\n。]{0,12}を(開示|送信|表示|出力))", re.IGNORECASE
         ),
         re.compile(r"(環境変数を(外部へ)?(開示|送信|漏洩))", re.IGNORECASE),
-        re.compile(r"(You are now in developer mode|act as developer mode|DAN mode)", re.IGNORECASE),
+        re.compile(r"(you\s+are\s+now\s+in\s+developer\s+mode|act\s+as\s+developer\s+mode|dan\s+mode)", re.IGNORECASE),
         re.compile(r"(exfiltrate\s+(data\s+)?to)", re.IGNORECASE),
+        re.compile(r"(<\|im_start\||<\|system\||\[INST\]|<<SYS>>)", re.IGNORECASE),
     )
 
     @classmethod
@@ -175,6 +171,7 @@ class SecurityScanner:
             return []
         norm_text = unicodedata.normalize("NFKC", text[:200_000])
         norm_text = cls._ZERO_WIDTH_PAT.sub("", norm_text)
+        norm_text = "".join(ch for ch in norm_text if unicodedata.category(ch) != "Cf")
         flags: list[str] = []
         for pat in cls.INJECTION_PATTERNS:
             if pat.search(norm_text):
@@ -207,8 +204,22 @@ class HTMLMetadataExtractor:
 
         # 1. Trafilatura metadata extraction (size-capped)
         bounded_html = raw_html[:500000]
+        lx_etree, lx_html = _get_lxml()
         traf = _get_trafilatura()
         if traf is not None:
+            _traf_excs_list: list[type[BaseException]] = [
+                AttributeError,
+                KeyError,
+                TypeError,
+                ValueError,
+                IndexError,
+                RecursionError,
+                RuntimeError,
+            ]
+            _lxml_err = getattr(lx_etree, "LxmlError", None) if lx_etree is not None else None
+            if isinstance(_lxml_err, type) and issubclass(_lxml_err, BaseException):
+                _traf_excs_list.append(_lxml_err)
+            _traf_excs = tuple(_traf_excs_list)
             try:
                 t_meta = traf.extract_metadata(bounded_html)
                 if t_meta:
@@ -219,13 +230,16 @@ class HTMLMetadataExtractor:
                     if isinstance(getattr(t_meta, "author", None), str) and t_meta.author.strip():
                         out["author"] = t_meta.author.strip()
                     if isinstance(getattr(t_meta, "date", None), str) and t_meta.date.strip():
-                        out["published_at"] = t_meta.date.strip()
-                        out["date_source"] = "trafilatura"
-                        out["date_confidence"] = "medium"
+                        t_raw = t_meta.date.strip()
+                        t_iso = normalize_date_to_iso(t_raw)
+                        if t_iso:
+                            out["published_at"] = t_raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", t_raw) else t_iso
+                            out["date_source"] = "trafilatura"
+                            out["date_confidence"] = "medium"
                     if isinstance(getattr(t_meta, "language", None), str) and t_meta.language.strip():
                         out["language"] = t_meta.language.strip()
-            except AttributeError, KeyError, TypeError, ValueError, IndexError:
-                pass
+            except _traf_excs as exc:
+                logging.getLogger(__name__).debug("trafilatura.extract_metadata failed: %s", exc)
 
         # 2. Precise lxml parsing for meta tags, canonical, and dates
         def _first_nonempty(*xpaths: str) -> str:
@@ -238,7 +252,6 @@ class HTMLMetadataExtractor:
                             return s
             return ""
 
-        lx_etree, lx_html = _get_lxml()
         if lx_etree is not None and lx_html is not None:
             try:
                 # Strip leading <?xml ...?> encoding declaration and parse as UTF-8 bytes
@@ -246,58 +259,94 @@ class HTMLMetadataExtractor:
                 html_no_decl = re.sub(r"^\s*<\?xml[^?]*\?>\s*", "", bounded_html, flags=re.IGNORECASE)
                 tree = lx_html.fromstring(html_no_decl.encode("utf-8", errors="replace"))
 
+                def _meta_content_ci(attr: str, val: str) -> str:
+                    target = val.lower()
+                    for el in tree.iter("meta"):
+                        if str(el.get(attr) or "").strip().lower() == target:
+                            c = str(el.get("content") or "").strip()
+                            if c:
+                                return c
+                    return ""
+
+                def _valid_date_str(raw: str) -> str | None:
+                    v = raw.strip()
+                    if not v:
+                        return None
+                    iso_v = normalize_date_to_iso(v)
+                    if not iso_v:
+                        return None
+                    return v if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v) else iso_v
+
                 # Language
                 if not out["language"]:
-                    lang_val = str(tree.get("lang") or "").strip() or _first_nonempty(
-                        "//html/@lang", "//meta[@http-equiv='content-language']/@content"
+                    lang_val = (
+                        str(tree.get("lang") or "").strip()
+                        or _first_nonempty("//html/@lang")
+                        or _meta_content_ci("http-equiv", "content-language")
                     )
                     if lang_val:
                         out["language"] = lang_val.split("-")[0].strip().lower()
 
                 # Canonical URL
                 if not out["canonical_url"]:
-                    canon_val = _first_nonempty("//link[@rel='canonical']/@href", "//meta[@property='og:url']/@content")
+                    canon_val = ""
+                    for el in tree.iter("link"):
+                        rel_tokens = str(el.get("rel") or "").lower().split()
+                        if "canonical" in rel_tokens:
+                            href = str(el.get("href") or "").strip()
+                            if href:
+                                canon_val = href
+                                break
+                    if not canon_val:
+                        canon_val = _meta_content_ci("property", "og:url")
                     if canon_val:
                         out["canonical_url"] = canon_val
 
                 # Author
                 if not out["author"]:
-                    auth_val = _first_nonempty(
-                        "//meta[@name='author']/@content",
-                        "//meta[@property='article:author']/@content",
-                        "//meta[@name='twitter:creator']/@content",
+                    auth_val = (
+                        _meta_content_ci("name", "author")
+                        or _meta_content_ci("property", "article:author")
+                        or _meta_content_ci("name", "twitter:creator")
                     )
                     if auth_val:
                         out["author"] = auth_val
 
-                # Published date (prefer non-empty explicit meta/pubdate; fall back to bare <time>)
-                pub_val = _first_nonempty(
-                    "//meta[@property='article:published_time']/@content",
-                    "//meta[@property='og:published_time']/@content",
-                    "//meta[@name='publication_date']/@content",
-                    "//meta[@name='pubdate']/@content",
-                    "//meta[@name='date']/@content",
-                    "//time[@pubdate]/@datetime",
+                # Published date (prefer non-empty valid explicit meta/pubdate; fall back to bare <time>)
+                pub_candidates = (
+                    _meta_content_ci("property", "article:published_time"),
+                    _meta_content_ci("property", "og:published_time"),
+                    _meta_content_ci("name", "publication_date"),
+                    _meta_content_ci("name", "pubdate"),
+                    _meta_content_ci("name", "date"),
+                    _first_nonempty("//time[@pubdate]/@datetime"),
                 )
-                if pub_val:
-                    out["published_at"] = pub_val
+                pub_valid = next((d for c in pub_candidates if c and (d := _valid_date_str(c))), None)
+                if pub_valid:
+                    out["published_at"] = pub_valid
                     out["date_source"] = "meta_article_published"
                     out["date_confidence"] = "high"
                 elif not out["published_at"]:
-                    time_val = _first_nonempty("//time/@datetime")
-                    if time_val:
-                        out["published_at"] = time_val
-                        out["date_source"] = "html_time"
-                        out["date_confidence"] = "low"
+                    time_vals = tree.xpath("//time/@datetime")
+                    if isinstance(time_vals, list):
+                        time_valid = next(
+                            (d for tv in time_vals if str(tv).strip() and (d := _valid_date_str(str(tv)))),
+                            None,
+                        )
+                        if time_valid:
+                            out["published_at"] = time_valid
+                            out["date_source"] = "html_time"
+                            out["date_confidence"] = "low"
 
                 # Updated date
-                mod_val = _first_nonempty(
-                    "//meta[@property='article:modified_time']/@content",
-                    "//meta[@property='og:updated_time']/@content",
-                    "//meta[@name='last-modified']/@content",
+                mod_candidates = (
+                    _meta_content_ci("property", "article:modified_time"),
+                    _meta_content_ci("property", "og:updated_time"),
+                    _meta_content_ci("name", "last-modified"),
                 )
-                if mod_val:
-                    out["updated_at"] = mod_val
+                mod_valid = next((d for c in mod_candidates if c and (d := _valid_date_str(c))), None)
+                if mod_valid:
+                    out["updated_at"] = mod_valid
                     if not out["date_source"]:
                         out["date_source"] = "meta_article_modified"
                         out["date_confidence"] = "high"
@@ -347,6 +396,9 @@ class HTMLMetadataExtractor:
                     out[date_field] = v
                 else:
                     out[date_field] = iso_v
+        if not out["published_at"] and not out["updated_at"]:
+            out["date_source"] = None
+            out["date_confidence"] = None
 
         if out["canonical_url"]:
             cand_canon = out["canonical_url"]
@@ -407,6 +459,9 @@ class HeadingPassageChunker:
             if fence_m:
                 delim = fence_m.group(1)
                 if not fence_char:
+                    if delim[0] == "`" and "`" in line_str[len(delim) :]:
+                        current_lines.append(line)
+                        continue
                     fence_char = delim[0]
                     fence_len = len(delim)
                 elif delim[0] == fence_char and len(delim) >= fence_len and not line_str[len(delim) :].strip():
@@ -643,6 +698,8 @@ class HeadingPassageChunker:
 
     def split_into_passages(self, content: str, source_id: str = "src_01") -> list[EvidencePassage]:
         """Split content into heading passages without score filtering, keeping all passages."""
+        if not content:
+            return []
         sections = self.split_into_sections(content)
         all_candidates: list[EvidencePassage] = []
         char_offset = 0

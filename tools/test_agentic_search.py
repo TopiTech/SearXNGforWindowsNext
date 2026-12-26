@@ -181,7 +181,7 @@ class TestSpeculativeFetcher(unittest.TestCase):
         def failing_scrape(url: str, **kwargs):
             raise urllib.error.URLError("Connection refused")
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=failing_scrape, max_workers=2)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=failing_scrape, max_workers=2, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title="Page 1", url="https://site1.com", domain="site1.com", content="snip1"
@@ -251,7 +251,7 @@ class TestSpeculativeFetcher(unittest.TestCase):
             scraped_urls.append(url)
             return {"content": f"content of {url}"}
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=tracking_scrape, max_workers=2)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=tracking_scrape, max_workers=2, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title=f"Page {i}", url=f"https://example.com/{i}", domain="example.com", content=""
@@ -271,7 +271,7 @@ class TestSpeculativeFetcher(unittest.TestCase):
             scraped_urls.append(url)
             return {"content": f"content of {url}"}
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=tracking_scrape, max_workers=2)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=tracking_scrape, max_workers=2, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title=f"Page {i}", url=f"https://example.com/{i}", domain="example.com", content=""
@@ -597,7 +597,7 @@ class TestExecuteDeepSearch(unittest.TestCase):
             scraped_calls.append(url)
             return {"url": url, "content": "secret"}
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=spy_scrape)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=spy_scrape, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title="Safe", url="https://example.com/docs", domain="example.com", content=""
@@ -688,7 +688,7 @@ class TestQueryOptimizerEdgeCases(unittest.TestCase):
         def crash_scrape(url: str, **kwargs):
             raise RuntimeError("Unexpected scraper crash")
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=crash_scrape, max_workers=1)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=crash_scrape, max_workers=1, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title="Page 1", url="https://site1.com", domain="site1.com", content="snip1"
@@ -740,13 +740,14 @@ class TestRegressionHardening(unittest.TestCase):
                 active_workers -= 1
             return {"content": f"data for {url}"}
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=bounded_scrape, max_workers=2)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=bounded_scrape, max_workers=2, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(title=f"T{i}", url=f"https://ex{i}.com", domain=f"ex{i}.com", content="")
             for i in range(5)
         ]
         updated = fetcher.fetch_pages(items, max_fetch=5, timeout=2.0)
         self.assertEqual(len(updated), 5)
+        self.assertGreaterEqual(max_active, 1, "Expected at least one worker execution")
         self.assertLessEqual(max_active, 2, "Concurrent worker execution must not exceed max_workers")
 
     def test_execute_unified_search_none_parameters(self) -> None:
@@ -1186,7 +1187,7 @@ class TestAgenticSearchRegressionFixes(unittest.TestCase):
             time.sleep(0.12)
             return {"content": "ok"}
 
-        fetcher = agentic_search.SpeculativeFetcher(scrape_func=slow_scrape, max_workers=1)
+        fetcher = agentic_search.SpeculativeFetcher(scrape_func=slow_scrape, max_workers=1, resolve_dns=False)
         items = [
             agentic_search.SearchResultItem(
                 title=f"P{i}", url=f"https://example.com/{i}", domain="example.com", content=""

@@ -20,7 +20,7 @@ from callable_compat import call_with_supported_kwargs, run_daemon_tasks
 from content_extractor import extract_html_title, markdown_to_plain_text
 from crawler import crawl_site, find_similar, map_site
 from llm_layer import OptionalLLMLayer
-from passage_chunker import HeadingPassageChunker
+from passage_chunker import HeadingPassageChunker, SecurityScanner
 from query_pipeline import QueryProcessor
 from retrieval_cache import RetrievalCache
 from retrieval_models import RetrievalResponse
@@ -283,6 +283,10 @@ def handle_tavily_search(
     }
     if auto_params:
         out["auto_parameters"] = inferred
+    if resp.partial:
+        out["partial"] = True
+    if resp.warnings:
+        out["warnings"] = list(resp.warnings)
     return out, 200
 
 
@@ -376,11 +380,14 @@ def handle_tavily_extract(
                 content = "\n\n---\n\n".join(p.text for p in ranked)
 
         content = content[:max_length]
+        sec_flags = SecurityScanner.scan_for_injection(content)
         row: dict[str, Any] = {"url": u, "raw_content": content}
         if want_images:
             row["images"] = list(res.get("images") or [])
         if want_favicon and res.get("favicon"):
             row["favicon"] = str(res["favicon"])
+        if sec_flags:
+            row["security_flags"] = sec_flags
         ok_results.append(row)
     for u_over in overflow_urls:
         failed_results.append({"url": u_over, "error": "Exceeds maximum of 20 URLs per request"})
@@ -525,6 +532,7 @@ def _format_exa_results(
             want_summary = True
 
     llm = OptionalLLMLayer() if want_summary else None
+    sum_deadline = time.monotonic() + 20.0
     out: list[dict[str, Any]] = []
     for r in resp.results:
         item: dict[str, Any] = {
@@ -544,11 +552,12 @@ def _format_exa_results(
             elif r.snippet:
                 item["highlights"] = [r.snippet]
                 item["highlightScores"] = [round(r.score, 4)]
-        if want_summary and llm is not None:
+        if want_summary and llm is not None and "possible_prompt_injection" not in (r.security_flags or []):
             sum_q = ""
             if isinstance(contents_cfg, dict) and isinstance(contents_cfg.get("summary"), dict):
                 sum_q = str(contents_cfg["summary"].get("query") or query)
-            item["summary"] = llm.summarize_text(r.raw_content or r.snippet, query=sum_q or query)
+            sum_rem = max(0.0, sum_deadline - time.monotonic())
+            item["summary"] = llm.summarize_text(r.raw_content or r.snippet, query=sum_q or query, timeout=sum_rem)
         if r.favicon:
             item["favicon"] = r.favicon
         if r.images:
@@ -648,11 +657,16 @@ def handle_exa_search(
     )
     exa_results = _format_exa_results(resp, contents_cfg=contents_cfg, query=query)
     get_telemetry().record_request("/exa/search", mode, (time.perf_counter() - t0) * 1000.0, error=resp.partial)
-    return {
+    exa_out: dict[str, Any] = {
         "requestId": req_id,
         "resolvedSearchType": "hybrid" if mode != "fast" else "keyword",
         "results": exa_results,
-    }, 200
+    }
+    if resp.partial:
+        exa_out["partial"] = True
+    if resp.warnings:
+        exa_out["warnings"] = list(resp.warnings)
+    return exa_out, 200
 
 
 def handle_exa_contents(
@@ -735,6 +749,7 @@ def handle_exa_contents(
     for u_res in timed_out:
         fetched[u_res] = {"error": "Contents fetch timed out"}
 
+    sum_deadline = time.monotonic() + 20.0
     results: list[dict[str, Any]] = []
     statuses: list[dict[str, Any]] = []
     for u in url_list_req:
@@ -765,8 +780,12 @@ def handle_exa_contents(
             )
             item["highlights"] = [p.text for p in passages]
             item["highlightScores"] = [round(p.score, 4) for p in passages]
-        if want_summary and llm is not None:
-            item["summary"] = llm.summarize_text(body, query=sum_query or hl_query)
+        sec_flags = SecurityScanner.scan_for_injection(body[: max(text_max_chars, 20000)])
+        if sec_flags:
+            item["security_flags"] = sec_flags
+        if want_summary and llm is not None and "possible_prompt_injection" not in sec_flags:
+            sum_rem = max(0.0, sum_deadline - time.monotonic())
+            item["summary"] = llm.summarize_text(body, query=sum_query or hl_query, timeout=sum_rem)
         if res.get("favicon"):
             item["favicon"] = res["favicon"]
         results.append(item)
@@ -814,12 +833,10 @@ def handle_exa_find_similar(
     start_pub = payload.get("startPublishedDate")
     end_pub = payload.get("endPublishedDate")
     category = str(payload.get("category") or "").strip()
-    cached_scraper = _build_cached_scraper(scrape_func, cache)
-
     resp = find_similar(
         url,
         search_func=search_func,
-        scrape_func=cached_scraper,
+        scrape_func=scrape_func,
         num_results=num_results,
         exclude_source_domain=exc_src,
         include_domains=inc_doms,
@@ -833,7 +850,12 @@ def handle_exa_find_similar(
     get_telemetry().record_request(
         "/exa/findSimilar", "similar", (time.perf_counter() - t0) * 1000.0, error=resp.partial
     )
-    return {"requestId": req_id, "results": exa_results}, 200
+    sim_out: dict[str, Any] = {"requestId": req_id, "results": exa_results}
+    if resp.partial:
+        sim_out["partial"] = True
+    if resp.warnings:
+        sim_out["warnings"] = list(resp.warnings)
+    return sim_out, 200
 
 
 def handle_answer(
@@ -865,6 +887,8 @@ def handle_answer(
 
     citations: list[dict[str, Any]] = []
     for r in resp.results:
+        if "possible_prompt_injection" in (r.security_flags or []):
+            continue
         c: dict[str, Any] = {
             "id": r.id,
             "url": r.url,
@@ -877,14 +901,19 @@ def handle_answer(
         citations.append(c)
 
     get_telemetry().record_request("/api/answer", mode, (time.perf_counter() - t0) * 1000.0, error=resp.partial)
-    return {
+    ans_out: dict[str, Any] = {
         "requestId": req_id,
         "query": query,
         "answer": synth["answer"],
         "answer_mode": synth["answer_mode"],
         "citations": citations,
         "cited_ids": synth["citations"],
-    }, 200
+    }
+    if resp.partial:
+        ans_out["partial"] = True
+    if resp.warnings:
+        ans_out["warnings"] = list(resp.warnings)
+    return ans_out, 200
 
 
 def handle_research(

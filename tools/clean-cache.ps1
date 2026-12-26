@@ -120,14 +120,14 @@ Write-Host "[1/5] Cleaning Python bytecode and temporary caches..." -ForegroundC
 $pycacheDirs = Get-ChildItem -LiteralPath $workspaceRoot -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -notmatch '\\\.git\\' }
 foreach ($dir in $pycacheDirs) {
-    Remove-DirectorySafe -DirPath $dir.FullName
+    Remove-DirectorySafe -DirPath $dir.FullName | Out-Null
 }
 
 # 1.2 Remove stray .pyc and .pyo files
 $pycFiles = Get-ChildItem -LiteralPath $workspaceRoot -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { ($_.Extension -eq '.pyc' -or $_.Extension -eq '.pyo') -and $_.FullName -notmatch '\\\.git\\' }
 foreach ($f in $pycFiles) {
-    Remove-FileSafe -FilePath $f.FullName
+    Remove-FileSafe -FilePath $f.FullName | Out-Null
 }
 
 # 1.3 Remove stale temporary files (.tmp_* older than 10 minutes to avoid racing active atomic writes)
@@ -135,12 +135,12 @@ $tmpCutoff = (Get-Date).AddMinutes(-10)
 $tmpFiles = Get-ChildItem -LiteralPath $workspaceRoot -Recurse -File -Filter ".tmp_*" -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -notmatch '\\\.git\\' -and $_.LastWriteTime -lt $tmpCutoff }
 foreach ($tmp in $tmpFiles) {
-    Remove-FileSafe -FilePath $tmp.FullName
+    Remove-FileSafe -FilePath $tmp.FullName | Out-Null
 }
 
 # 1.4 Remove Ruff cache
 $ruffCache = Join-Path $workspaceRoot ".ruff_cache"
-if (Test-Path -LiteralPath $ruffCache) { Remove-DirectorySafe -DirPath $ruffCache }
+if (Test-Path -LiteralPath $ruffCache) { Remove-DirectorySafe -DirPath $ruffCache | Out-Null }
 
 
 # --- Stage 2: Unused Runtime Assets (PO sources & Source Maps) ---
@@ -155,7 +155,7 @@ $translationsDir = Join-Path $workspaceRoot "python\Lib\site-packages\searx\tran
 if (Test-Path -LiteralPath $translationsDir) {
     $poFiles = Get-ChildItem -LiteralPath $translationsDir -Recurse -File -Filter "*.po" -ErrorAction SilentlyContinue
     foreach ($po in $poFiles) {
-        Remove-FileSafe -FilePath $po.FullName
+        Remove-FileSafe -FilePath $po.FullName | Out-Null
     }
 }
 
@@ -164,7 +164,7 @@ $staticDir = Join-Path $workspaceRoot "python\Lib\site-packages\searx\static"
 if (Test-Path -LiteralPath $staticDir) {
     $mapFiles = Get-ChildItem -LiteralPath $staticDir -Recurse -File -Filter "*.map" -ErrorAction SilentlyContinue
     foreach ($m in $mapFiles) {
-        Remove-FileSafe -FilePath $m.FullName
+        Remove-FileSafe -FilePath $m.FullName | Out-Null
     }
 }
 }
@@ -206,7 +206,7 @@ if ($Deep -or $PruneBabel) {
     if ($Deep) {
         $patchBackup = Join-Path $workspaceRoot "python\.patches_backup"
         if (Test-Path -LiteralPath $patchBackup) {
-            Remove-DirectorySafe -DirPath $patchBackup
+            Remove-DirectorySafe -DirPath $patchBackup | Out-Null
             Write-Host "      Purged patch rollback backups." -ForegroundColor Gray
         }
     }
@@ -227,7 +227,7 @@ if ($UninstallDev) {
         foreach ($devExeName in @("pyrefly.exe", "ruff.exe")) {
             $devExe = Join-Path $workspaceRoot ("python\Scripts\" + $devExeName)
             if (Test-Path -LiteralPath $devExe) {
-                Remove-FileSafe -FilePath $devExe
+                Remove-FileSafe -FilePath $devExe | Out-Null
             }
         }
     }

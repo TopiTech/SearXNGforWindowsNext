@@ -289,7 +289,7 @@ def escape_markdown_link(title: str, url: str) -> tuple[str, str]:
         parsed = urllib.parse.urlsplit(raw_url)
     except ValueError:
         return safe_title, ""
-    if parsed.scheme.lower() not in ("http", "https"):
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return safe_title, ""
     safe_url = re.sub(r"\s+", "%20", raw_url).replace("(", "%28").replace(")", "%29")
     return safe_title, safe_url
@@ -326,13 +326,15 @@ class QueryInfo:
         clean_text = data.get("clean_text")
         intent = data.get("intent")
         language = data.get("language")
+        raw_fresh = data.get("freshness")
+        fresh_val = None if raw_fresh is None or isinstance(raw_fresh, bool) else (str(raw_fresh).strip() or None)
         return cls(
             original="" if original is None else str(original),
             normalized="" if normalized is None else str(normalized),
             clean_text="" if clean_text is None else str(clean_text),
             intent="factual" if intent is None else str(intent),
             language="en" if language is None else str(language),
-            freshness=data.get("freshness"),
+            freshness=fresh_val,
         )
 
 
@@ -579,7 +581,7 @@ class RetrievalResponse:
         for item in self.results:
             safe_title, safe_url = escape_markdown_link(item.title, item.url)
             source_tag = f" `[{', '.join(item.engines)}]`" if item.engines else ""
-            score_tag = f" `[score: {item.score:.2f}]`" if item.score > 0 else ""
+            score_tag = f" `[score: {item.score:.2f}]`" if math.isfinite(item.score) and item.score > 0 else ""
             link_md = f"[{safe_title}]({safe_url})" if safe_url else safe_title
             item_header = f"### [{item.id}] {link_md}{source_tag}{score_tag}\n"
             lines.append(item_header)

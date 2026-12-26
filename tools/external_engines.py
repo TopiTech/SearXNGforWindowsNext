@@ -77,9 +77,11 @@ def fetch_official_api_results(
         return []
 
     eff_count = 10
-    if not isinstance(count, bool):
+    if not isinstance(count, bool) and count is not None:
         try:
-            eff_count = max(1, min(count, 20))
+            parsed_cnt = float(count)
+            if math.isfinite(parsed_cnt):
+                eff_count = max(1, min(int(parsed_cnt), 20))
         except TypeError, ValueError, OverflowError:
             eff_count = 10
 
@@ -88,7 +90,9 @@ def fetch_official_api_results(
         try:
             parsed_to = float(timeout)
             if math.isfinite(parsed_to):
-                eff_timeout = max(1.0, min(parsed_to, 10.0))
+                if parsed_to <= 0.0:
+                    return []
+                eff_timeout = max(0.2, min(parsed_to, 10.0))
         except TypeError, ValueError, OverflowError:
             eff_timeout = 4.0
 

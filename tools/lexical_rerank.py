@@ -217,7 +217,7 @@ class LexicalReranker:
         exact_phrases: list[str] | None = None,
     ) -> float:
         """Calculate weighted BM25 score from pre-tokenized document fields."""
-        if (not q_tokens and not exact_phrases) or doc_len == 0:
+        if not q_tokens and not exact_phrases:
             return 0.0
 
         tf_title: dict[str, int] = {}
@@ -240,9 +240,10 @@ class LexicalReranker:
         matched_q_terms = 0
         norm_avgdl = max(avgdl, 1.0)
 
-        for qt in q_tokens:
-            q_df = df_map.get(qt, 0)
-            idf = math.log(1.0 + (num_docs - q_df + 0.5) / (q_df + 0.5))
+        eff_n = max(num_docs, 1)
+        for qt in q_tokens if doc_len > 0 else ():
+            q_df = max(0, min(df_map.get(qt, 0), eff_n))
+            idf = math.log(1.0 + (eff_n - q_df + 0.5) / (q_df + 0.5))
 
             w_tf = (
                 tf_title.get(qt, 0) * self.config.title_weight
@@ -303,7 +304,7 @@ class LexicalReranker:
     ) -> float:
         """Calculate weighted BM25 score for a single document against a query."""
         q_tokens = set(self.tokenizer.tokenize(query))
-        if not q_tokens:
+        if not q_tokens and not exact_phrases:
             return 0.0
 
         title_tokens = self.tokenizer.tokenize(title)
@@ -376,8 +377,8 @@ class LexicalReranker:
 
         raw_scores: list[float] = []
         for idx, item in enumerate(items):
-            title = str(item.get("title") or "")
-            content = str(item.get("content") or item.get("snippet") or "")
+            title = str(item.get("title") or "")[:2000]
+            content = str(item.get("content") or item.get("snippet") or "")[:20000]
             t_toks, h_toks, u_toks, c_toks, w_len = doc_data[idx]
             s = self._score_tokenized_document(
                 q_tokens=q_tokens,

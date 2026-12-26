@@ -85,7 +85,8 @@ def _is_url_healthy(url: str, timeout: float = 1.0) -> bool:
                 "X-Forwarded-For": "127.0.0.1",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
             return resp.status == 200
     except urllib.error.URLError, TimeoutError, OSError, ValueError:
         return False
@@ -158,7 +159,7 @@ def stop_test_server() -> None:
                     _EPHEMERAL_SERVER_THREAD.join(timeout=5.0)
             _EPHEMERAL_SERVER = None
             _EPHEMERAL_SERVER_THREAD = None
-            _RESOLVED_BASE_URL = None
+        _RESOLVED_BASE_URL = None
         if _PREV_ENV:
             for env_key, prev_val in _PREV_ENV.items():
                 if prev_val is None:
@@ -205,7 +206,9 @@ class E2EClient:
 
         req = urllib.request.Request(full_url, headers=req_headers)
         opener = (
-            urllib.request.build_opener() if follow_redirects else urllib.request.build_opener(_NoRedirectHandler())
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if follow_redirects
+            else urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         )
         try:
             with opener.open(req, timeout=timeout) as resp:
@@ -252,7 +255,9 @@ class E2EClient:
 
         req = urllib.request.Request(full_url, data=body_bytes, headers=req_headers, method="POST")
         opener = (
-            urllib.request.build_opener() if follow_redirects else urllib.request.build_opener(_NoRedirectHandler())
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if follow_redirects
+            else urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         )
         try:
             with opener.open(req, timeout=timeout) as resp:

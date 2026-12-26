@@ -90,7 +90,7 @@ def set_file_permissions(path: str) -> None:
             principal = f"{domain}\\{username}" if domain and "\\" not in username else username
             try:
                 result = subprocess.run(
-                    ["icacls", path, "/inheritance:r", "/grant:r", f"{principal}:(R,W)"],
+                    ["icacls", path, "/inheritance:r", "/grant:r", f"{principal}:(R,W,D)"],
                     check=False,
                     capture_output=True,
                     timeout=10,

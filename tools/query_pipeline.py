@@ -209,8 +209,14 @@ class QueryProcessor:
         # stop matching as time passes.
         for year_match in re.finditer(r"(?<!\d)(20\d{2})(?!\d)", low):
             prefix = low[: year_match.start()]
-            # Product names like "Windows 2000" / "Office 2000" are not freshness cues.
-            if re.search(r"\b(?:windows|office|server|sql\s+server|exchange|autocad)\s+$", prefix):
+            suffix = low[year_match.end() :]
+            # Product names / technical IDs (RFC 2045, RSA 2048, port 2022) are not freshness cues.
+            if re.search(
+                r"\b(?:windows|office|server|sql\s+server|exchange|autocad|rfc|pep|rsa|sha|port|http|error|cve|issue)[\s-]+$",
+                prefix,
+            ):
+                continue
+            if re.match(r"^\s*(?:bit|bits|px|kb|mb|gb|tb|hz|ms|game)\b", suffix):
                 continue
             return year_match.group(1)
         if any(w in low for w in ("today", "今日", "latest", "最新", "速報")):
@@ -238,8 +244,16 @@ class QueryProcessor:
 
         words = set(re.findall(r"\b[a-z0-9_+#.-]+\b", low))
         has_code_keywords = bool(words & cls.CODE_KEYWORDS)
-        has_howto_keywords = any(w in low for w in cls.HOWTO_KEYWORDS)
-        has_research_keywords = any(w in low for w in cls.RESEARCH_KEYWORDS)
+
+        def _kw_match(kw: str) -> bool:
+            if kw.isascii() and " " not in kw and re.fullmatch(r"[a-z0-9_+#.-]+", kw):
+                return kw in words
+            if kw.isascii():
+                return bool(re.search(r"\b" + re.escape(kw) + r"\b", low))
+            return kw in low
+
+        has_howto_keywords = any(_kw_match(w) for w in cls.HOWTO_KEYWORDS)
+        has_research_keywords = any(_kw_match(w) for w in cls.RESEARCH_KEYWORDS)
         has_stacktrace = (
             "traceback" in low or "error:" in low or "exception" in low or bool(re.search(r"\bline\s+\d+\b", low))
         )
@@ -270,8 +284,9 @@ class QueryProcessor:
         if has_stacktrace:
             return "code"
 
-        # Check fresh news (evaluated before generic language names in CODE_KEYWORDS)
-        if any(w in low for w in cls.FRESH_KEYWORDS):
+        # Check fresh news (avoid treating SQL/code UPDATE statements as news freshness)
+        fresh_hits = {w for w in cls.FRESH_KEYWORDS if _kw_match(w)}
+        if fresh_hits and not (fresh_hits == {"update"} and has_code_keywords):
             return "fresh"
 
         # Check howto / tutorials
@@ -321,10 +336,7 @@ class QueryProcessor:
         if len(norm) > cls.MAX_QUERY_LENGTH:
             norm = norm[: cls.MAX_QUERY_LENGTH].strip()
 
-        # 2. Extract exact phrase quotes: "exact phrase"
-        exact_phrases = re.findall(r'"([^"]+)"', norm)
-
-        # 3. Quote-aware operator extraction: ignore site:/filetype: inside quoted phrases.
+        # 2. Quote-aware operator extraction: ignore site:/filetype: inside quoted phrases.
         raw_segments = re.findall(r'"[^"]*"|\S+', norm)
         clean_tokens: list[str] = []
         inc_domains: list[str] = []
@@ -349,11 +361,14 @@ class QueryProcessor:
                     if dom and dom not in exc_domains:
                         exc_domains.append(dom)
             elif t_low.startswith("filetype:") and len(t) > 9:
-                filetype = t[9:].strip().strip("\"'").lower()
+                cand_ft = t[9:].strip().strip("\"'").lower()
+                if re.fullmatch(r"[a-z0-9]{1,16}", cand_ft):
+                    filetype = cand_ft
             else:
                 clean_tokens.append(t)
 
         clean_text = " ".join(clean_tokens).strip()[: cls.MAX_QUERY_LENGTH]
+        exact_phrases = [p for p in re.findall(r'"([^"]+)"', clean_text) if p.strip()]
         # Remove surrounding quotes from clean_text if any
         clean_no_quotes = re.sub(r'"([^"]+)"', r"\1", clean_text)
         clean_no_quotes = re.sub(r"\s+", " ", clean_no_quotes).strip()[: cls.MAX_QUERY_LENGTH]
@@ -443,7 +458,7 @@ class QueryProcessor:
                 expansions.append(f"{base} github")
 
         elif processed.intent == "fresh":
-            if "cve" in low or "vulnerability" in low:
+            if ("cve" in low or "vulnerability" in low) and "advisory" not in low:
                 expansions.append(f"{base} advisory")
             elif processed.freshness and processed.freshness.isdigit() and processed.freshness not in base:
                 expansions.append(f"{base} {processed.freshness}")
@@ -462,7 +477,7 @@ class QueryProcessor:
                     expansions.append(f"{base} {ex_suffix}")
 
         elif processed.intent == "research":
-            if "cve" in low or "vulnerability" in low:
+            if ("cve" in low or "vulnerability" in low) and "advisory" not in low:
                 expansions.append(f"{base} advisory")
             elif any(w in low for w in ("paper", "arxiv", "論文", "survey")) and "arxiv" not in low:
                 expansions.append(f"{base} arxiv")
@@ -499,7 +514,7 @@ class QueryProcessor:
             if q_clean and q_clean.lower() != low and q_clean not in deduped:
                 deduped.append(q_clean)
 
-        max_exp = 1 if norm_mode == "balanced" else 2
+        max_exp = 2 if norm_mode == "deep" else 1
         return deduped[:max_exp]
 
     @classmethod
@@ -509,7 +524,9 @@ class QueryProcessor:
         low = (processed.clean_no_quotes or processed.original or "").lower()
         if processed.intent == "fresh" or any(w in low for w in ("news", "速報", "ニュース", "breaking")):
             topic = "news"
-        elif any(w in low for w in ("stock", "earnings", "10-k", "10-q", "決算", "株価", "finance")):
+        elif any(k in low for k in ("決算", "株価")) or bool(
+            re.search(r"\b(?:stock|stocks|earnings|10-k|10-q|finance)\b", low)
+        ):
             topic = "finance"
 
         search_depth = "advanced" if processed.intent in ("research", "comparison") else "basic"

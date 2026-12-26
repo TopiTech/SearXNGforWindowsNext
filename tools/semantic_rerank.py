@@ -12,7 +12,6 @@ Combines:
 
 from __future__ import annotations
 
-import contextlib
 import http.client
 import importlib
 import json
@@ -32,7 +31,7 @@ from cross_encoder_rerank import CrossEncoderConfig, CrossEncoderReranker
 from cross_encoder_rerank import config_from_env as cross_encoder_env_config
 from lexical_rerank import MultilingualTokenizer
 from rank_fusion import ScoreComponents
-from searxng_client import _safe_urlopen
+from searxng_client import _is_link_local_or_metadata_host, _safe_urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -211,11 +210,18 @@ class SemanticReranker:
 
     @staticmethod
     def _append_api_path(base_url: str, path_suffix: str, existing_suffixes: tuple[str, ...]) -> str | None:
+        if not isinstance(base_url, str) or not base_url:
+            return None
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
+            return None
         try:
             parts = urllib.parse.urlsplit(base_url)
         except ValueError:
             return None
-        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc or parts.username or parts.password:
+            return None
+        host = (parts.hostname or "").strip().strip("[]").lower()
+        if not host or _is_link_local_or_metadata_host(host):
             return None
         path = parts.path.rstrip("/")
         if not path.endswith(existing_suffixes):
@@ -308,11 +314,35 @@ class SemanticReranker:
         # null/string rows, and indexing or sorting those without a type check
         # raised AttributeError outside the request try/except.
         if isinstance(data, dict) and isinstance(data.get("data"), list):
-            # OpenAI /v1/embeddings format; rows are ordered by "index".
-            ordered = sorted(data["data"], key=_embedding_row_index)
-            parsed = self._coerce_embedding_rows(ordered, len(texts))
-            if parsed is not None:
-                return parsed
+            rows = data["data"]
+            if len(rows) == len(texts):
+                if any(isinstance(r, dict) and "index" in r for r in rows):
+                    slotted: list[Any] = [None] * len(texts)
+                    seen_idx: set[int] = set()
+                    valid = True
+                    for r in rows:
+                        if not isinstance(r, dict):
+                            valid = False
+                            break
+                        ri = r.get("index")
+                        if (
+                            not isinstance(ri, int)
+                            or isinstance(ri, bool)
+                            or not (0 <= ri < len(texts))
+                            or ri in seen_idx
+                        ):
+                            valid = False
+                            break
+                        seen_idx.add(ri)
+                        slotted[ri] = r
+                    if valid:
+                        parsed = self._coerce_embedding_rows(slotted, len(texts))
+                        if parsed is not None:
+                            return parsed
+                else:
+                    parsed = self._coerce_embedding_rows(rows, len(texts))
+                    if parsed is not None:
+                        return parsed
         if isinstance(data, dict) and isinstance(data.get("embeddings"), list):
             parsed = self._coerce_embedding_rows(data["embeddings"], len(texts))
             if parsed is not None:
@@ -365,9 +395,10 @@ class SemanticReranker:
         dot = sum(x * y for x, y in zip(a, b, strict=True))
         na = math.sqrt(sum(x * x for x in a))
         nb = math.sqrt(sum(y * y for y in b))
-        if na <= 0.0 or nb <= 0.0:
+        if not (math.isfinite(dot) and math.isfinite(na) and math.isfinite(nb)) or na <= 0.0 or nb <= 0.0:
             return 0.0
-        return max(0.0, min(1.0, dot / (na * nb)))
+        ratio = dot / (na * nb)
+        return max(0.0, min(1.0, ratio)) if math.isfinite(ratio) else 0.0
 
     def score_texts(self, query: str, texts: list[str], *, skip_cross_encoder: bool = False) -> list[float]:
         """Compute normalized [0.0, 1.0] hybrid semantic relevance scores for ``texts``."""
@@ -383,11 +414,11 @@ class SemanticReranker:
             df_counts: dict[str, int] = {}
             for tv in t_raws:
                 for feat in tv:
-                    if feat in q_raw or len(df_counts) < 4096:
+                    if feat in q_raw or feat in df_counts or len(df_counts) < 4096:
                         df_counts[feat] = df_counts.get(feat, 0) + 1
             for feat, df in df_counts.items():
                 idf_map[feat] = math.log(1.0 + (num_texts + 1.0) / (df + 1.0))
-        default_idf = math.log(1.0 + (num_texts + 1.0)) if num_texts >= 2 else 1.0
+        default_idf = math.log(1.0 + (num_texts + 1.0) / 2.0) if num_texts >= 2 else 1.0
         q_vec = {k: v * idf_map.get(k, default_idf) for k, v in q_raw.items()}
         builtin_scores: list[float] = []
         for t, t_raw in zip(texts, t_raws, strict=True):
@@ -400,15 +431,18 @@ class SemanticReranker:
         neural_scores: list[float] | None = None
         embedder = self._ensure_fastembed()
         if embedder is not None:
-            with contextlib.suppress(Exception):
+            try:
                 is_e5 = "e5" in self.config.embed_model.lower()
                 q_str = f"query: {query}" if is_e5 else query
                 d_strs = [f"passage: {t[:1200]}" if is_e5 else t[:1200] for t in texts]
                 with self._infer_lock:
-                    vecs = [list(v) for v in embedder.embed([q_str] + d_strs)]
-                if len(vecs) == len(texts) + 1:
-                    q_emb = vecs[0]
-                    neural_scores = [self._dense_cosine(q_emb, dv) for dv in vecs[1:]]
+                    raw_vecs = list(embedder.embed([q_str] + d_strs))
+                parsed_vecs = self._coerce_embedding_rows(raw_vecs, len(texts) + 1)
+                if parsed_vecs is not None:
+                    q_emb = parsed_vecs[0]
+                    neural_scores = [self._dense_cosine(q_emb, dv) for dv in parsed_vecs[1:]]
+            except (RuntimeError, ValueError, TypeError, OSError, AttributeError, LookupError) as exc:
+                logger.debug("fastembed inference failed: %s", exc)
 
         if neural_scores is None and self.config.embed_base_url:
             vecs = self._http_embeddings([query] + [t[:1200] for t in texts])
@@ -418,8 +452,10 @@ class SemanticReranker:
 
         # 3. Optional neural Cross-Encoder / HTTP Reranker
         rerank_scores: list[float | None] | None = None
+        from_http_rerank = False
         if self.config.rerank_base_url:
             rerank_scores = self._http_rerank(query, [t[:1500] for t in texts])
+            from_http_rerank = rerank_scores is not None
         if rerank_scores is None and not skip_cross_encoder and self.cross_encoder.is_available():
             ce_out = self.cross_encoder.score_texts(query, [t[:1500] for t in texts])
             if ce_out is not None:
@@ -427,9 +463,8 @@ class SemanticReranker:
 
         if rerank_scores is not None:
             present = [s for s in rerank_scores if s is not None]
-            # Already-calibrated probabilities in [0, 1] (e.g. Jina/Cohere APIs) must not
-            # be passed through sigmoid (which would floor 0.0 to 0.50).
-            already_prob = bool(present) and all(0.0 <= s <= 1.0 for s in present)
+            # Already-calibrated probabilities apply only to HTTP rerankers; local CrossEncoders emit logits.
+            already_prob = from_http_rerank and bool(present) and all(0.0 <= s <= 1.0 for s in present)
             out_scores: list[float] = []
             for idx, r_val in enumerate(rerank_scores):
                 b = builtin_scores[idx]

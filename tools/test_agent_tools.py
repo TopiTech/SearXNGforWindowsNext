@@ -1661,7 +1661,12 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
                 return None
 
         fake_page = _FakePage()
-        fake_ctx = SimpleNamespace(new_page=lambda: fake_page, close=lambda: None)
+        fake_ctx = SimpleNamespace(
+            new_page=lambda: fake_page,
+            route=fake_page.route,
+            route_websocket=fake_page.route_websocket,
+            close=lambda: None,
+        )
         fake_browser = SimpleNamespace(new_context=lambda **_kw: fake_ctx, close=lambda: None)
         fake_pw_mod = SimpleNamespace(sync_playwright=lambda: _FakeSyncPlaywrightCM())
 
@@ -1861,15 +1866,17 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         self.assertIn("object", mcp_server._SEARCH_OUTPUT_SCHEMA["properties"]["query"]["type"])
 
     def test_search_retries_on_429_and_preserves_unresponsive_engines(self) -> None:
+        import email.message
         import io
         import urllib.error
 
-        headers_429 = {"Retry-After": "0"}
+        headers_429 = email.message.Message()
+        headers_429["Retry-After"] = "0"
         err_429 = urllib.error.HTTPError(
             "http://127.0.0.1:8888/search?q=test",
             429,
             "Too Many Requests",
-            headers_429,  # type: ignore[arg-type]
+            headers_429,
             io.BytesIO(b""),
         )
         ok_body = json.dumps(
@@ -1898,6 +1905,127 @@ class TestAgentToolsRegressionFixes(unittest.TestCase):
         self.assertEqual(mock_open.call_count, 2)
         self.assertEqual(len(res["results"]), 1)
         self.assertEqual(res["unresponsive_engines"], [["bing", "SearxEngineTooManyRequestsException"]])
+
+
+class TestUnit1SearxngClientRegressions(unittest.TestCase):
+    """Regression tests for SSRF host checks, duplicate headers, health fallback, and scrape errors."""
+
+    def test_is_link_local_or_metadata_host_variants(self) -> None:
+        for bad in (
+            "169.254.169.254.",
+            "169\u3002254\uff0e169\uff61254",
+            "[fe80::1%eth0]",
+            "[64:ff9b::169.254.169.254]",
+            "[2002:a9fe:a9fe::1]",
+            "metadata.google.internal.",
+        ):
+            self.assertTrue(searxng_client._is_link_local_or_metadata_host(bad), f"Expected blocked: {bad}")
+        self.assertFalse(searxng_client._is_link_local_or_metadata_host("example.com"))
+
+    def test_validate_host_and_origin_rejects_duplicates_port_zero_and_origin_parts(self) -> None:
+        class _MultiHeaders:
+            def __init__(self, pairs: list[tuple[str, str]]) -> None:
+                self._pairs = pairs
+
+            def get_all(self, name: str) -> list[str]:
+                nl = name.lower()
+                return [v for k, v in self._pairs if k.lower() == nl]
+
+            def get(self, name: str, default: str = "") -> str:
+                vals = self.get_all(name)
+                return vals[0] if vals else default
+
+        self.assertIsNotNone(
+            searxng_client.validate_host_and_origin(
+                _MultiHeaders([("Host", "127.0.0.1:8888"), ("Host", "evil.example")])
+            )
+        )
+        self.assertIsNotNone(
+            searxng_client.validate_host_and_origin(
+                _MultiHeaders([("Origin", "http://127.0.0.1:8888"), ("Origin", "https://evil.example")])
+            )
+        )
+        self.assertIsNotNone(
+            searxng_client.validate_host_and_origin(
+                _MultiHeaders([("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")])
+            )
+        )
+        self.assertIsNotNone(searxng_client.validate_host_and_origin(_MultiHeaders([("Host", "127.0.0.1:0")])))
+        self.assertIsNotNone(
+            searxng_client.validate_host_and_origin(
+                _MultiHeaders([("Host", "127.0.0.1:8888"), ("Origin", "http://user@127.0.0.1:8888")])
+            )
+        )
+        self.assertIsNotNone(
+            searxng_client.validate_host_and_origin(
+                _MultiHeaders([("Host", "127.0.0.1:8888"), ("Origin", "http://127.0.0.1:8888/path")])
+            )
+        )
+        self.assertIsNotNone(
+            searxng_client.validate_host_and_origin(
+                _MultiHeaders([("Host", "127.0.0.1:8888"), ("Origin", "http://127.0.0.1:8888?x=1")])
+            )
+        )
+        self.assertIsNotNone(
+            searxng_client.validate_host_and_origin(
+                _MultiHeaders([("Host", "127.0.0.1:8888"), ("Origin", "http://127.0.0.1:8888#frag")])
+            )
+        )
+
+    def test_check_health_root_fallback_handles_large_homepage(self) -> None:
+        import email.message
+        import io
+        import urllib.error
+
+        class _BigRootResp:
+            status = 200
+
+            def read(self, n: int = -1) -> bytes:
+                body = b"x" * 100_000
+                return body if n < 0 else body[:n]
+
+            def __enter__(self) -> object:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        err_404 = urllib.error.HTTPError(
+            "http://127.0.0.1:8888/healthz", 404, "Not Found", email.message.Message(), io.BytesIO(b"")
+        )
+        try:
+            with patch("searxng_client._safe_urlopen", side_effect=[err_404, _BigRootResp()]):
+                ok, msg = searxng_client.check_health(base_url="http://127.0.0.1:8888", timeout=2.0)
+        finally:
+            err_404.close()
+        self.assertTrue(ok, msg)
+
+    def test_scrape_propagates_http200_error_and_http400_blocked_code(self) -> None:
+        import email.message
+        import io
+        import urllib.error
+
+        payload = json.dumps({"url": "https://example.com", "content": "", "error": "upstream failed"}).encode("utf-8")
+        with (
+            patch("searxng_client._urlopen_with_retry", return_value=payload),
+            patch("url_normalizer.is_safe_retrieval_url", return_value=True),
+        ):
+            res200 = searxng_client.scrape("https://example.com", base_url="http://127.0.0.1:8888", timeout=2.0)
+        self.assertEqual(res200.get("error"), "upstream failed")
+
+        hdrs = email.message.Message()
+        err_400 = urllib.error.HTTPError(
+            "http://127.0.0.1:8888/scrape", 400, "Bad Request", hdrs, io.BytesIO(b'{"error":"blocked"}')
+        )
+        try:
+            with (
+                patch("searxng_client._urlopen_with_retry", side_effect=err_400),
+                patch("url_normalizer.is_safe_retrieval_url", return_value=True),
+            ):
+                res400 = searxng_client.scrape("https://example.com", base_url="http://127.0.0.1:8888", timeout=2.0)
+        finally:
+            err_400.close()
+        self.assertEqual(res400.get("error_code"), "blocked")
 
 
 if __name__ == "__main__":

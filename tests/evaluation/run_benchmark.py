@@ -20,9 +20,11 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import patch
 
 # Ensure workspace tools directory is in sys.path
 EVAL_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -32,7 +34,7 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 from lexical_rerank import MultilingualTokenizer
-from llm_layer import OptionalLLMLayer
+from llm_layer import LLMConfig, OptionalLLMLayer
 from retrieval_models import RetrievalResponse, RetrievalResultItem
 from retrieval_service import RetrievalService
 from url_normalizer import extract_domain, normalize_url
@@ -202,7 +204,9 @@ def _compute_groundedness_metrics(
         passage_precision = 0.0
 
     # Citation support: verify both citation ID validity AND lexical grounding of cited claims
-    synth = (llm_judge or OptionalLLMLayer()).synthesize_answer(resp.query.original, resp.results, depth="basic")
+    synth = (llm_judge or OptionalLLMLayer(config=LLMConfig(enabled=False))).synthesize_answer(
+        resp.query.original, resp.results, depth="basic"
+    )
     ans_txt = str(synth.get("answer") or "")
     cited = synth.get("citations") or []
     result_by_id = {r.id: r for r in resp.results}
@@ -284,9 +288,14 @@ class OfflineRetrievalEvaluator:
             def mock_scrape_func(url: str, _pages=scraped_pages_map, **kwargs: Any) -> dict[str, Any]:
                 norm = normalize_url(url)
                 for k, v in _pages.items():
+                    if norm == normalize_url(k):
+                        return {"success": True, "url": url, "content": v}
+                for k, v in _pages.items():
                     k_norm = normalize_url(k)
                     k_base = k_norm.rstrip("/")
-                    if norm == k_norm or norm.startswith((k_base + "/", k_base + "?")):
+                    if urllib.parse.urlsplit(k_norm).path not in ("", "/") and norm.startswith(
+                        (k_base + "/", k_base + "?")
+                    ):
                         return {"success": True, "url": url, "content": v}
                 return {"success": False, "url": url, "error": "not in fixtures"}
 
@@ -297,7 +306,8 @@ class OfflineRetrievalEvaluator:
             )
 
             t0 = time.perf_counter()
-            resp: RetrievalResponse = svc.search(query=q_text, mode=mode)
+            with patch("retrieval_service.is_safe_retrieval_url", return_value=True):
+                resp: RetrievalResponse = svc.search(query=q_text, mode=mode)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
             seen_fixture_urls: set[str] = set()
@@ -582,7 +592,8 @@ def main() -> int:
     args = parser.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+        with contextlib.suppress(AttributeError, ValueError, OSError):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     queries, expected, fixtures = _load_suite(args.suite)
     if not queries:
@@ -760,6 +771,8 @@ def main() -> int:
                 base_data = json.load(bf)
             for m in modes_to_test:
                 if m not in base_data:
+                    print(f"BASELINE ERROR: required mode {m!r} missing from {args.baseline}", file=sys.stderr)
+                    exit_code = 1
                     continue
                 for metric_key, tolerance in (
                     ("ndcg_at_10", 0.02),

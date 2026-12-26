@@ -54,8 +54,23 @@
       var activeRequestId = 0;
       var settingsLoadController = null;
       var agentHubLoadController = null;
+      var activeInlineControllers = new Set();
+      var activePingControllers = new Set();
+      function cancelInlineRequests() {
+        activeInlineControllers.forEach(function (ctrl) {
+          try { ctrl.abort(); } catch (e) {}
+        });
+        activeInlineControllers.clear();
+      }
+      function cancelPingRequests() {
+        activePingControllers.forEach(function (ctrl) {
+          try { ctrl.abort(); } catch (e) {}
+        });
+        activePingControllers.clear();
+      }
       function cancelPendingRequest() {
         activeRequestId += 1;
+        cancelInlineRequests();
         if (currentAbortController) {
           try { currentAbortController.abort(); } catch (e) {}
           currentAbortController = null;
@@ -1002,9 +1017,9 @@
           return token;
         });
 
-        // 5. Bold & Italic (applied outside code blocks and links)
-        fullHtml = fullHtml.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-        fullHtml = fullHtml.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+        // 5. Bold & Italic (applied outside code blocks, links, and HTML tags/newlines)
+        fullHtml = fullHtml.replace(/\*\*([^*\n<>]+)\*\*/g, '<strong>$1</strong>');
+        fullHtml = fullHtml.replace(/\*([^*\n<>]+)\*/g, '<em>$1</em>');
 
         // 6. Single-pass linear restore for links, inline code, and fenced code blocks
         fullHtml = fullHtml.replace(/\u0001@@LINK_(\d+)@@\u0001/g, function (m, idx) {
@@ -1025,14 +1040,23 @@
 
       function updateContextView() {
         var ta = document.getElementById('ctx-output');
+        var taPanel = document.getElementById('ctx-output-panel');
         var prev = document.getElementById('ctx-preview');
 
         if (state.ctxTab === 'preview') {
           ta.style.display = 'none';
+          if (taPanel) {
+            taPanel.style.display = 'none';
+            taPanel.hidden = true;
+          }
           prev.style.display = 'block';
           prev.innerHTML = renderSimpleMarkdown(state.markdown || state.prompt || '');
         } else {
           prev.style.display = 'none';
+          if (taPanel) {
+            taPanel.style.display = 'flex';
+            taPanel.hidden = false;
+          }
           ta.style.display = 'block';
           if (state.ctxTab === 'markdown') ta.value = state.markdown || '';
           else if (state.ctxTab === 'prompt') ta.value = state.prompt || '';
@@ -1257,8 +1281,11 @@
             if (!existing) card.appendChild(drawer);
             scrapeBtn.disabled = true;
             scrapeBtn.setAttribute('aria-expanded', 'true');
-            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(item.url) + '&q=' + encodeURIComponent(query || ''))
+            var inlineCtrl = new AbortController();
+            activeInlineControllers.add(inlineCtrl);
+            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(item.url) + '&q=' + encodeURIComponent(query || ''), { signal: inlineCtrl.signal })
               .then(function (res) {
+                if (inlineCtrl.signal.aborted || !drawer.isConnected) return;
                 delete drawer.dataset.loading;
                 scrapeBtn.disabled = false;
                 if (res.error) {
@@ -1269,11 +1296,15 @@
                 drawer.textContent = res.content || '(本文なし)';
               })
               .catch(function (e) {
+                if (inlineCtrl.signal.aborted || !drawer.isConnected) return;
                 delete drawer.dataset.loading;
                 scrapeBtn.disabled = false;
                 drawer.dataset.failed = '1';
                 var errInfo = formatFetchErrorInfo(e, '抽出失敗', '通信エラー');
                 drawer.innerHTML = icon('alert') + ' ' + errInfo.heading + ': ' + escapeHtml(errInfo.message);
+              })
+              .finally(function () {
+                activeInlineControllers.delete(inlineCtrl);
               });
           });
 
@@ -1397,7 +1428,7 @@
         var curlModeArg = (depth === 'balanced')
           ? ' --data-urlencode "mode=balanced"'
           : ' --data-urlencode "depth=' + escapeShellDoubleQuoted(depth) + '"';
-        state.curlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '"' + curlModeArg + ' --data-urlencode "format=markdown"';
+        var nextCurlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '"' + curlModeArg + ' --data-urlencode "format=markdown"';
 
         fetchJson(url, { signal: signal })
           .then(function (res) {
@@ -1415,6 +1446,7 @@
             state.markdown = norm.markdown;
             state.prompt = norm.prompt;
             state.jsonStr = JSON.stringify(res, null, 2);
+            state.curlStr = nextCurlStr;
 
             var badges = document.getElementById('telemetry-badges');
             if (telBar && state.mode === 'deep') telBar.classList.add('visible');
@@ -1445,6 +1477,9 @@
                 container.setAttribute('aria-busy', 'false');
                 if (container.querySelector('.skeleton-card') && initialResultsEmptyHtml) {
                   container.innerHTML = initialResultsEmptyHtml;
+                  clearContextState();
+                  var abortTelBar = document.getElementById('telemetry-bar');
+                  if (abortTelBar) abortTelBar.classList.remove('visible');
                   bindSampleQueryChips();
                 }
               }
@@ -1842,8 +1877,11 @@
             if (!ex) card.appendChild(d);
             scrapeBtn.disabled = true;
             scrapeBtn.setAttribute('aria-expanded', 'true');
-            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(item.url) + '&q=' + encodeURIComponent(query || ''))
+            var cInlineCtrl = new AbortController();
+            activeInlineControllers.add(cInlineCtrl);
+            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(item.url) + '&q=' + encodeURIComponent(query || ''), { signal: cInlineCtrl.signal })
               .then(function (res) {
+                if (cInlineCtrl.signal.aborted || !d.isConnected) return;
                 delete d.dataset.loading;
                 scrapeBtn.disabled = false;
                 if (res.error) {
@@ -1854,11 +1892,15 @@
                 }
               })
               .catch(function (e) {
+                if (cInlineCtrl.signal.aborted || !d.isConnected) return;
                 delete d.dataset.loading;
                 scrapeBtn.disabled = false;
                 d.dataset.failed = '1';
                 var errInfo = formatFetchErrorInfo(e, '抽出エラー', '通信エラー');
                 d.innerHTML = icon('alert') + ' ' + errInfo.heading + ': ' + escapeHtml(errInfo.message);
+              })
+              .finally(function () {
+                activeInlineControllers.delete(cInlineCtrl);
               });
           });
 
@@ -1987,7 +2029,7 @@
           var qVal = document.getElementById('q').value.trim();
           if (qVal) {
             runClassicSearch(qVal, state.classicPage - 1);
-            window.scrollTo({ top: 0, behavior: 'smooth' });
+            window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
           }
         }
       });
@@ -1997,7 +2039,7 @@
         var qVal = document.getElementById('q').value.trim();
         if (qVal) {
           runClassicSearch(qVal, state.classicPage + 1);
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+          window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
         }
       });
       var classicDeepBtn = document.getElementById('classic-deep-btn');
@@ -2042,7 +2084,7 @@
 
         var api = '/api/scrape_analyze?url=' + encodeURIComponent(targetUrl) + '&max_length=' + encodeURIComponent(maxLen);
         if (focusQ) api += '&q=' + encodeURIComponent(focusQ);
-        state.curlStr = 'curl -sG "' + window.location.origin + '/scrape" --data-urlencode "url=' + escapeShellDoubleQuoted(targetUrl) + '"';
+        var nextScrapeCurl = 'curl -sG "' + window.location.origin + '/scrape" --data-urlencode "url=' + escapeShellDoubleQuoted(targetUrl) + '"';
 
         fetchJson(api, { signal: signal })
           .then(function (res) {
@@ -2059,6 +2101,7 @@
             state.markdown = res.markdown || res.content || '';
             state.prompt = res.rag_prompt || ('以下のWebページ抽出本文を根拠として要点を解説してください。\n\nURL: ' + targetUrl + '\n\n' + state.markdown);
             state.jsonStr = JSON.stringify(res, null, 2);
+            state.curlStr = nextScrapeCurl;
 
             var badges = document.getElementById('telemetry-badges');
             if (telBar && state.mode === 'deep') telBar.classList.add('visible');
@@ -2107,6 +2150,9 @@
                 container.setAttribute('aria-busy', 'false');
                 if (initialResultsEmptyHtml) {
                   container.innerHTML = initialResultsEmptyHtml;
+                  clearContextState();
+                  var scrapeAbortTelBar = document.getElementById('telemetry-bar');
+                  if (scrapeAbortTelBar) scrapeAbortTelBar.classList.remove('visible');
                   bindSampleQueryChips();
                 }
               }
@@ -2287,8 +2333,11 @@
             testBtn.disabled = true;
             testBtn.innerHTML = '<span class="ui-spinner"></span>';
             var t0 = performance.now();
-            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(e.name) + '&mode=classic&no_fallback=1')
+            var pingCtrl = new AbortController();
+            activePingControllers.add(pingCtrl);
+            fetchJson('/deep_search?q=test&count=1&engines=' + encodeURIComponent(e.name) + '&mode=classic&no_fallback=1', { signal: pingCtrl.signal })
               .then(function (res) {
+                if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
                 var elapsed = Math.round(performance.now() - t0);
                 testBtn.disabled = false;
                 testBtn.textContent = 'テスト';
@@ -2301,9 +2350,13 @@
                 }
               })
               .catch(function (err) {
+                if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
                 testBtn.disabled = false;
                 testBtn.textContent = 'テスト';
                 showToast(e.name + ': ' + (err && err.message ? err.message : '通信エラー'), true);
+              })
+              .finally(function () {
+                activePingControllers.delete(pingCtrl);
               });
           });
           meta.appendChild(testBtn);
@@ -2327,6 +2380,7 @@
           return Promise.resolve(true);
         }
 
+        cancelPingRequests();
         if (settingsLoadController) {
           try { settingsLoadController.abort(); } catch (e) {}
         }
@@ -2356,13 +2410,18 @@
             document.getElementById('stat-avg-latency').textContent = res.avg_latency_ms + ' ms';
             document.getElementById('stat-avg-reliability').textContent = res.avg_reliability + '%';
 
-            // Render category chips
+            // Render category chips (preserving state.settingsCurrentCat if still present)
+            var catsList = res.categories || [];
+            if (state.settingsCurrentCat && catsList.indexOf(state.settingsCurrentCat) === -1) {
+              state.settingsCurrentCat = '';
+            }
             var chipsContainer = document.getElementById('settings-engine-cat-chips');
             chipsContainer.innerHTML = '';
             var allBtn = document.createElement('button');
             allBtn.type = 'button';
-            allBtn.className = 'cat-btn active';
-            allBtn.setAttribute('aria-pressed', 'true');
+            var allActive = !state.settingsCurrentCat;
+            allBtn.className = 'cat-btn' + (allActive ? ' active' : '');
+            allBtn.setAttribute('aria-pressed', allActive ? 'true' : 'false');
             allBtn.textContent = 'すべて (' + res.total_engines + ')';
             allBtn.addEventListener('click', function () {
               chipsContainer.querySelectorAll('.cat-btn').forEach(function (b) {
@@ -2376,12 +2435,13 @@
             });
             chipsContainer.appendChild(allBtn);
 
-            (res.categories || []).forEach(function (cat) {
+            catsList.forEach(function (cat) {
               var count = state.settingsEngines.filter(function (e) { return (e.categories || []).indexOf(cat) !== -1; }).length;
               var b = document.createElement('button');
               b.type = 'button';
-              b.className = 'cat-btn';
-              b.setAttribute('aria-pressed', 'false');
+              var isCatActive = state.settingsCurrentCat === cat;
+              b.className = 'cat-btn' + (isCatActive ? ' active' : '');
+              b.setAttribute('aria-pressed', isCatActive ? 'true' : 'false');
               b.textContent = cat + ' (' + count + ')';
               b.addEventListener('click', function () {
                 chipsContainer.querySelectorAll('.cat-btn').forEach(function (btn) {
@@ -2520,24 +2580,18 @@
           return;
         }
 
+        var unsavedSaveBtn = document.getElementById('btn-save-unsaved');
+        var unsavedDiscardBtn = document.getElementById('btn-discard-unsaved');
         if (saveBtn) saveBtn.disabled = true;
+        if (unsavedSaveBtn) unsavedSaveBtn.disabled = true;
+        if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = true;
         fetch('/api/settings/engines', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ disabled_engines: disabled, enabled_engines: enabled })
         })
-          .then(function (r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            return r.json();
-          })
-          .then(function (res) {
-            if (res && res.synced_settings_yml === false) {
-              // The in-memory engine list changed but config/settings.yml could
-              // not be written (permissions, read-only path, ...). Do not claim
-              // a durable save and keep the beforeunload guard armed.
-              showToast('ブラウザには保存しましたが、設定ファイルに書き込めませんでした', true);
-              return;
-            }
+          .then(parseJsonResponse)
+          .then(function () {
             state.settingsEngines.forEach(function (e) {
               e._origEnabled = !!e.enabled;
             });
@@ -2546,11 +2600,13 @@
             // beforeunload guard stays active if the POST failed.
             setUnsavedChanges(false);
           })
-          .catch(function () {
-            showToast('保存に失敗しました', true);
+          .catch(function (err) {
+            showToast('保存に失敗しました' + (err && err.message ? ': ' + err.message : ''), true);
           })
           .finally(function () {
             if (saveBtn) saveBtn.disabled = false;
+            if (unsavedSaveBtn) unsavedSaveBtn.disabled = false;
+            if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = false;
           });
       });
 
@@ -2563,6 +2619,10 @@
         if (tokVal) {
           setSelectValue('pref-default-tokens', tokVal);
           setSelectValue('opt-tokens', tokVal);
+          state.maxTokens = parseInt(tokVal, 10) || 3000;
+          if (state.markdown || state.prompt || state.jsonStr || state.curlStr) {
+            updateContextView();
+          }
         }
       }
 
@@ -2751,6 +2811,7 @@
             });
           })
           .catch(function (err) {
+            if (hubSignal.aborted) return;
             container.innerHTML = '<div class="empty-state"><p style="color:var(--danger);">' + icon('alert') + ' エラー: ' + escapeHtml(err) + '</p></div>';
           });
       }
@@ -2840,7 +2901,8 @@
             cards.forEach(function (c, idx) {
               var isSel = (idx === state.selectedCardIndex);
               c.classList.toggle('selected-card', isSel);
-              c.setAttribute('aria-selected', isSel ? 'true' : 'false');
+              if (isSel) c.setAttribute('aria-current', 'true');
+              else c.removeAttribute('aria-current');
             });
             var targetCard = cards[state.selectedCardIndex];
             if (targetCard) {

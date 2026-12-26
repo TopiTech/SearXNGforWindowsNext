@@ -202,9 +202,13 @@ class _LinearMarkdownHTMLParser(HTMLParser):
         attr_map = _first_attrs(attrs)
 
         if self._ignore_depth:
-            if tag_l == self._ignore_tag and tag_l not in ("br", "img", "hr", "meta", "link", "input"):
-                self._ignore_depth += 1
-            return
+            if self._ignore_tag == "head" and tag_l == "body":
+                self._ignore_depth = 0
+                self._ignore_tag = ""
+            else:
+                if tag_l == self._ignore_tag and tag_l not in ("br", "img", "hr", "meta", "link", "input"):
+                    self._ignore_depth += 1
+                return
 
         if tag_l in self._IGNORE_TAGS:
             self._ignore_depth = 1
@@ -245,12 +249,17 @@ class _LinearMarkdownHTMLParser(HTMLParser):
             self._table_header_done = False
             self._out.append("\n\n")
         elif tag_l == "tr":
+            self._flush_cell()
+            self._flush_row()
             self._in_table_row = True
             self._table_cells = []
         elif tag_l in ("th", "td"):
+            self._flush_cell()
+            self._in_table_row = True
             self._in_cell = True
             self._cell_buf = []
         elif tag_l == "a" and self.include_links:
+            self._flush_link()
             safe_href = _safe_http_url(attr_map.get("href", ""), self.base_url)
             if safe_href:
                 self._link_href = safe_href
@@ -274,30 +283,16 @@ class _LinearMarkdownHTMLParser(HTMLParser):
         elif tag_l in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
             self._out.append("\n\n")
         elif tag_l in ("th", "td"):
-            if self._in_cell:
-                cell_txt = re.sub(r"\s+", " ", "".join(self._cell_buf)).strip().replace("|", "\\|")
-                self._table_cells.append(cell_txt)
-                self._in_cell = False
-                self._cell_buf = []
+            self._flush_cell()
         elif tag_l == "tr":
-            if self._in_table_row and self._table_cells:
-                row_line = "| " + " | ".join(self._table_cells) + " |"
-                self._out.append(row_line + "\n")
-                if not self._table_header_done:
-                    sep = "| " + " | ".join("---" for _ in self._table_cells) + " |"
-                    self._out.append(sep + "\n")
-                    self._table_header_done = True
-            self._in_table_row = False
-            self._table_cells = []
+            self._flush_cell()
+            self._flush_row()
         elif tag_l == "table":
+            self._flush_cell()
+            self._flush_row()
             self._out.append("\n")
         elif tag_l == "a" and self._link_href is not None:
-            label = re.sub(r"\s+", " ", "".join(self._link_text)).strip()
-            if label:
-                safe_label = label.replace("[", "\\[").replace("]", "\\]")
-                self._out.append(f"[{safe_label}]({_escape_md_link_dest(self._link_href)})")
-            self._link_href = None
-            self._link_text = []
+            self._flush_link()
 
     def handle_data(self, data: str) -> None:
         if self._ignore_depth:
@@ -314,7 +309,43 @@ class _LinearMarkdownHTMLParser(HTMLParser):
             collapsed = re.sub(r"[ \t\r\n]+", " ", data)
             self._out.append(collapsed)
 
+    def _flush_cell(self) -> None:
+        if self._in_cell:
+            cell_txt = re.sub(r"\s+", " ", "".join(self._cell_buf)).strip().replace("|", "\\|")
+            self._table_cells.append(cell_txt)
+            self._in_cell = False
+            self._cell_buf = []
+
+    def _flush_row(self) -> None:
+        if self._in_table_row and self._table_cells:
+            row_line = "| " + " | ".join(self._table_cells) + " |"
+            self._out.append(row_line + "\n")
+            if not self._table_header_done:
+                sep = "| " + " | ".join("---" for _ in self._table_cells) + " |"
+                self._out.append(sep + "\n")
+                self._table_header_done = True
+        self._in_table_row = False
+        self._table_cells = []
+
+    def _flush_link(self) -> None:
+        if self._link_href is not None:
+            label = re.sub(r"\s+", " ", "".join(self._link_text)).strip()
+            if label:
+                safe_label = label.replace("[", "\\[").replace("]", "\\]")
+                self._out.append(f"[{safe_label}]({_escape_md_link_dest(self._link_href)})")
+            self._link_href = None
+            self._link_text = []
+
+    def close(self) -> None:
+        super().close()
+        self._flush_link()
+        self._flush_cell()
+        self._flush_row()
+
     def get_markdown(self) -> str:
+        self._flush_link()
+        self._flush_cell()
+        self._flush_row()
         raw = "".join(self._out)
         # Preserve blank lines inside fenced code blocks; collapse excessive blanks outside.
         lines = raw.split("\n")
@@ -1114,10 +1145,8 @@ def render_js_page_if_needed(url: str, *, timeout_sec: float = 8.0) -> str:
             try:
                 context = browser.new_context(ignore_https_errors=False, service_workers="block")
                 try:
-                    page = context.new_page()
-
-                    if hasattr(page, "route_websocket"):
-                        page.route_websocket("**/*", lambda ws: ws.close())
+                    if hasattr(context, "route_websocket"):
+                        context.route_websocket("**/*", lambda ws: ws.close())
 
                     def _route_guard(route: Any) -> None:
                         rem = deadline - time.monotonic()
@@ -1143,7 +1172,10 @@ def render_js_page_if_needed(url: str, *, timeout_sec: float = 8.0) -> str:
                         status_code, resp_headers, body_bytes = fetched
                         route.fulfill(status=status_code, headers=resp_headers, body=body_bytes)
 
-                    page.route("**/*", _route_guard)
+                    context.route("**/*", _route_guard)
+                    page = context.new_page()
+                    if hasattr(page, "on"):
+                        page.on("popup", lambda popup_page: popup_page.close())
                     page.goto(url, wait_until="networkidle", timeout=int(max(1000, eff_timeout * 1000)))
                     html_out = page.content()
                     return str(html_out or "")

@@ -88,32 +88,36 @@ class CrossEncoderReranker:
                 return False
         return False
 
-    def _ensure_model(self) -> Any:
+    def _ensure_model(self) -> tuple[Any, str] | None:
         """Lazily load fastembed ONNX or sentence-transformers CrossEncoder."""
         if not self.config.enabled or self._missing_permanently:
             return None
-        if self._model is not None:
-            return self._model
+        model = self._model
+        active_backend = self._active_backend
+        if model is not None and active_backend:
+            return model, active_backend
         if time.monotonic() < self._next_retry_at:
             return None
 
         with self._lock:
             if self._missing_permanently:
                 return None
-            if self._model is not None:
-                return self._model
+            if self._model is not None and self._active_backend:
+                return self._model, self._active_backend
             if time.monotonic() < self._next_retry_at:
                 return None
             backend = self.config.backend
             saw_any_pkg = False
+            saw_init_error = False
             try:
                 if backend in ("auto", "fastembed"):
                     try:
                         fe_mod = importlib.import_module("fastembed.rerank.cross_encoder")
                         saw_any_pkg = True
-                        self._model = fe_mod.TextCrossEncoder(model_name=self.config.model_name)
+                        loaded = fe_mod.TextCrossEncoder(model_name=self.config.model_name)
                         self._active_backend = "fastembed"
-                        return self._model
+                        self._model = loaded
+                        return loaded, "fastembed"
                     except ImportError:
                         if backend == "fastembed":
                             self._missing_permanently = True
@@ -121,6 +125,7 @@ class CrossEncoderReranker:
                     except Exception as exc:
                         if backend == "fastembed":
                             raise
+                        saw_init_error = True
                         logger.debug("fastembed TextCrossEncoder unavailable (%s); trying sentence_transformers.", exc)
 
                 if backend in ("auto", "sentence_transformers"):
@@ -130,14 +135,17 @@ class CrossEncoderReranker:
                     except ImportError:
                         if not saw_any_pkg:
                             self._missing_permanently = True
+                        elif saw_init_error:
+                            self._next_retry_at = time.monotonic() + 60.0
                         return None
                     cross_encoder_cls = mod.CrossEncoder
-                    self._model = cross_encoder_cls(
+                    loaded = cross_encoder_cls(
                         self.config.model_name,
                         max_length=self.config.max_length,
                     )
                     self._active_backend = "sentence_transformers"
-                    return self._model
+                    self._model = loaded
+                    return loaded, "sentence_transformers"
 
                 return None
             except Exception as exc:  # noqa: BLE001 - graceful fallback if weights or runtime fail
@@ -151,13 +159,14 @@ class CrossEncoderReranker:
         """Score arbitrary passage/document strings against ``query``; returns None if unavailable."""
         if not self.config.enabled or not texts or not isinstance(query, str) or not query.strip():
             return None
-        model = self._ensure_model()
-        if model is None:
+        loaded = self._ensure_model()
+        if loaded is None:
             return None
+        model, active_backend = loaded
 
         try:
             with self._infer_lock:
-                if self._active_backend == "fastembed":
+                if active_backend == "fastembed":
                     raw_scores = list(model.rerank(query, texts))
                 else:
                     pairs = [[query, t] for t in texts]
@@ -191,7 +200,7 @@ class CrossEncoderReranker:
         if not self.config.enabled or not items or not isinstance(query, str) or not query.strip():
             return items
 
-        if top_k is None:
+        if top_k is None or isinstance(top_k, bool):
             k = self.config.top_candidates
         elif isinstance(top_k, int) and not isinstance(top_k, bool):
             k = top_k

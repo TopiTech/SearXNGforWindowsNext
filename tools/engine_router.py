@@ -237,7 +237,7 @@ def resolve_vertical_route(
     vertical = ""
     if cat_norm in _EXA_CATEGORY_MAP:
         vertical = _EXA_CATEGORY_MAP[cat_norm]
-    elif top_norm in _TOPIC_MAP:
+    elif top_norm in _TOPIC_MAP and top_norm != "general":
         vertical = _TOPIC_MAP[top_norm]
     elif "論文" in q_low or bool(_ACADEMIC_ASCII_RE.search(q_low)):
         vertical = "academic"

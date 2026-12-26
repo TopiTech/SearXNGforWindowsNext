@@ -449,6 +449,8 @@ class TestWebUIPostParameterRetention(unittest.TestCase):
     """Test retention of POST form parameters in unified_search_view 302 redirect (F3.9)."""
 
     def setUp(self) -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
         self.app = Flask(__name__)
 
         @self.app.route("/search", methods=["GET", "POST"])
@@ -1469,9 +1471,10 @@ console.log(JSON.stringify({ out1: out1, out2: out2 }));
         self.assertIn(">C:\\dir\\[v1]</a>", parsed["out2"])
 
     def test_card_navigation_focus_and_aria_attributes(self) -> None:
-        """Verify j/k card navigation activates ARIA selection and focuses the target card without scroll hijack."""
+        """Verify j/k card navigation marks the active card with aria-current and focuses it without scroll hijack."""
         html = webui_next.AI_WORKSPACE_HTML
-        self.assertIn("c.setAttribute('aria-selected', isSel ? 'true' : 'false')", html)
+        self.assertIn("if (isSel) c.setAttribute('aria-current', 'true');", html)
+        self.assertIn("else c.removeAttribute('aria-current');", html)
         self.assertIn("targetCard.setAttribute('tabindex', '-1')", html)
         self.assertIn("targetCard.focus({ preventScroll: true })", html)
 
@@ -2237,20 +2240,26 @@ class TestSyncEnginesSettingsFile(unittest.TestCase):
             self.assertFalse(result["synced_settings_yml"])
 
     def test_engine_save_ui_reports_settings_sync_failure(self) -> None:
-        """A false synced_settings_yml must show a warning and keep the unsaved flag."""
+        """Engine save failures must surface err.message, re-enable controls, and keep the unsaved flag."""
         html = webui_next.AI_WORKSPACE_HTML
         start = html.find("addListener('btn-save-settings-engines'")
         end = html.find("function applySearchPreferenceControls", start)
         self.assertNotEqual(start, -1)
         self.assertNotEqual(end, -1)
         handler = html[start:end]
-        self.assertIn("res.synced_settings_yml === false", handler)
-        self.assertLess(
-            handler.find("res.synced_settings_yml === false"),
-            handler.find("検索エンジン構成を保存しました"),
-        )
-        self.assertIn("設定ファイルに書き込めませんでした", handler)
-        self.assertIn("setUnsavedChanges(false)", handler)
+        self.assertIn(".then(parseJsonResponse)", handler)
+        self.assertIn("if (unsavedSaveBtn) unsavedSaveBtn.disabled = true;", handler)
+        self.assertIn("if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = true;", handler)
+        self.assertIn("保存に失敗しました", handler)
+        self.assertIn("err.message", handler)
+        catch_idx = handler.find(".catch(")
+        self.assertNotEqual(catch_idx, -1)
+        then_body = handler[:catch_idx]
+        catch_body = handler[catch_idx:]
+        self.assertIn("setUnsavedChanges(false)", then_body)
+        self.assertNotIn("setUnsavedChanges(false)", catch_body)
+        self.assertIn("if (unsavedSaveBtn) unsavedSaveBtn.disabled = false;", catch_body)
+        self.assertIn("if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = false;", catch_body)
 
     def test_frontend_xss_and_accessibility_bundle_invariants(self) -> None:
         """Verify bundled WebUI includes image URL sanitization, ARIA tab/live-region attributes, and modifier guards."""
@@ -3642,26 +3651,163 @@ class TestWebUIScrapeBrowserTLSFallback(unittest.TestCase):
             _ScrapeResponseTooLargeError=RuntimeError,
             trafilatura=None,
         )
+        body_bytes = b"<html><body>fallback body</body></html>"
         fb_resp = types.SimpleNamespace(
             status_code=200,
             headers={"content-type": "text/html; charset=utf-8"},
-            content=b"<html><body>fallback body</body></html>",
+            content=body_bytes,
+            iter_content=lambda chunk_size=16384: iter([body_bytes]),
+            close=lambda: None,
         )
+        fake_session = MagicMock()
+        fake_session.get.return_value = fb_resp
         addr = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
         with (
             patch.object(httpx, "Client", return_value=_FakeClient()),
-            patch("curl_cffi.requests.get", return_value=fb_resp) as mock_get,
+            patch("curl_cffi.requests.Session", return_value=fake_session) as mock_session_cls,
             patch.object(socket, "getaddrinfo", return_value=[addr]),
         ):
             result = webui_next._scrape_url_direct(fake_webapp, "https://example.com/page", max_length=200, timeout=5.0)
         self.assertIn("fallback body", result.get("content") or "")
         self.assertEqual(result.get("error_code"), None)
-        mock_get.assert_called_once()
-        opts = mock_get.call_args.kwargs["curl_options"]
+        mock_session_cls.assert_called_once()
+        opts = mock_session_cls.call_args.kwargs["curl_options"]
+        self.assertIs(mock_session_cls.call_args.kwargs.get("trust_env"), False)
+        fake_session.get.assert_called_once()
+        self.assertNotIn("curl_options", fake_session.get.call_args.kwargs)
         self.assertIn("example.com:443:93.184.216.34", opts[CurlOpt.RESOLVE])
         self.assertEqual(opts[CurlOpt.NOPROXY], "*")
-        self.assertEqual(mock_get.call_args.kwargs["impersonate"], "chrome")
-        self.assertFalse(mock_get.call_args.kwargs["allow_redirects"])
+        self.assertIn(CurlOpt.MAXFILESIZE_LARGE, opts)
+        self.assertTrue(fake_session.get.call_args.kwargs["stream"])
+        self.assertEqual(fake_session.get.call_args.kwargs["impersonate"], "chrome")
+        self.assertFalse(fake_session.get.call_args.kwargs["allow_redirects"])
+        fake_session.close.assert_called_once()
+
+
+class TestUnit5And6WebUIRegressions(unittest.TestCase):
+    """Regression tests for WebUI backend security, YAML sync, HTML5 extraction, and bundled app.js invariants."""
+
+    def setUp(self) -> None:
+        webui_next._RATE_BUCKETS.clear()
+
+    def tearDown(self) -> None:
+        webui_next._RATE_BUCKETS.clear()
+
+    def test_api_key_misconfigured_fails_closed_and_head_csrf_blocked(self) -> None:
+        app = Flask(__name__)
+        fake_webapp = types.SimpleNamespace(app=app)
+        with patch.dict(os.environ, {"SEARXNG_API_KEY": "short"}):
+            webui_next.register_next_webui(app, fake_webapp)
+            client = app.test_client()
+            resp = client.get("/api/retrieval?q=test")
+            self.assertIn(resp.status_code, (401, 503))
+
+        app2 = Flask(__name__)
+        fake_webapp2 = types.SimpleNamespace(app=app2)
+        with patch.dict(os.environ, {"SEARXNG_API_KEY": "a" * 32}):
+            webui_next.register_next_webui(app2, fake_webapp2)
+            client2 = app2.test_client()
+            r_head = client2.head("/api/settings/engines", headers={"Origin": "https://evil.example"})
+            self.assertIn(r_head.status_code, (401, 403, 405))
+            r_search = client2.get("/search?q=test&format=json")
+            self.assertEqual(r_search.status_code, 401)
+            r_ac = client2.get("/autocompleter?q=py")
+            self.assertEqual(r_ac.status_code, 401)
+
+    def test_sync_engines_rejects_inline_flow_sequence_and_preserves_indent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            flow_path = os.path.join(td, "flow.yml")
+            with open(flow_path, "w", encoding="utf-8") as fh:
+                fh.write("engines: [{name: google, disabled: false}]\n")
+            res = webui_next.sync_engines_to_settings_file_result(disabled_engines=["google"], settings_path=flow_path)
+            self.assertFalse(res.persisted)
+
+            nested_path = os.path.join(td, "nested.yml")
+            with open(nested_path, "w", encoding="utf-8") as fh:
+                fh.write("engines:\n  - name: google\n    engine: google\n")
+            res2 = webui_next.sync_engines_to_settings_file_result(
+                disabled_engines=["google"], settings_path=nested_path
+            )
+            self.assertTrue(res2.persisted)
+            updated = Path(nested_path).read_text(encoding="utf-8")
+            self.assertIn("    disabled: true", updated)
+
+    def test_html_text_extractor_omitted_head_and_rate_limit_threads(self) -> None:
+        import threading
+
+        ext = webui_next._HTMLTextExtractor()
+        ext.feed("<html><head><title>Ignored</title><body><p>Visible Body</p></body></html>")
+        ext.close()
+        self.assertIn("Visible Body", ext.get_text())
+
+        results: list[bool] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            ok = webui_next._rate_limit_check("127.0.0.1")
+            with lock:
+                results.append(ok)
+
+        threads = [threading.Thread(target=worker) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertEqual(len(results), 10)
+        self.assertTrue(any(results))
+
+    def test_stacked_content_encoding_rejected(self) -> None:
+        import contextlib
+        import socket
+
+        import httpx
+
+        class _BombResp:
+            status_code = 200
+
+            def __init__(self) -> None:
+                self.headers = {"content-type": "text/html", "content-encoding": "gzip, gzip"}
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_raw(self):
+                yield b"\x1f\x8b"
+
+        class _BombClient:
+            @contextlib.contextmanager
+            def stream(self, *args, **kwargs):
+                yield _BombResp()
+
+        fake_webapp = types.SimpleNamespace(
+            httpx=httpx,
+            _scrape_client_lock=contextlib.nullcontext(),
+            _scrape_clients={},
+            _scrape_client=None,
+            _scrape_client_verify_ssl=True,
+            pinned_dns=lambda *a: contextlib.nullcontext(),
+            _read_scrape_response=MagicMock(),
+            _is_blocked_scrape_host=MagicMock(return_value=False),
+            _is_reserved_scrape_host=MagicMock(return_value=False),
+            _is_ip_blocked=MagicMock(return_value=False),
+            _ScrapeBlockedError=ValueError,
+            _ScrapeResponseTooLargeError=RuntimeError,
+            trafilatura=None,
+        )
+        addr = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        with (
+            patch.object(httpx, "Client", return_value=_BombClient()),
+            patch.object(socket, "getaddrinfo", return_value=[addr]),
+        ):
+            out = webui_next._scrape_url_direct(fake_webapp, "https://example.com/bomb", timeout=5.0)
+        self.assertEqual(out.get("error_code"), "blocked")
+
+    def test_bundled_app_js_unit6_invariants(self) -> None:
+        html = webui_next.AI_WORKSPACE_HTML
+        self.assertIn("if (hubSignal.aborted) return;", html)
+        self.assertIn("[^*\\n<>]+", html)
+        self.assertIn("ctx-output-panel", html)
+        self.assertIn("state.maxTokens", html)
 
 
 if __name__ == "__main__":

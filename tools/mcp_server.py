@@ -656,15 +656,22 @@ def _build_inprocess_client(
 
         @staticmethod
         def scrape(**kwargs: Any) -> dict[str, Any]:
-            return sc_fn(**kwargs)
+            from url_normalizer import is_safe_retrieval_url as _is_safe_url
+
+            target_u = str(kwargs.get("url") or "").strip()
+            if not target_u or not _is_safe_url(target_u, resolve_dns=True):
+                return {"url": target_u, "content": "", "error": "Blocked unsafe URL", "error_code": "blocked"}
+            from callable_compat import call_with_supported_kwargs
+
+            return call_with_supported_kwargs(sc_fn, **kwargs)
 
         @staticmethod
         def unified_search(**kwargs: Any) -> dict[str, Any]:
-            return agentic_search.execute_unified_search(search_func=s_fn, scrape_func=sc_fn, **kwargs)
+            return agentic_search.execute_unified_search(search_func=s_fn, scrape_func=sc_fn, cache=cache, **kwargs)
 
         @staticmethod
         def search_deep(**kwargs: Any) -> dict[str, Any]:
-            return agentic_search.execute_deep_search(search_func=s_fn, scrape_func=sc_fn, **kwargs)
+            return agentic_search.execute_deep_search(search_func=s_fn, scrape_func=sc_fn, cache=cache, **kwargs)
 
         @staticmethod
         def retrieval_search(include_answer: bool = False, **kwargs: Any) -> dict[str, Any]:
@@ -1140,6 +1147,11 @@ def handle_tools_call(
                 ev_list: list[EvidencePassage] = []
                 for ev in r.get("evidence") or []:
                     if isinstance(ev, dict) and ev.get("text"):
+                        ev_flags = (
+                            [f for f in (ev.get("security_flags") or []) if isinstance(f, str)]
+                            if isinstance(ev.get("security_flags"), list)
+                            else []
+                        )
                         ev_list.append(
                             EvidencePassage(
                                 id=str(ev.get("id") or ""),
@@ -1147,6 +1159,7 @@ def handle_tools_call(
                                 text=str(ev.get("text") or ""),
                                 heading=str(ev.get("heading") or "General"),
                                 score=_safe_score(ev.get("score")),
+                                security_flags=ev_flags,
                             )
                         )
                 raw_flags = r.get("security_flags")
@@ -1493,7 +1506,9 @@ def _validate_mcp_http_headers(
             return 401, auth_msg
 
     if require_json_ct:
-        ctype = str(headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() if headers else ""
+        ctype = (
+            searxng_client._header_get_ci(headers, "Content-Type").split(";", 1)[0].strip().lower() if headers else ""
+        )
         if ctype != "application/json":
             return 415, "Unsupported Media Type: Content-Type must be application/json"
 
@@ -1616,10 +1631,21 @@ def _create_mcp_http_handler(
                 read_timeout = float(self.timeout) if self.timeout is not None else 30.0
                 deadline = time.monotonic() + read_timeout
                 while read_bytes < length:
-                    if time.monotonic() >= deadline:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
                         self._send_json_error(408, "Request body read timed out")
                         return
-                    chunk = self.rfile.read(min(65536, length - read_bytes))
+                    with contextlib.suppress(OSError):
+                        self.connection.settimeout(max(0.05, rem))
+                    try:
+                        chunk = (
+                            self.rfile.read1(min(65536, length - read_bytes))
+                            if hasattr(self.rfile, "read1")
+                            else self.rfile.read(min(65536, length - read_bytes))
+                        )
+                    except TimeoutError:
+                        self._send_json_error(408, "Request body read timed out")
+                        return
                     if not chunk:
                         self._send_json_error(400, "Incomplete request body")
                         return
@@ -1690,7 +1716,17 @@ def main(argv: list[str] | None = None) -> None:
         log_debug(
             f"Starting {SERVER_NAME} v{SERVER_VERSION} (Streamable HTTP on http://{args.host}:{args.port}/mcp)..."
         )
-        srv = ThreadingHTTPServer((args.host, args.port), handler_cls)
+        import socket as _socket
+
+        bind_host = args.host.strip("[]")
+        if ":" in bind_host:
+
+            class _ThreadingHTTPServerV6(ThreadingHTTPServer):
+                address_family = _socket.AF_INET6
+
+            srv = _ThreadingHTTPServerV6((bind_host, args.port), handler_cls)
+        else:
+            srv = ThreadingHTTPServer((bind_host, args.port), handler_cls)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:

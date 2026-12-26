@@ -21,10 +21,10 @@ from typing import Any
 from url_normalizer import extract_domain, get_dedup_key, normalize_url
 
 try:
-    _rf_fuzz: Any = importlib.import_module("rapidfuzz.fuzz")
+    _rf_lev: Any = importlib.import_module("rapidfuzz.distance").Levenshtein
     _HAS_RAPIDFUZZ = True
-except ImportError:
-    _rf_fuzz = None
+except ImportError, AttributeError:
+    _rf_lev = None
     _HAS_RAPIDFUZZ = False
 
 
@@ -159,8 +159,9 @@ def levenshtein_ratio(s1: str, s2: str, max_chars: int = _FUZZY_INPUT_CAP, *, mi
     # Edit distance is at least |len1 - len2|, so ratio cannot exceed 1 - |len1 - len2| / max_len.
     if min_ratio > 0.0 and (1.0 - abs(len1 - len2) / max_len) < min_ratio:
         return 0.0
-    if _HAS_RAPIDFUZZ and _rf_fuzz is not None:
-        return float(_rf_fuzz.ratio(s1, s2) / 100.0)
+    if _HAS_RAPIDFUZZ and _rf_lev is not None:
+        cutoff = min_ratio if min_ratio > 0.0 else None
+        return float(_rf_lev.normalized_similarity(s1, s2, score_cutoff=cutoff))
 
     # Ensure s1 is shorter to minimize space
     if len1 > len2:
@@ -327,7 +328,9 @@ class ResultDeduplicator:
         exact_title_index: dict[str, list[DeduplicatedCluster]] = {}
         title_bg_index: dict[str, list[int]] = {}
         snip_bg_index: dict[str, list[int]] = {}
+        cluster_tit_bg_len: list[int] = []
         cluster_snip_bg_len: list[int] = []
+        cluster_idx_map: dict[int, int] = {}
         fuzzy_cap = max(1, self.config.max_fuzzy_input_chars)
 
         def _bigrams(text: str) -> set[str]:
@@ -335,24 +338,34 @@ class ResultDeduplicator:
                 return set()
             return {text[i : i + 2] for i in range(len(text) - 1)}
 
-        def _index_cluster(idx: int, c: DeduplicatedCluster) -> None:
-            if c.norm_title:
-                exact_title_index.setdefault(c.norm_title, []).append(c)
-            if len(c.norm_title) >= self.config.min_title_length_for_fuzzy:
-                for bg in _bigrams(c.norm_title[:fuzzy_cap]):
-                    postings = title_bg_index.setdefault(bg, [])
-                    if len(postings) < 256:
-                        postings.append(idx)
+        def _index_cluster_snippet(idx: int, norm_snip_text: str) -> None:
             s_bgs = (
-                _bigrams(c.norm_snippet[: min(300, fuzzy_cap)])
-                if len(c.norm_snippet) >= self.config.min_snippet_length_for_fuzzy
+                _bigrams(norm_snip_text[: min(300, fuzzy_cap)])
+                if len(norm_snip_text) >= self.config.min_snippet_length_for_fuzzy
                 else set()
             )
-            cluster_snip_bg_len.append(len(s_bgs))
+            cluster_snip_bg_len[idx] = len(s_bgs)
             for bg in s_bgs:
                 postings = snip_bg_index.setdefault(bg, [])
+                if len(postings) < 256 and idx not in postings:
+                    postings.append(idx)
+
+        def _index_cluster(idx: int, c: DeduplicatedCluster) -> None:
+            cluster_idx_map[id(c)] = idx
+            if c.norm_title:
+                exact_title_index.setdefault(c.norm_title, []).append(c)
+            t_bgs = (
+                _bigrams(c.norm_title[:fuzzy_cap])
+                if len(c.norm_title) >= self.config.min_title_length_for_fuzzy
+                else set()
+            )
+            cluster_tit_bg_len.append(len(t_bgs))
+            for bg in t_bgs:
+                postings = title_bg_index.setdefault(bg, [])
                 if len(postings) < 256:
                     postings.append(idx)
+            cluster_snip_bg_len.append(0)
+            _index_cluster_snippet(idx, c.norm_snippet)
 
         for item in items:
             if not isinstance(item, dict):
@@ -381,8 +394,9 @@ class ResultDeduplicator:
             engs = item.get("engines")
             if isinstance(engs, (list, tuple, set)):
                 for e in engs:
-                    if e and str(e) not in item_engines:
-                        item_engines.append(str(e))
+                    e_str = str(e).strip() if e is not None else ""
+                    if e_str and e_str not in item_engines:
+                        item_engines.append(e_str)
 
             item_matched_q: list[str] = []
             if query:
@@ -432,6 +446,7 @@ class ResultDeduplicator:
                 # Build candidate cluster set via bigram inverted indices to avoid O(n^2) DP DoS.
                 tit_hits: dict[int, int] = {}
                 snip_hits: dict[int, int] = {}
+                tit_bgs: set[str] = set()
                 if len(norm_tit) >= self.config.min_title_length_for_fuzzy:
                     tit_bgs = _bigrams(norm_tit[:fuzzy_cap])
                     for bg in tit_bgs:
@@ -445,10 +460,10 @@ class ResultDeduplicator:
                             snip_hits[c_idx] = snip_hits.get(c_idx, 0) + 1
 
                 cand_scores: dict[int, int] = {}
-                tit_bg_len = max(1, len(norm_tit[:fuzzy_cap]) - 1)
+                tit_bg_len = len(tit_bgs)
                 for c_idx, hit in tit_hits.items():
-                    c_len = max(1, len(clusters[c_idx].norm_title[:fuzzy_cap]) - 1)
-                    if hit >= max(1, int(0.45 * min(tit_bg_len, c_len))):
+                    c_t_len = cluster_tit_bg_len[c_idx]
+                    if c_t_len and tit_bg_len and hit >= max(1, int(0.45 * min(tit_bg_len, c_t_len))):
                         cand_scores[c_idx] = cand_scores.get(c_idx, 0) + hit * 2
                 snip_bg_len = len(snip_bgs)
                 for c_idx, hit in snip_hits.items():
@@ -576,6 +591,9 @@ class ResultDeduplicator:
                     if "snippet" in p_item:
                         p_item["snippet"] = raw_snippet
                     matched_cluster.norm_snippet = norm_snip
+                    mc_idx = cluster_idx_map.get(id(matched_cluster))
+                    if mc_idx is not None:
+                        _index_cluster_snippet(mc_idx, norm_snip)
             else:
                 # Create a new cluster
                 new_cluster = DeduplicatedCluster(
@@ -681,12 +699,15 @@ def deduplicate_scraped_mirrors(
         else:
             dup_url = str(item_copy.get("url") or "").strip()
             p_url = str(matched_primary.get("url") or "").strip()
-            dups = list(matched_primary.get("duplicate_urls") or [])
+            raw_p_dups = matched_primary.get("duplicate_urls")
+            dups = list(raw_p_dups) if isinstance(raw_p_dups, (list, tuple, set)) else []
             if dup_url and dup_url != p_url and dup_url not in dups:
                 dups.append(dup_url)
-            for extra_dup in item_copy.get("duplicate_urls") or []:
-                if extra_dup and extra_dup != p_url and extra_dup not in dups:
-                    dups.append(extra_dup)
+            raw_item_dups = item_copy.get("duplicate_urls")
+            if isinstance(raw_item_dups, (list, tuple, set)):
+                for extra_dup in raw_item_dups:
+                    if extra_dup and extra_dup != p_url and extra_dup not in dups:
+                        dups.append(extra_dup)
             matched_primary["duplicate_urls"] = dups
 
             merged_engines = sorted(
@@ -694,5 +715,15 @@ def deduplicate_scraped_mirrors(
             )
             if merged_engines:
                 matched_primary["engines"] = merged_engines
+
+            merged_queries: list[str] = []
+            for mq_src in (matched_primary.get("matched_queries"), item_copy.get("matched_queries")):
+                if isinstance(mq_src, (list, tuple, set)):
+                    for mq in mq_src:
+                        mq_s = str(mq).strip() if mq is not None else ""
+                        if mq_s and mq_s not in merged_queries:
+                            merged_queries.append(mq_s)
+            if merged_queries:
+                matched_primary["matched_queries"] = merged_queries
 
     return kept

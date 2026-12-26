@@ -72,6 +72,11 @@ def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
+def _safe_str_limit(val: object, limit: int, default: str = "") -> str:
+    text = val if isinstance(val, str) else (default if val is None else str(val))
+    return text[:limit]
+
+
 def _env_float(name: str, default: float) -> float:
     raw = (os.environ.get(name) or "").strip()
     if not raw:
@@ -266,6 +271,11 @@ class RetrievalCache:
                     quarantine = f"{self.db_path}.corrupt.{int(time.time())}"
                     with contextlib.suppress(OSError):
                         os.replace(self.db_path, quarantine)
+                    for suffix in ("-wal", "-shm", "-journal"):
+                        sidecar = f"{self.db_path}{suffix}"
+                        if os.path.exists(sidecar):
+                            with contextlib.suppress(OSError):
+                                os.replace(sidecar, f"{quarantine}{suffix}")
                 conn = sqlite3.connect(":memory:", check_same_thread=False, timeout=5.0)
                 self.db_path = ":memory:"
                 _apply_pragmas(conn, file_backed=False)
@@ -361,6 +371,14 @@ class RetrievalCache:
                 self._bump("_misses_search")
                 return None
 
+            if not isinstance(data, dict):
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.execute("DELETE FROM search_cache WHERE cache_key = ?", (cache_key,))
+                    self._conn.commit()
+                self._pending_search_touch.pop(cache_key, None)
+                self._bump("_misses_search")
+                return None
+
             # Buffer last_accessed updates to avoid synchronous SQLite commits on every read hit
             if not is_stale:
                 self._pending_search_touch[cache_key] = now
@@ -368,10 +386,9 @@ class RetrievalCache:
                     with contextlib.suppress(sqlite3.Error):
                         self._flush_pending_touches("search_cache")
                         self._conn.commit()
-            if isinstance(data, dict):
-                data["_cache_hit"] = True
-                if is_stale:
-                    data["_stale"] = True
+            data["_cache_hit"] = True
+            if is_stale:
+                data["_stale"] = True
             self._bump("_hits_search")
             return data
 
@@ -409,7 +426,7 @@ class RetrievalCache:
                     (cache_key, query, payload_json, created_at, expires_at, last_accessed)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (cache_key, query[:500], encoded, now, now + ttl, now),
+                    (cache_key, _safe_str_limit(query, 500), encoded, now, now + ttl, now),
                 )
                 self._pending_search_touch.pop(cache_key, None)
                 self._evict_if_needed("search_cache", self.max_search_entries)
@@ -569,10 +586,10 @@ class RetrievalCache:
                         capped_content,
                         capped_markdown,
                         capped_html,
-                        title[:500],
-                        content_type[:40],
-                        etag[:200],
-                        last_modified[:100],
+                        _safe_str_limit(title, 500),
+                        _safe_str_limit(content_type or "html", 40, "html"),
+                        _safe_str_limit(etag, 200),
+                        _safe_str_limit(last_modified, 100),
                         meta_json,
                         now,
                         now + ttl,

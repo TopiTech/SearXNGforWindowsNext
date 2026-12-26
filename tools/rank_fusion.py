@@ -31,13 +31,17 @@ class ScoreComponents:
 
     def to_dict(self) -> dict[str, float]:
         """Convert score components to rounded float dictionary."""
+
+        def _safe_r(v: float) -> float:
+            return round(v, 4) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else 0.0
+
         return {
-            "fusion": round(self.fusion, 4),
-            "lexical_relevance": round(self.lexical_relevance, 4),
-            "semantic_relevance": round(self.semantic_relevance, 4),
-            "freshness": round(self.freshness, 4),
-            "source_quality": round(self.source_quality, 4),
-            "engine_consensus": round(self.engine_consensus, 4),
+            "fusion": _safe_r(self.fusion),
+            "lexical_relevance": _safe_r(self.lexical_relevance),
+            "semantic_relevance": _safe_r(self.semantic_relevance),
+            "freshness": _safe_r(self.freshness),
+            "source_quality": _safe_r(self.source_quality),
+            "engine_consensus": _safe_r(self.engine_consensus),
         }
 
 
@@ -169,9 +173,10 @@ class ReciprocalRankFusion:
                 except TypeError, ValueError, OverflowError:
                     continue
                 if math.isfinite(wf):
-                    norm_weights[str(wk).strip().lower()] = wf
+                    norm_weights[wk.strip().lower()] = wf
 
         doc_states: dict[str, dict[str, Any]] = {}
+        key_to_primary: dict[str, str] = {}
 
         for run in query_runs:
             if not isinstance(run, dict):
@@ -194,7 +199,7 @@ class ReciprocalRankFusion:
                         raw_eng = raw_engines_val[0]
                     elif isinstance(raw_engines_val, str):
                         raw_eng = raw_engines_val
-                eng_key = str(raw_eng or "").strip()
+                eng_key = str(raw_eng or "").strip().lower()
                 engine_groups.setdefault(eng_key, []).append(item)
 
             deduped_entries: list[tuple[int, dict[str, Any]]] = []
@@ -217,17 +222,23 @@ class ReciprocalRankFusion:
                     rank_idx = pos_idx
 
                 canonical_url = str(item.get("canonical_url") or "").strip()
-                d_key = (get_dedup_key(canonical_url) if canonical_url else "") or get_dedup_key(url)
+                url_key = get_dedup_key(url)
+                canon_key = get_dedup_key(canonical_url) if canonical_url else ""
+                d_key = canon_key or url_key
                 if not d_key:
                     continue
+                primary_key = key_to_primary.get(canon_key) or key_to_primary.get(url_key) or d_key
                 raw_engines = item.get("engines")
                 item_engines: list[str] = []
                 if isinstance(raw_engines, (list, tuple, set)):
-                    item_engines = [str(e).strip() for e in raw_engines if e is not None and str(e).strip()]
+                    for e in raw_engines:
+                        en = str(e).strip().lower() if e is not None else ""
+                        if en and en not in item_engines:
+                            item_engines.append(en)
                 elif isinstance(raw_engines, str) and raw_engines.strip():
-                    item_engines = [raw_engines.strip()]
+                    item_engines = [raw_engines.strip().lower()]
                 if not item_engines:
-                    eng = str(item.get("engine") or item.get("source") or "").strip()
+                    eng = str(item.get("engine") or item.get("source") or "").strip().lower()
                     if eng:
                         item_engines = [eng]
 
@@ -247,8 +258,8 @@ class ReciprocalRankFusion:
 
                 rrf_term = weight_mult / (self.config.rrf_k + rank_idx)
 
-                if d_key not in doc_states:
-                    doc_states[d_key] = {
+                if primary_key not in doc_states:
+                    doc_states[primary_key] = {
                         "item": dict(item),
                         "rrf_score": rrf_term,
                         "engine_ranks": {e: rank_idx for e in item_engines},
@@ -256,8 +267,16 @@ class ReciprocalRankFusion:
                         "matched_queries": set(item_matched_queries),
                         "engines": set(item_engines),
                     }
+                    if url_key:
+                        key_to_primary.setdefault(url_key, primary_key)
+                    if canon_key:
+                        key_to_primary.setdefault(canon_key, primary_key)
                 else:
-                    state = doc_states[d_key]
+                    state = doc_states[primary_key]
+                    if url_key:
+                        key_to_primary.setdefault(url_key, primary_key)
+                    if canon_key:
+                        key_to_primary.setdefault(canon_key, primary_key)
                     state["rrf_score"] += rrf_term
                     state["matched_queries"].update(item_matched_queries)
                     if q_text and (q_text not in state["query_ranks"] or rank_idx < state["query_ranks"][q_text]):
@@ -285,10 +304,12 @@ class ReciprocalRankFusion:
                                 existing_dups.append(dup)
 
                     # Update content if new item has longer snippet
-                    if len(str(item.get("content") or "")) > len(str(curr_item.get("content") or "")):
-                        curr_item["content"] = item.get("content")
+                    new_text = str(item.get("content") or item.get("snippet") or "")
+                    cur_text = str(curr_item.get("content") or curr_item.get("snippet") or "")
+                    if len(new_text) > len(cur_text):
+                        curr_item["content"] = new_text
                         if "snippet" in curr_item:
-                            curr_item["snippet"] = item.get("content")
+                            curr_item["snippet"] = new_text
 
         if not doc_states:
             return []
@@ -363,7 +384,7 @@ def reciprocal_rank_fusion(
     cfg = config or FusionConfig()
     query_runs_map: dict[str, list[dict[str, Any]]] = {}
     for c in candidates:
-        q = c.query or "default"
+        q = c.query or ""
         item_dict = {
             "url": c.url,
             "title": c.title,

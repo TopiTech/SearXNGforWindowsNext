@@ -87,19 +87,23 @@ def get_base_url() -> str:
 
 def _is_link_local_or_metadata_host(host: str) -> bool:
     """Return True if host literal is link-local / cloud metadata (keeps loopback allowed for local services)."""
-    clean = (host or "").strip().strip("[]").lower()
+    raw = (host or "").strip().strip("[]").lower()
+    for dot in ("\u3002", "\uff0e", "\uff61"):
+        raw = raw.replace(dot, ".")
+    clean = raw.rstrip(".")
     if clean in ("metadata.google.internal", "metadata"):
         return True
+    ip_str = clean.split("%", 1)[0] if "%" in clean else clean
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     try:
-        ip = ipaddress.ip_address(clean)
+        ip = ipaddress.ip_address(ip_str)
     except ValueError:
         # Handle obfuscated IPv4 literals (hex 0xa9fea9fe, octal, decimal, shorthand).
-        if clean and all(ch in "0123456789abcdefx." for ch in clean):
+        if ip_str and all(ch in "0123456789abcdefx." for ch in ip_str):
             try:
                 import socket
 
-                ip = ipaddress.IPv4Address(socket.inet_aton(clean))
+                ip = ipaddress.IPv4Address(socket.inet_aton(ip_str))
             except OSError, ValueError:
                 return False
         else:
@@ -109,7 +113,20 @@ def _is_link_local_or_metadata_host(host: str) -> bool:
     mapped = getattr(ip, "ipv4_mapped", None)
     if mapped is not None and mapped.is_link_local:
         return True
-    return ip.version == 6 and ip == ipaddress.IPv6Address("fd00:ec2::254")
+    s6to4 = getattr(ip, "sixtofour", None)
+    if s6to4 is not None and s6to4.is_link_local:
+        return True
+    teredo = getattr(ip, "teredo", None)
+    if teredo is not None and (teredo[0].is_link_local or teredo[1].is_link_local):
+        return True
+    if ip.version == 6:
+        ip_int = int(ip)
+        # NAT64 Well-Known Prefix 64:ff9b::/96 (embedded IPv4 in low 32 bits)
+        if (ip_int >> 32) == 0x0064FF9B0000000000000000 and ipaddress.IPv4Address(ip_int & 0xFFFFFFFF).is_link_local:
+            return True
+        if ip == ipaddress.IPv6Address("fd00:ec2::254"):
+            return True
+    return False
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int | None] | None:
@@ -203,17 +220,27 @@ def get_configured_api_keys() -> list[str]:
     return keys
 
 
-def _header_get_ci(headers: Any, name: str) -> str:
+def _header_get_all_ci(headers: Any, name: str) -> list[str]:
     if not headers:
-        return ""
+        return []
     target = name.lower()
+    values: list[str] = []
     if hasattr(headers, "items"):
         for k, v in headers.items():
             if isinstance(k, str) and k.lower() == target and v is not None:
-                return str(v).strip()
-        return ""
+                values.append(str(v).strip())
+        return values
+    if hasattr(headers, "get_all"):
+        raw_list = headers.get_all(name)
+        if raw_list:
+            return [str(v).strip() for v in raw_list if v is not None]
     val = headers.get(name) if hasattr(headers, "get") else None
-    return str(val).strip() if val is not None else ""
+    return [str(val).strip()] if val is not None else []
+
+
+def _header_get_ci(headers: Any, name: str) -> str:
+    vals = _header_get_all_ci(headers, name)
+    return vals[0] if vals else ""
 
 
 def verify_api_key(
@@ -311,13 +338,20 @@ def validate_host_and_origin(
             bp = urllib.parse.urlsplit(configured_base)
             base_host = (bp.hostname or "").lower().strip("[]")
             base_scheme = (bp.scheme or "").lower()
-            base_port = bp.port or (443 if base_scheme == "https" else (80 if base_scheme == "http" else None))
+            base_port = (
+                bp.port
+                if bp.port is not None
+                else (443 if base_scheme == "https" else (80 if base_scheme == "http" else None))
+            )
     env_bind = (os.environ.get("SEARXNG_BIND_ADDRESS") or "").strip().lower().strip("[]")
     eff_bind = (bind_host or env_bind).strip().lower().strip("[]")
 
-    host_hdr = _header_get_ci(headers, "Host")
-    if not host_hdr:
+    host_vals = _header_get_all_ci(headers, "Host")
+    if not host_vals:
         return 403, "Forbidden: Missing Host header"
+    if len(host_vals) > 1:
+        return 400, "Bad Request: Duplicate Host header"
+    host_hdr = host_vals[0]
     host_name, host_port = extract_host_port(host_hdr)
     trusted_hosts = set(_LOOPBACK_HOSTS)
     if base_host:
@@ -327,11 +361,17 @@ def validate_host_and_origin(
     if not host_name or host_name not in trusted_hosts:
         return 403, "Forbidden: Untrusted Host header"
 
-    sec_fetch_site = _header_get_ci(headers, "Sec-Fetch-Site").lower()
+    sfs_vals = _header_get_all_ci(headers, "Sec-Fetch-Site")
+    if len(sfs_vals) > 1:
+        return 403, "Forbidden: Duplicate Sec-Fetch-Site header"
+    sec_fetch_site = sfs_vals[0].lower() if sfs_vals else ""
     if sec_fetch_site == "cross-site":
         return 403, "Forbidden: Cross-site request rejected"
 
-    origin_hdr = _header_get_ci(headers, "Origin")
+    origin_vals = _header_get_all_ci(headers, "Origin")
+    if len(origin_vals) > 1:
+        return 403, "Forbidden: Duplicate Origin header"
+    origin_hdr = origin_vals[0] if origin_vals else ""
     if origin_hdr:
         if origin_hdr.lower() == "null":
             return 403, "Forbidden: Null Origin rejected"
@@ -339,10 +379,25 @@ def validate_host_and_origin(
             o_parsed = urllib.parse.urlsplit(origin_hdr)
             o_scheme = (o_parsed.scheme or "").lower()
             o_host = (o_parsed.hostname or "").lower().strip("[]")
-            o_port = o_parsed.port or (443 if o_scheme == "https" else (80 if o_scheme == "http" else None))
+            raw_o_port = o_parsed.port
         except ValueError:
             return 403, "Forbidden: Malformed Origin header"
-        if o_scheme not in ("http", "https") or not o_host:
+        if raw_o_port == 0:
+            return 403, "Forbidden: Invalid Origin port"
+        o_port = (
+            raw_o_port
+            if raw_o_port is not None
+            else (443 if o_scheme == "https" else (80 if o_scheme == "http" else None))
+        )
+        if (
+            o_scheme not in ("http", "https")
+            or not o_host
+            or o_parsed.username
+            or o_parsed.password
+            or o_parsed.path not in ("", "/")
+            or o_parsed.query
+            or o_parsed.fragment
+        ):
             return 403, "Forbidden: Cross-origin request rejected"
         # Match Host header strictly (same host); avoid treating localhost and 127.0.0.1 as interchangeable origins.
         allowed_origin_hosts = {host_name}
@@ -579,7 +634,7 @@ def check_health(base_url: str | None = None, timeout: float | None = None) -> t
                         headers={"User-Agent": "SearXNG-Client/1.0"},
                     )
                     with _safe_urlopen(root_req, timeout=rem) as resp:
-                        _read_limited(resp, _MAX_HEALTH_BYTES)
+                        resp.read(1024)
                         if 200 <= resp.status < 300:
                             return True, f"SearXNG サーバー応答あり ({target_base}, status: {resp.status})"
                 except urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError:
@@ -805,6 +860,12 @@ def scrape(
         raw_bytes = _urlopen_with_retry(req, timeout=t, max_bytes=_MAX_RESPONSE_BYTES)
         data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
 
+        if isinstance(data, dict) and data.get("error"):
+            err_out: dict[str, Any] = {"url": clean_url, "content": "", "error": str(data["error"])}
+            if data.get("error_code"):
+                err_out["error_code"] = str(data["error_code"])
+            return err_out
+
         raw_content = data.get("content", "") if isinstance(data, dict) else ""
         content = str(raw_content) if raw_content is not None else ""
         raw_html = str(data.get("raw_html") or "") if isinstance(data, dict) else ""
@@ -841,7 +902,10 @@ def scrape(
                 err_msg = "スクレイピングタイムアウト (504): 対象サイトからの応答が得られませんでした。"
             else:
                 err_msg = f"SearXNG スクレイピング HTTP エラー: {e.code} ({e.reason})"
-            return {"url": clean_url, "content": "", "error": err_msg}
+            err_dict: dict[str, Any] = {"url": clean_url, "content": "", "error": err_msg}
+            if e.code == 400:
+                err_dict["error_code"] = "blocked"
+            return err_dict
 
     except urllib.error.URLError as e:
         return {
@@ -1139,6 +1203,8 @@ def retrieval_search(
     Returns:
         dict: Conforming to schema_version 1.0 with attached 'markdown'.
     """
+    t0 = time.monotonic()
+    eff_timeout = _resolve_timeout(timeout)
     agentic_mod = _load_agentic_search()
     resp = agentic_mod.execute_retrieval_search(
         query=query,
@@ -1160,7 +1226,8 @@ def retrieval_search(
     data["markdown"] = resp.to_markdown()
     if include_answer and resp.results:
         llm_mod = _load_tool_module("llm_layer")
-        synth = llm_mod.OptionalLLMLayer().synthesize_answer(query, resp.results, depth="basic")
+        rem_timeout = max(0.5, eff_timeout - (time.monotonic() - t0))
+        synth = llm_mod.OptionalLLMLayer().synthesize_answer(query, resp.results, depth="basic", timeout=rem_timeout)
         if synth.get("answer"):
             data["answer"] = synth["answer"]
             data["answer_mode"] = synth.get("answer_mode", "extractive")
@@ -1284,13 +1351,8 @@ def extract_urls(
         "chunks_per_source": chunks_per_source,
         "include_images": include_images,
     }
-    if max_length is not None and not isinstance(max_length, bool):
-        try:
-            ml_int = int(max_length)
-            if ml_int > 0:
-                payload["max_length"] = min(ml_int, 50_000)
-        except TypeError, ValueError, OverflowError:
-            pass
+    if max_length is not None and not isinstance(max_length, bool) and max_length > 0:
+        payload["max_length"] = min(max_length, 50_000)
     clean_query = query.strip() if isinstance(query, str) else ""
     if clean_query:
         payload["query"] = clean_query

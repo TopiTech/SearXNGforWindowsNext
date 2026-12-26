@@ -339,9 +339,18 @@ def map_site(
     sel_doms = normalize_domain_list(select_domains)
     exc_doms = normalize_domain_list(exclude_domains)
 
-    discovered: dict[str, dict[str, Any]] = {
-        seed_norm: {"url": seed_norm, "depth": 0, "score": 1.0},
-    }
+    discovered: dict[str, dict[str, Any]] = {}
+    if _url_matches_filters(
+        seed_norm,
+        seed_domain=seed_dom,
+        allow_external=allow_external,
+        select_paths=sel_paths,
+        exclude_paths=exc_paths,
+        select_domains=sel_doms,
+        exclude_domains=exc_doms,
+        host_dns_cache=host_dns_cache,
+    ):
+        discovered[seed_norm] = {"url": seed_norm, "depth": 0, "score": 1.0}
     queue: deque[tuple[str, int]] = deque([(seed_norm, 0)])
     fetched: set[str] = set()
     page_cache: dict[str, dict[str, Any]] = {}
@@ -356,29 +365,7 @@ def map_site(
         )
         return res if isinstance(res, dict) else {"error": "invalid scrape response"}
 
-    # Optional sitemap.xml probe on seed origin (does not block if missing)
-    parsed_seed = urllib.parse.urlsplit(seed_norm)
-    sitemap_url = f"{parsed_seed.scheme}://{parsed_seed.netloc}/sitemap.xml"
-    if time.monotonic() < deadline and is_safe_retrieval_url(sitemap_url, resolve_dns=True):
-        with contextlib.suppress(Exception):
-            sm_res = _fetch(sitemap_url)
-            sm_body = str(sm_res.get("raw_html") or sm_res.get("content") or "")
-            for sm_u in _extract_sitemap_urls(sm_body, limit=max(eff_limit * 5, 200)):
-                norm_sm = normalize_url(sm_u) or sm_u
-                if len(discovered) >= eff_limit:
-                    break
-                if norm_sm not in discovered and _url_matches_filters(
-                    norm_sm,
-                    seed_domain=seed_dom,
-                    allow_external=allow_external,
-                    select_paths=sel_paths,
-                    exclude_paths=exc_paths,
-                    select_domains=sel_doms,
-                    exclude_domains=exc_doms,
-                    host_dns_cache=host_dns_cache,
-                ):
-                    discovered[norm_sm] = {"url": norm_sm, "depth": 1, "score": 0.6}
-
+    # Run BFS starting from seed_norm first so large sitemaps never starve seed page fetching.
     while queue and len(discovered) < eff_limit and time.monotonic() < deadline:
         cur_url, cur_depth = queue.popleft()
         if cur_url in fetched:
@@ -428,6 +415,33 @@ def map_site(
         # Limit BFS page fetches during map phase
         if len(fetched) >= min(eff_breadth, 10):
             break
+
+    # Optional sitemap.xml probe on seed origin to fill remaining discovery budget
+    parsed_seed = urllib.parse.urlsplit(seed_norm)
+    sitemap_url = f"{parsed_seed.scheme}://{parsed_seed.netloc}/sitemap.xml"
+    if (
+        len(discovered) < eff_limit
+        and time.monotonic() < deadline
+        and is_safe_retrieval_url(sitemap_url, resolve_dns=True)
+    ):
+        with contextlib.suppress(Exception):
+            sm_res = _fetch(sitemap_url)
+            sm_body = str(sm_res.get("raw_html") or sm_res.get("content") or "")
+            for sm_u in _extract_sitemap_urls(sm_body, limit=max(eff_limit * 5, 200)):
+                norm_sm = normalize_url(sm_u) or sm_u
+                if len(discovered) >= eff_limit:
+                    break
+                if norm_sm not in discovered and _url_matches_filters(
+                    norm_sm,
+                    seed_domain=seed_dom,
+                    allow_external=allow_external,
+                    select_paths=sel_paths,
+                    exclude_paths=exc_paths,
+                    select_domains=sel_doms,
+                    exclude_domains=exc_doms,
+                    host_dns_cache=host_dns_cache,
+                ):
+                    discovered[norm_sm] = {"url": norm_sm, "depth": 1, "score": 0.6}
 
     links_list = list(discovered.values())
     if clean_instructions and len(links_list) > 1:
@@ -598,7 +612,13 @@ def crawl_site(
             source_id=f"crawl_{len(crawled_results) + 1:02d}",
             max_passages=eff_chunks_per_source,
         )
-        sec_flags = SecurityScanner.scan_for_injection(body[:20000])
+        scan_target = body[:eff_max_length]
+        sec_flags_set: set[str] = set()
+        for off in range(0, max(1, len(scan_target)), 100_000):
+            sec_flags_set.update(SecurityScanner.scan_for_injection(scan_target[off : off + 150_000]))
+            if "possible_prompt_injection" in sec_flags_set:
+                break
+        sec_flags = sorted(sec_flags_set)
         score_bodies.append(body[:1500])
 
         crawled_results.append(
@@ -668,16 +688,18 @@ def find_similar(
     cache: Any = None,
 ) -> RetrievalResponse:
     """Find web pages topically and semantically similar to ``url``."""
-    clean_url = (url or "").strip()
+    clean_url = url.strip() if isinstance(url, str) else ""
     if not clean_url or not is_safe_retrieval_url(clean_url, resolve_dns=True):
         return RetrievalResponse(warnings=["Blocked or invalid URL for findSimilar (SSRF check failed)."])
 
     eff_timeout = _coerce_bounded_float(timeout, default=15.0, minimum=1.0, maximum=60.0)
+    deadline = time.monotonic() + eff_timeout
     seed_norm = normalize_url(clean_url) or clean_url
     seed_dom = extract_domain(seed_norm)
     seed_scrape_error = ""
+    svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
     try:
-        seed_scrape = call_with_supported_kwargs(scrape_func, clean_url, max_length=6000, timeout=min(8.0, eff_timeout))
+        seed_scrape = svc._scrape_page_cached(clean_url, max_length=6000, timeout=min(8.0, eff_timeout))
     except Exception as exc:  # noqa: BLE001 - a seed scrape failure must not fail findSimilar
         # The seed page supplies the similarity signature. A scraper backend
         # failure (network error, unexpected exception) must degrade to a
@@ -697,18 +719,18 @@ def find_similar(
     if exclude_source_domain and seed_dom and seed_dom not in eff_exc:
         eff_exc.append(seed_dom)
 
-    svc = RetrievalService(search_func=search_func, scrape_func=scrape_func, cache=cache)
     eff_num_results = _coerce_bounded_int(num_results, default=8, minimum=1, maximum=50)
+    rem_timeout = max(1.0, deadline - time.monotonic())
     resp = svc.search(
         query=seed_query,
         mode="balanced",
-        count=max(1, min(eff_num_results + 2, 25)),
+        count=max(1, min(eff_num_results + 2, 50)),
+        timeout=rem_timeout,
         include_domains=include_domains,
         exclude_domains=eff_exc or None,
         start_date=start_published_date,
         end_date=end_published_date,
         category=category,
-        timeout=eff_timeout,
     )
 
     # Filter out the seed URL itself & re-rank by semantic similarity to seed document

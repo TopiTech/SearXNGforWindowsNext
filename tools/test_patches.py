@@ -797,6 +797,8 @@ class TestPatchWebappScrapeRoute(unittest.TestCase):
             "v25-hardened-scrape-fix\n"
             "v26-decomp-bomb-fix\n"
             "v27-browser-tls-scrape-fix\n"
+            "v28-hardened-curl-cffi-fix\n"
+            "cffi_requests.Session(curl_options=opts, trust_env=False)\n"
         )
         self.assertEqual(self.fn(content, "webapp.py"), "ALREADY_APPLIED")
 
@@ -3158,6 +3160,8 @@ class TestAiWebuiPatches(unittest.TestCase):
         fake_client = mock.MagicMock()
         fake_client.stream.return_value.__enter__.return_value = mock_resp
         fake_webapp._scrape_client = fake_client
+        fake_webapp._scrape_client_verify_ssl = True
+        fake_webapp.httpx.Client.return_value = fake_client
         fake_webapp._scrape_client_lock = contextlib.nullcontext()
         fake_webapp._read_scrape_response = lambda resp, max_duration=15.0: (
             "<html><body>Extracted test page</body></html>"
@@ -3240,6 +3244,8 @@ class TestAiWebuiPatches(unittest.TestCase):
         fake_client = mock.MagicMock()
         fake_client.stream.side_effect = fake_stream
         fake_webapp._scrape_client = fake_client
+        fake_webapp._scrape_client_verify_ssl = True
+        fake_webapp.httpx.Client.return_value = fake_client
         fake_webapp._scrape_client_lock = contextlib.nullcontext()
         # Match verify_ssl=True so the shared client is not rebuilt with a
         # real httpx.Client during the test.
@@ -4020,7 +4026,7 @@ class TestPatchHardeningM2(unittest.TestCase):
         ):
             ensure_secret_key.set_file_permissions(dummy_path)
             mock_run.assert_called_once_with(
-                ["icacls", dummy_path, "/inheritance:r", "/grant:r", "TESTDOM\\win_user:(R,W)"],
+                ["icacls", dummy_path, "/inheritance:r", "/grant:r", "TESTDOM\\win_user:(R,W,D)"],
                 check=False,
                 capture_output=True,
                 timeout=10,
@@ -4036,7 +4042,7 @@ class TestPatchHardeningM2(unittest.TestCase):
         ):
             ensure_secret_key.set_file_permissions(dummy_path)
             mock_run.assert_called_once_with(
-                ["icacls", dummy_path, "/inheritance:r", "/grant:r", "fallback_user:(R,W)"],
+                ["icacls", dummy_path, "/inheritance:r", "/grant:r", "fallback_user:(R,W,D)"],
                 check=False,
                 capture_output=True,
                 timeout=10,
@@ -5209,7 +5215,7 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
             "                    return self.patch_response(response, do_raise_for_httperror)\n"
         )
         v3 = apply_patches.patch_network_resilience(v2, "network.py")
-        self.assertIn("# --- SXNG Network 429 Resilience v4 ---", v3)
+        self.assertIn("# --- SXNG Network 429 Resilience v5 ---", v3)
         self.assertIn("response.status_code in (403, 405)", v3)
         self.assertIn("captcha-delivery.com", v3)
         self.assertIn('self._logger.debug("HTTP Request denied:', v3)
@@ -5289,7 +5295,7 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
     def test_network_resilience_v4_proxy_pool_and_challenge_detection(self) -> None:
         src = self._full_v4_network_source()
         v4 = apply_patches.patch_network_resilience(src, "network.py")
-        self.assertIn("# --- SXNG Network 429 Resilience v4 ---", v4)
+        self.assertIn("# --- SXNG Network 429 Resilience v5 ---", v4)
         self.assertIn("_CHALLENGE_MARKERS", v4)
         self.assertIn("Our systems have detected unusual traffic", v4)
         self.assertIn("cf-turnstile", v4)
@@ -5308,51 +5314,57 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
     def test_network_resilience_v3_to_v4_upgrade_path(self) -> None:
         v3 = self._v3_network_source()
         v4 = apply_patches.patch_network_resilience(v3, "network.py")
-        self.assertIn("# --- SXNG Network 429 Resilience v4 ---", v4)
+        self.assertIn("# --- SXNG Network 429 Resilience v5 ---", v4)
         self.assertIn("_CHALLENGE_MARKERS", v4)
         self.assertIn("_pick_pool_proxy", v4)
         self.assertIn("_penalize_proxy(getattr(client, '_sxng_proxy_url', None), base=15.0, cap=120.0)", v4)
         self.assertEqual(apply_patches.patch_network_resilience(v4, "network.py"), "ALREADY_APPLIED")
 
     def test_proxy_pool_rotation_runtime(self) -> None:
-        import random
-        import time
-        import typing
+        import importlib.util
 
         src = self._v3_network_source()
-        v4 = apply_patches.patch_network_resilience(src, "network.py")
-        start = v4.index("# --- SXNG Proxy Pool Rotation (v4) ---")
-        end = v4.index("def _parse_short_retry_after")
-        ns: dict = {
-            "t": typing,
-            "_sxng_net_time": time,
-            "_sxng_net_random": random,
-            "__name__": "sxng_pool_test",
-        }
-        exec(compile(v4[start:end], "pool", "exec"), ns)
+        v5 = apply_patches.patch_network_resilience(src, "network.py")
+        start = v5.index("# --- SXNG Proxy Pool Rotation (v4) ---")
+        end = v5.index("def _parse_short_retry_after")
+        with tempfile.TemporaryDirectory() as td:
+            pool_py = os.path.join(td, "sxng_pool_mod.py")
+            with open(pool_py, "w", encoding="utf-8") as fh:
+                fh.write("import typing as t\nimport time as _sxng_net_time\nimport random as _sxng_net_random\n")
+                fh.write(v5[start:end])
+            spec = importlib.util.spec_from_file_location("sxng_pool_test", pool_py)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
         old_env = os.environ.get("SEARXNG_PROXY_POOL")
         self.addCleanup(
-            lambda: os.environ.__setitem__("SEARXNG_PROXY_POOL", old_env)
-            if old_env is not None
-            else os.environ.pop("SEARXNG_PROXY_POOL", None)
+            lambda: (
+                os.environ.__setitem__("SEARXNG_PROXY_POOL", old_env)
+                if old_env is not None
+                else os.environ.pop("SEARXNG_PROXY_POOL", None)
+            )
         )
-        os.environ["SEARXNG_PROXY_POOL"] = "http://10.0.0.1:8080, 10.0.0.2:8080; socks5://10.0.0.3:1080\n# comment\n"
-        pool = ns["_get_proxy_pool"]()
+        os.environ["SEARXNG_PROXY_POOL"] = (
+            "http://10.0.0.1:8080, 10.0.0.2:8080; socks5://10.0.0.3:1080 # US, fast; ok\n"
+            "# comment with, comma; and semicolon\n"
+            "javascript://bad\n"
+        )
+        pool = mod._get_proxy_pool()
         self.assertEqual(
             pool,
             ("http://10.0.0.1:8080", "http://10.0.0.2:8080", "socks5://10.0.0.3:1080"),
         )
-        picks = {ns["_pick_pool_proxy"]() for _ in range(3)}
+        picks = {mod._pick_pool_proxy() for _ in range(3)}
         self.assertEqual(picks, set(pool))
-        ns["_penalize_proxy"]("http://10.0.0.1:8080")
-        picks_after = {ns["_pick_pool_proxy"]() for _ in range(4)}
+        mod._penalize_proxy("http://10.0.0.1:8080")
+        picks_after = {mod._pick_pool_proxy() for _ in range(4)}
         self.assertNotIn("http://10.0.0.1:8080", picks_after)
-        ns["_reward_proxy"]("http://10.0.0.1:8080")
+        mod._reward_proxy("http://10.0.0.1:8080")
 
     def test_raise_for_httperror_generic_block_page_detection(self) -> None:
         content = (
-            "def raise_for_httperror(resp: \"SXNG_Response\") -> None:\n"
-            "    \"\"\"Raise an exception if the HTTP response is an error.\"\"\"\n"
+            'def raise_for_httperror(resp: "SXNG_Response") -> None:\n'
+            '    """Raise an exception if the HTTP response is an error."""\n'
             "    if resp.status_code and resp.status_code >= 400:\n"
             "        raise_for_captcha(resp)\n"
         )
@@ -5391,12 +5403,170 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
     def test_scrape_route_v27_browser_tls_fallback(self) -> None:
         from pathlib import Path
 
-        src = Path("tools/apply-patches.py").read_text(encoding="utf-8")
-        self.assertIn("v27-browser-tls-scrape-fix", src)
+        repo_root = Path(__file__).resolve().parent.parent
+        src = (repo_root / "tools" / "apply-patches.py").read_text(encoding="utf-8")
+        self.assertIn("v28-hardened-curl-cffi-fix", src)
         self.assertIn("CurlOpt.RESOLVE", src)
         self.assertIn("CurlOpt.NOPROXY", src)
-        reqs = Path("config/requirements.txt").read_text(encoding="utf-8")
+        reqs = (repo_root / "config" / "requirements.txt").read_text(encoding="utf-8")
         self.assertIn("PySocks", reqs)
+
+
+class TestUnit4HardeningRegressions(unittest.TestCase):
+    """Regression tests for v5 network resilience, online pacing, v28 curl_cffi, and CLI flags."""
+
+    def _load_pool_module(self, td: str):
+        import importlib.util
+
+        src = TestAutonomousFixCycleRegressions("_v3_network_source")._v3_network_source()
+        v5 = apply_patches.patch_network_resilience(src, "network.py")
+        start = v5.index("# --- SXNG Proxy Pool Rotation (v4) ---")
+        end = v5.index("def _parse_short_retry_after")
+        pool_py = os.path.join(td, "sxng_pool_u4.py")
+        with open(pool_py, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import typing as t\n"
+                "import time as _sxng_net_time\n"
+                "import random as _sxng_net_random\n"
+                "import threading as _sxng_net_threading\n"
+                "import os as _sxng_net_os\n"
+                "from urllib.parse import urlsplit as _sxng_net_urlsplit\n"
+            )
+            fh.write(v5[start:end])
+        spec = importlib.util.spec_from_file_location("sxng_pool_u4", pool_py)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod, v5
+
+    def test_proxy_pool_example_and_inline_comment_scheme_validation(self) -> None:
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parent.parent
+        example_path = repo_root / "config" / "proxy_pool.example.txt"
+        with tempfile.TemporaryDirectory() as td:
+            mod, _ = self._load_pool_module(td)
+            with mock.patch.dict(
+                os.environ,
+                {"SEARXNG_PROXY_POOL": "", "SEARXNG_PROXY_POOL_FILE": str(example_path)},
+                clear=False,
+            ):
+                self.assertEqual(mod._get_proxy_pool(), ())
+
+            raw = (
+                "http://p1.example:8080 # note, with; separators\n"
+                "ftp://bad.example:21\n"
+                "socks5://p2.example:1080\n"
+                "http://\n"
+                "https://p3.example:8443;http://p4.example:8080 # trailing\n"
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"SEARXNG_PROXY_POOL": raw, "SEARXNG_PROXY_POOL_FILE": ""},
+                clear=False,
+            ):
+                pool = mod._get_proxy_pool()
+            self.assertEqual(
+                pool,
+                (
+                    "http://p1.example:8080",
+                    "socks5://p2.example:1080",
+                    "https://p3.example:8443",
+                    "http://p4.example:8080",
+                ),
+            )
+
+    def test_proxy_pool_burst_round_robin_and_hard_challenge_200(self) -> None:
+        import types
+
+        with tempfile.TemporaryDirectory() as td:
+            mod, v5 = self._load_pool_module(td)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SEARXNG_PROXY_POOL": "http://a.example:8080,http://b.example:8080,http://c.example:8080",
+                    "SEARXNG_PROXY_POOL_FILE": "",
+                },
+                clear=False,
+            ):
+                # Force identical wall-clock timestamps to verify monotonic sequence round-robin
+                with mock.patch.object(mod._sxng_net_time, "monotonic", return_value=100.0):
+                    picks = [mod._pick_pool_proxy() for _ in range(3)]
+                self.assertEqual(len(set(picks)), 3)
+
+            self.assertIn("_PROXY_FILE_CACHE", v5)
+            self.assertIn("_PROXY_USE_SEQ", v5)
+            self.assertNotIn("await client.aclose()", v5.split("def _is_hard_challenge_response")[0][-1500:])
+
+            # Check HTTP 200 interstitial detection avoids false positives on normal articles
+            start_c = v5.index("_HARD_200_SIGNATURES")
+            end_c = v5.index("_CHALLENGE_MARKERS =")
+            ch_py = os.path.join(td, "sxng_ch_u4.py")
+            with open(ch_py, "w", encoding="utf-8") as fh:
+                fh.write("import typing as t\n")
+                fh.write(v5[start_c:end_c])
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("sxng_ch_u4", ch_py)
+            assert spec is not None and spec.loader is not None
+            ch_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ch_mod)
+
+            article = types.SimpleNamespace(
+                status_code=200,
+                headers={"content-type": "text/html"},
+                text="<html><title>Bypass Cloudflare Turnstile</title><body>Just a moment we explain it.</body></html>",
+            )
+            interstitial = types.SimpleNamespace(
+                status_code=200,
+                headers={"content-type": "text/html"},
+                text=(
+                    "<html><title>Just a moment...</title>"
+                    "<script src='/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1'></script></html>"
+                ),
+            )
+            self.assertFalse(ch_mod._is_hard_challenge_response(article))
+            self.assertTrue(ch_mod._is_hard_challenge_response(interstitial))
+
+    def test_raise_for_httperror_200_interstitial_and_online_timeout_non_suspension(self) -> None:
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parent.parent
+        rfh_src = (
+            repo_root / "python" / "Lib" / "site-packages" / "searx" / "network" / "raise_for_httperror.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("_INTERSTITIAL_200_SIGNATURES", rfh_src)
+
+        online_src = (
+            repo_root / "python" / "Lib" / "site-packages" / "searx" / "search" / "processors" / "online.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("_LocalConcurrencyTimeout", online_src)
+        self.assertIn("_bump_engine_gap", online_src)
+
+    def test_webapp_scrape_curl_cffi_uses_session_init_options_and_ipv6_resolve(self) -> None:
+        import inspect
+        from pathlib import Path
+
+        from curl_cffi.requests import Session as CffiSession
+
+        req_sig = inspect.signature(CffiSession.request)
+        self.assertNotIn("curl_options", req_sig.parameters)
+
+        repo_root = Path(__file__).resolve().parent.parent
+        webapp_src = (repo_root / "python" / "Lib" / "site-packages" / "searx" / "webapp.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("cffi_requests.Session(curl_options=opts, trust_env=False)", webapp_src)
+        self.assertIn("f'[{ip}]' if ':' in ip else ip", webapp_src)
+        self.assertIn("MAXFILESIZE_LARGE", webapp_src)
+        self.assertIn("Unsupported Content-Encoding", webapp_src)
+
+    def test_apply_patches_cli_json_bypasses_cache_and_strict_rollback(self) -> None:
+        from pathlib import Path
+
+        src = (Path(__file__).resolve().parent / "apply-patches.py").read_text(encoding="utf-8")
+        self.assertIn("not args.json", src)
+        self.assertIn("args.rollback_on_failure", src)
 
 
 if __name__ == "__main__":

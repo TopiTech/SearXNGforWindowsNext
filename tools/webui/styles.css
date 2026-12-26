@@ -1485,6 +1485,7 @@ main.workspace {
   border: 1px dashed var(--border-color);
   border-radius: 0.75rem;
 }
+.empty-state h1,
 .empty-state h2 {
   font-size: 1.15rem;
   color: var(--text-main);

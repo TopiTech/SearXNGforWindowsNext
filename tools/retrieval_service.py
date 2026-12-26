@@ -344,14 +344,14 @@ class RetrievalService:
                 c_meta = cached.metadata or {}
                 c_max_len = int(c_meta.get("scraped_max_length") or 0)
                 c_truncated = bool(c_meta.get("is_truncated", False))
-                too_short = bool(req_max_len > 0 and c_truncated and c_max_len < req_max_len)
+                too_short = req_max_len > 0 and c_truncated and c_max_len < req_max_len
                 if not cached.is_stale and not too_short:
                     telemetry.record_cache("page_hit")
                     telemetry.record_scrape("cache_hit")
                     return self._format_cached_page(
                         cached, url, output_format=output_format, include_images=include_images
                     )
-                if cached.is_stale or too_short:
+                if cached.is_stale and not too_short:
                     stale_entry = cached
 
         if livecrawl == "never":
@@ -915,8 +915,21 @@ class RetrievalService:
         if norm_mode not in BUDGETS:
             norm_mode = "balanced"
         budget = BUDGETS[norm_mode]
-        deadline_at = t0 + (budget.request_deadline_ms / 1000.0)
-        eff_out_fmt = "text" if str(output_format or "markdown").strip().lower() == "text" else "markdown"
+        eff_timeout = budget.per_engine_timeout_ms / 1000.0
+        caller_timeout: float | None = None
+        if timeout is not None and not isinstance(timeout, bool):
+            try:
+                t_val = float(timeout)
+                if math.isfinite(t_val) and t_val > 0:
+                    eff_timeout = t_val
+                    caller_timeout = t_val
+            except ValueError, TypeError, OverflowError:
+                pass
+        max_deadline_s = budget.request_deadline_ms / 1000.0
+        if caller_timeout is not None:
+            max_deadline_s = min(max_deadline_s, caller_timeout)
+        deadline_at = t0 + max_deadline_s
+        eff_out_fmt = "text" if (output_format or "markdown").strip().lower() == "text" else "markdown"
 
         # 1. Query Normalization & Intent Classification
         safe_query = query if isinstance(query, str) else ""
@@ -961,14 +974,7 @@ class RetrievalService:
         infoboxes: list[Any] = []
         any_cache_hit = False
 
-        eff_timeout = budget.per_engine_timeout_ms / 1000.0
-        if timeout is not None and not isinstance(timeout, bool):
-            try:
-                t_val = float(timeout)
-                if math.isfinite(t_val) and t_val > 0:
-                    eff_timeout = t_val
-            except ValueError, TypeError, OverflowError:
-                pass
+        # eff_timeout and deadline_at already computed above
 
         if isinstance(pageno, int) and not isinstance(pageno, bool):
             eff_pageno = max(1, pageno)
@@ -1346,7 +1352,11 @@ class RetrievalService:
 
         # Pre-scrape date / exclude_text filtering so matching items ranked #6-#10 can surface
         start_dt = parse_iso_datetime(start_date) if start_date else None
+        if start_date and start_date.strip() and start_dt is None:
+            warnings_list.append(f"Ignoring unparseable start_date: {start_date.strip()[:40]}")
         end_dt = parse_iso_datetime(end_date) if end_date else None
+        if end_date and end_date.strip() and end_dt is None:
+            warnings_list.append(f"Ignoring unparseable end_date: {end_date.strip()[:40]}")
         if end_dt is not None and isinstance(end_date, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_date.strip()):
             end_dt = end_dt + timedelta(days=1) - timedelta(microseconds=1)
         if start_dt and end_dt and start_dt > end_dt:
@@ -1676,7 +1686,7 @@ class RetrievalService:
                 else:
                     ev_cov = 0.0
                 ev_quality = min(1.0, 0.55 * ev_max + 0.45 * ev_cov)
-                ri.score = round(0.78 * (ri.score / max_ri_score) + 0.22 * ev_quality, 4)
+                ri.score = round(0.78 * ri.score + 0.22 * max_ri_score * ev_quality, 4)
             reordered = sorted((final_result_items[i] for i in scraped_positions), key=lambda x: x.score, reverse=True)
             for pos, ri in zip(scraped_positions, reordered, strict=True):
                 final_result_items[pos] = ri
