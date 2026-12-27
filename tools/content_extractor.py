@@ -1096,19 +1096,21 @@ def _scan_pdf_text_operators(decoded: bytes, max_chars: int) -> list[str]:
     return chunks
 
 
-def _extract_pdf_text_stdlib(data: bytes, max_chars: int) -> str:
+def _extract_pdf_text_stdlib(data: bytes, max_chars: int, *, deadline: float | None = None) -> str:
     """Zero-dependency fallback PDF text extractor handling uncompressed and FlateDecode streams."""
     if max_chars <= 0 or not data:
+        return ""
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + _MAX_PDF_TIME_SEC)
+    if time.monotonic() > eff_deadline:
         return ""
     chunks: list[str] = []
     total_chars = 0
     total_decompressed = 0
     stream_count = 0
-    deadline = time.monotonic() + _MAX_PDF_TIME_SEC
     bounded_data = data[:_MAX_PDF_INPUT_BYTES]
 
     for header, stream_bytes in _iter_pdf_streams(bounded_data):
-        if stream_count >= _MAX_PDF_STREAMS or time.monotonic() > deadline:
+        if stream_count >= _MAX_PDF_STREAMS or time.monotonic() > eff_deadline:
             break
         if total_decompressed >= _MAX_PDF_TOTAL_DECOMPRESSED_BYTES:
             break
@@ -1147,7 +1149,7 @@ def extract_pdf_text(data: bytes, *, max_chars: int = 100_000) -> str:
     deadline = time.monotonic() + _MAX_PDF_TIME_SEC
 
     if _pdf_exceeds_decompression_limits(data, deadline):
-        return _extract_pdf_text_stdlib(data, max_chars=max_chars)
+        return ""
 
     # 1. Try pypdf if installed
     with contextlib.suppress(ImportError, Exception):
@@ -1195,7 +1197,7 @@ def extract_pdf_text(data: bytes, *, max_chars: int = 100_000) -> str:
                 close_fn()
 
     # 3. Zero-dependency stdlib fallback
-    return _extract_pdf_text_stdlib(data, max_chars=max_chars)
+    return _extract_pdf_text_stdlib(data, max_chars=max_chars, deadline=deadline)
 
 
 # =========================================================================
@@ -1344,7 +1346,16 @@ def _pinned_fetch_for_playwright(
         if k.lower() not in ("host", "content-length", "connection", "transfer-encoding", "accept-encoding")
     }
     req_headers["Accept-Encoding"] = "identity"
-    sensitive_headers = frozenset({"authorization", "cookie", "proxy-authorization", "x-api-key"})
+    sensitive_headers = frozenset(
+        {
+            "authorization",
+            "cookie",
+            "proxy-authorization",
+            "x-api-key",
+            "x-subscription-token",
+            "x-goog-api-key",
+        }
+    )
 
     def _decompress_bounded(raw_iter: Any, content_encoding: str) -> bytes | None:
         enc = content_encoding.strip().lower()
@@ -1432,7 +1443,11 @@ def _pinned_fetch_for_playwright(
                         if not loc:
                             return None
                         nxt = urllib.parse.urljoin(current, loc.strip())
-                        if _origin_key(nxt) != _origin_key(current):
+                        cur_origin = _origin_key(current)
+                        nxt_origin = _origin_key(nxt)
+                        if cur_origin[0] == "https" and nxt_origin[0] == "http":
+                            return None
+                        if nxt_origin != cur_origin:
                             req_headers = {k: v for k, v in req_headers.items() if k.lower() not in sensitive_headers}
                         current = nxt
                         continue

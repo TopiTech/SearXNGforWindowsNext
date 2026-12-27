@@ -355,6 +355,8 @@ class E2ECLIRunner:
     ) -> subprocess.CompletedProcess:
         """Run an arbitrary command with python executable."""
         cmd_env = os.environ.copy()
+        cmd_env.setdefault("PYTHONUTF8", "1")
+        cmd_env.setdefault("PYTHONIOENCODING", "utf-8")
         if env:
             cmd_env.update(env)
 

@@ -1,11 +1,11 @@
 import contextlib
 import errno
-import hashlib
 import os
 import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import types
 
@@ -15,58 +15,76 @@ try:
 except ImportError:
     yaml = None
 
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_thread_lock(path: str) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(path))
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
 
 @contextlib.contextmanager
 def _file_lock(file_path: str, timeout: float = 10.0):
-    """Acquire a cross-process exclusive lock for *file_path* without polluting its directory."""
-    norm = os.path.normcase(os.path.realpath(file_path))
-    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
-    lock_path = os.path.join(tempfile.gettempdir(), f"sxng_cfg_{digest}.lock")
-    if os.path.islink(lock_path):
-        raise OSError(f"Refusing to follow symlink lockfile: {lock_path}")
-    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, open_flags, 0o600)
+    """Acquire a thread- and cross-process exclusive lock for *file_path*."""
+    lock_path = f"{os.path.realpath(os.path.abspath(file_path))}.lock"
+    thread_lock = _get_thread_lock(lock_path)
+    deadline = time.monotonic() + timeout
+    remaining = max(0.0, deadline - time.monotonic())
+    if not thread_lock.acquire(timeout=remaining):
+        raise TimeoutError(f"Timed out acquiring thread lock: {file_path}")
+    fd: int | None = None
+    locked = False
     try:
-        fh = os.fdopen(fd, "a+b")
-    except Exception:
-        os.close(fd)
-        raise
-    with fh:
-        locked = False
-        deadline = time.monotonic() + timeout
-        try:
-            while True:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
+        parent = os.path.dirname(os.path.abspath(lock_path))
+        os.makedirs(parent, exist_ok=True)
+        if os.path.islink(lock_path):
+            raise OSError(f"Refusing to follow symlink lockfile: {lock_path}")
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, open_flags, 0o600)
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
 
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
 
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = True
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out waiting for config lock: {file_path}") from None
-                    time.sleep(0.02)
-            yield
-        finally:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for config lock: {file_path}") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        if fd is not None:
             if locked:
                 try:
                     if os.name == "nt":
                         import msvcrt
 
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                     else:
                         import fcntl
 
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                        fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError:
                     pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        thread_lock.release()
 
 
 def _atomic_write(file_path: str, data: str, encoding: str = "utf-8", newline: str = "\n") -> None:

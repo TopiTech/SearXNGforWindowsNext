@@ -1,6 +1,7 @@
 param(
     [switch]$Dev,
-    [switch]$CleanPipCache
+    [switch]$CleanPipCache,
+    [switch]$NoUpgradeBootstrap
 )
 
 try {
@@ -34,10 +35,20 @@ Write-Host "Python: $pythonExe" -ForegroundColor Gray
 Write-Host ""
 
 try {
-    Write-Host "Upgrading pip, setuptools, wheel..." -ForegroundColor Green
-    & $pythonExe -m pip install --quiet --prefer-binary --upgrade pip setuptools wheel
-    if ($LASTEXITCODE -ne 0) {
-        throw "pip upgrade failed with code $LASTEXITCODE"
+    if ($NoUpgradeBootstrap) {
+        Write-Host "Skipping bootstrap upgrade (pip, setuptools, wheel)..." -ForegroundColor Yellow
+    } else {
+        Write-Host "Upgrading pip, setuptools, wheel..." -ForegroundColor Green
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            & $pythonExe -m pip install --quiet --prefer-binary --upgrade pip setuptools wheel
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "pip upgrade failed with code $LASTEXITCODE"
+        }
     }
 
     $mainReqs = Join-Path $scriptDir "config\requirements.txt"
@@ -57,14 +68,26 @@ try {
     }
 
     Write-Host "Installing requirements (--prefer-binary)..." -ForegroundColor Green
-    & $pythonExe -m pip @pipArgs
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $pythonExe -m pip @pipArgs
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to install requirements"
     }
 
     if ($CleanPipCache) {
         Write-Host "Cleaning pip cache to save disk space..." -ForegroundColor Green
-        & $pythonExe -m pip cache purge --quiet
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            & $pythonExe -m pip cache purge --quiet
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         if ($LASTEXITCODE -ne 0) {
             Write-Host "[WARN] pip cache purge exited with code $LASTEXITCODE" -ForegroundColor Yellow
         }

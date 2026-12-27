@@ -293,6 +293,8 @@ class SemanticReranker:
         expected_dim: int | None = None
         for row in rows:
             vec = row.get("embedding") if isinstance(row, dict) else row
+            if hasattr(vec, "tolist") and not isinstance(vec, (str, bytes)):
+                vec = vec.tolist()
             if not isinstance(vec, list) or not vec:
                 return None
             if expected_dim is None:
@@ -526,7 +528,7 @@ class SemanticReranker:
         self, query: str, items: list[dict[str, Any]], *, skip_cross_encoder: bool = False
     ) -> list[dict[str, Any]]:
         """Score pre-scrape candidate items (title + snippet) and update ScoreComponents."""
-        if not items or not query.strip():
+        if not items or not isinstance(query, str) or not query.strip():
             return items
         texts = [f"{it.get('title') or ''} {it.get('content') or it.get('snippet') or ''}" for it in items]
         scores = self.score_texts(query, texts, skip_cross_encoder=skip_cross_encoder)
@@ -574,7 +576,18 @@ def apply_mmr_diversity(
         norm_scores = [s / max_s for s in raw_scores]
     elif max_s > min_s:
         span = max_s - min_s
-        norm_scores = [(s - min_s) / span for s in raw_scores]
+        if math.isfinite(span) and span > 0.0:
+            norm_scores = [(s - min_s) / span for s in raw_scores]
+        else:
+            half_min = min_s / 2.0
+            half_span = (max_s / 2.0) - half_min
+            if math.isfinite(half_span) and half_span > 0.0:
+                norm_scores = [
+                    val if math.isfinite(val) else 0.0
+                    for val in (((s / 2.0) - half_min) / half_span for s in raw_scores)
+                ]
+            else:
+                norm_scores = [0.0 for _ in raw_scores]
     else:
         norm_scores = [0.0 for _ in raw_scores]
     vecs = [_subword_features(str(text_getter(it) or "")[:800]) for it in items]

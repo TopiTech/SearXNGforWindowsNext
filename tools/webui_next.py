@@ -53,6 +53,8 @@ except ImportError:
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(TOOLS_DIR, ".."))
+_MAX_QUERY_LEN = 4000
+_MAX_URL_LEN = 4096
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
@@ -337,6 +339,13 @@ def _scrape_url_direct(
     # Reject control/whitespace chars BEFORE stripping so trailing \x1f etc. cannot slip through.
     if not isinstance(url, str) or not url.strip():
         return {"url": "", "content": "", "error": "URL が指定されていません。"}
+    if len(url) > _MAX_URL_LEN:
+        return {
+            "url": "",
+            "content": "",
+            "error": f"URL exceeds maximum length ({_MAX_URL_LEN} chars)",
+            "error_code": "invalid_request",
+        }
     if url_normalizer.contains_forbidden_url_chars(url):
         return {
             "url": url.strip(),
@@ -512,14 +521,16 @@ def _scrape_url_direct(
         try:
             addr_info = socket.getaddrinfo(host_clean, port, type=socket.SOCK_STREAM)
         except (socket.gaierror, OSError) as exc:
-            raise blocked_exc_cls(f"DNS resolution failed for {host}: {exc}") from exc
+            logger.warning("Scrape DNS resolution failed for %s: %s", host_clean, exc)
+            raise blocked_exc_cls(f"DNS resolution failed for {host}") from exc
         if not addr_info:
             raise blocked_exc_cls(f"Could not resolve host: {host}")
         valid_ips: list[str] = []
         for res in addr_info:
             ip_raw = res[4][0]
             if webapp_mod._is_ip_blocked(ip_raw):
-                raise blocked_exc_cls(f"Blocked: {host} resolves to a private/reserved IP: {ip_raw}")
+                logger.warning("Blocked scrape target %s resolving to private/reserved IP %s", host_clean, ip_raw)
+                raise blocked_exc_cls(f"Blocked: {host} resolves to a private/reserved IP")
             ip_str = str(ip_raw)
             if ip_str not in valid_ips:
                 valid_ips.append(ip_str)
@@ -722,6 +733,9 @@ def _scrape_url_direct(
                     CurlOpt.DNS_CACHE_TIMEOUT: 0,
                     CurlOpt.MAXFILESIZE_LARGE: max_bytes,
                 }
+                http_content_decoding = getattr(CurlOpt, "HTTP_CONTENT_DECODING", None)
+                if http_content_decoding is not None:
+                    pin_options[http_content_decoding] = 0
                 host_is_ip = False
                 with contextlib.suppress(ValueError):
                     ipaddress.ip_address(fb_host)
@@ -758,6 +772,9 @@ def _scrape_url_direct(
                             cur_headers.pop("If-Modified-Since", None)
                         cur_url = next_url
                         continue
+                    content_enc = str(fb_resp.headers.get("content-encoding") or "").strip().lower()
+                    if content_enc not in ("", "identity"):
+                        raise ValueError(f"Unsupported content-encoding: {content_enc[:32]}")
                     cl_hdr = str(fb_resp.headers.get("content-length") or "").strip()
                     if cl_hdr.isascii() and cl_hdr.isdigit() and (len(cl_hdr) > 15 or int(cl_hdr) > max_bytes):
                         raise too_large_exc_cls()
@@ -1113,6 +1130,47 @@ def _sanitize_local_base_url(base_url: str | None) -> str | None:
     return base_clean if base_clean in allowed else None
 
 
+def _clone_preferences(prefs: Any) -> Any:
+    """Create an isolated shallow-plus-nested copy of a SearXNG Preferences instance."""
+    clone_errors = (copy.Error, TypeError, AttributeError, ValueError, RuntimeError)
+    try:
+        prefs_copy = copy.copy(prefs)
+    except clone_errors as exc:
+        logger.warning("Failed to clone Preferences instance; falling back to original: %s", exc)
+        return prefs
+    if hasattr(prefs, "engines"):
+        try:
+            eng_copy = copy.copy(prefs.engines)
+            for attr in ("choices", "default_choices", "enabled_list", "disabled_list"):
+                if hasattr(prefs.engines, attr):
+                    val = getattr(prefs.engines, attr)
+                    try:
+                        setattr(eng_copy, attr, copy.deepcopy(val))
+                    except clone_errors as exc:
+                        logger.warning("Failed to deepcopy Preferences.engines.%s: %s", attr, exc)
+            prefs_copy.engines = eng_copy
+        except clone_errors as exc:
+            logger.warning("Failed to clone Preferences.engines: %s", exc)
+    if hasattr(prefs, "key_value_settings") and isinstance(prefs.key_value_settings, dict):
+        kv_copy: dict[Any, Any] = {}
+        for k_set, v_set in prefs.key_value_settings.items():
+            try:
+                kv_copy[k_set] = copy.deepcopy(v_set)
+            except clone_errors:
+                try:
+                    s_copy = copy.copy(v_set)
+                    for s_attr in ("value", "choices", "default_choices"):
+                        if hasattr(v_set, s_attr):
+                            with contextlib.suppress(*clone_errors):
+                                setattr(s_copy, s_attr, copy.deepcopy(getattr(v_set, s_attr)))
+                    kv_copy[k_set] = s_copy
+                except clone_errors as exc:
+                    logger.warning("Failed to clone Preferences.key_value_settings[%r]: %s", k_set, exc)
+                    kv_copy[k_set] = v_set
+        prefs_copy.key_value_settings = kv_copy
+    return prefs_copy
+
+
 def _capture_request_snapshot(webapp_mod: Any) -> dict[str, Any] | None:
     """Capture active Flask request state synchronously before spawning worker threads."""
     if webapp_mod is None:
@@ -1148,31 +1206,7 @@ def _capture_request_snapshot(webapp_mod: Any) -> dict[str, Any] | None:
         safe_env["wsgi.multithread"] = True
         safe_env["wsgi.multiprocess"] = False
         safe_env["wsgi.run_once"] = False
-        prefs_copy = prefs
-        with contextlib.suppress(Exception):
-            prefs_copy = copy.copy(prefs)
-            if hasattr(prefs, "engines"):
-                eng_copy = copy.copy(prefs.engines)
-                for attr in ("choices", "default_choices", "enabled_list", "disabled_list"):
-                    if hasattr(prefs.engines, attr):
-                        val = getattr(prefs.engines, attr)
-                        with contextlib.suppress(Exception):
-                            setattr(eng_copy, attr, copy.deepcopy(val))
-                prefs_copy.engines = eng_copy
-            if hasattr(prefs, "key_value_settings") and isinstance(prefs.key_value_settings, dict):
-                kv_copy: dict[Any, Any] = {}
-                for k_set, v_set in prefs.key_value_settings.items():
-                    try:
-                        kv_copy[k_set] = copy.deepcopy(v_set)
-                    except Exception:  # noqa: BLE001
-                        with contextlib.suppress(Exception):
-                            s_copy = copy.copy(v_set)
-                            for s_attr in ("value", "choices", "default_choices"):
-                                if hasattr(v_set, s_attr):
-                                    with contextlib.suppress(Exception):
-                                        setattr(s_copy, s_attr, copy.deepcopy(getattr(v_set, s_attr)))
-                            kv_copy[k_set] = s_copy
-                prefs_copy.key_value_settings = kv_copy
+        prefs_copy = _clone_preferences(prefs)
         return {
             "app": app_obj,
             "environ": safe_env,
@@ -1475,13 +1509,14 @@ def _search_in_process(
                     env_copy["wsgi.input"] = io.BytesIO(b"")
                     with app_obj.request_context(env_copy):
                         sxng_req = getattr(webapp_mod, "sxng_request", None)
+                        worker_prefs = _clone_preferences(snap_prefs)
                         if sxng_req is not None:
                             with contextlib.suppress(AttributeError, RuntimeError):
-                                sxng_req.preferences = snap_prefs
+                                sxng_req.preferences = worker_prefs
                                 sxng_req.user_plugins = snap_plugins
                                 sxng_req.errors = list(request_snapshot.get("errors") or [])
                                 sxng_req.start_time = request_snapshot.get("start_time", _monotonic_timer())
-                            return _run_with_resolved_req(sxng_req, snap_prefs, snap_plugins)
+                            return _run_with_resolved_req(sxng_req, worker_prefs, snap_plugins)
 
             sxng_req = getattr(webapp_mod, "sxng_request", None)
             prefs = (
@@ -1739,7 +1774,7 @@ def execute_server_retrieval_search(
     data["page"] = page_num
     data["cache_hit"] = resp.cache_hit
     if include_answer and resp.results:
-        ans_timeout = min(10.0, float(timeout)) if timeout is not None and math.isfinite(float(timeout)) else 10.0
+        ans_timeout = _parse_float(timeout, 10.0, 0.5, 10.0) if timeout is not None else 10.0
         try:
             completed, ans_errors, ans_timed_out = callable_compat.run_daemon_tasks(
                 [
@@ -2225,6 +2260,7 @@ def get_engines_settings_data(
 _ENGINE_NAME_RE = re.compile(r"^[A-Za-z0-9_.\- ]{1,64}$")
 
 _SETTINGS_YML_LOCK = threading.RLock()
+_SETTINGS_FILE_WRITE_LOCK = threading.RLock()
 
 
 def _clean_engine_names(raw: Any) -> list[str]:
@@ -2324,12 +2360,13 @@ class EngineSyncResult:
 @contextlib.contextmanager
 def _cross_process_settings_lock(target_path: str) -> Generator[None]:
     """Serialize settings.yml read-modify-write across processes via a sibling lockfile."""
-    lock_dir = os.path.dirname(os.path.abspath(target_path))
-    lock_path = os.path.join(lock_dir, f".{os.path.basename(target_path)}.lock")
+    real_target = os.path.realpath(os.path.abspath(target_path))
+    lock_path = f"{real_target}.lock"
     locked = False
     fcntl_mod = None if os.name == "nt" else importlib.import_module("fcntl")
     flock_fn = getattr(fcntl_mod, "flock", None) if fcntl_mod is not None else None
     lock_ex = getattr(fcntl_mod, "LOCK_EX", None) if fcntl_mod is not None else None
+    lock_nb = getattr(fcntl_mod, "LOCK_NB", None) if fcntl_mod is not None else None
     lock_un = getattr(fcntl_mod, "LOCK_UN", None) if fcntl_mod is not None else None
     with open(lock_path, "a+b") as fh:
         try:
@@ -2350,8 +2387,17 @@ def _cross_process_settings_lock(target_path: str) -> Generator[None]:
                             raise TimeoutError("Timed out acquiring settings.yml lock") from None
                         time.sleep(0.02)
             elif callable(flock_fn) and lock_ex is not None:
-                flock_fn(fh.fileno(), lock_ex)
-                locked = True
+                deadline = time.monotonic() + 10.0
+                eff_flags = (lock_ex | lock_nb) if lock_nb is not None else lock_ex
+                while True:
+                    try:
+                        flock_fn(fh.fileno(), eff_flags)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Timed out acquiring settings.yml lock") from None
+                        time.sleep(0.02)
             yield
         finally:
             if locked:
@@ -2415,8 +2461,9 @@ def sync_engines_to_settings_file_result(
 
     real_settings_path = os.path.realpath(os.path.abspath(settings_path))
 
-    # Serialize read-modify-write cycles both in-process and across processes.
-    with _SETTINGS_YML_LOCK, _cross_process_settings_lock(real_settings_path):
+    # Serialize file read-modify-write cycles without holding _SETTINGS_YML_LOCK
+    # so concurrent GET /api/settings/engines readers never stall on disk lock waits.
+    with _SETTINGS_FILE_WRITE_LOCK, _cross_process_settings_lock(real_settings_path):
         try:
             with open(real_settings_path, "r", encoding="utf-8", newline="") as f:
                 content = f.read()
@@ -2790,7 +2837,19 @@ def apply_settings_cookies(response: Any, payload: dict[str, Any]) -> None:
     # enablement (never read by page JS), so they must not ride along on
     # cross-site requests (CSRF via cookie-based state) nor be readable
     # from injected script.
-    cookie_kwargs = {"max_age": cookie_max_age, "path": "/", "samesite": "Lax", "httponly": True}
+    is_secure = (os.environ.get("SEARXNG_BASE_URL") or "").strip().lower().startswith("https://")
+    if not is_secure:
+        with contextlib.suppress(RuntimeError, ImportError):
+            from flask import has_request_context, request
+
+            is_secure = has_request_context() and bool(getattr(request, "is_secure", False))
+    cookie_kwargs = {
+        "max_age": cookie_max_age,
+        "path": "/",
+        "samesite": "Lax",
+        "httponly": True,
+        "secure": is_secure,
+    }
     validated_prefs, reset_prefs, val_err = _validate_general_preferences_payload(payload)
     if val_err is not None:
         return
@@ -2806,9 +2865,11 @@ def apply_settings_cookies(response: Any, payload: dict[str, Any]) -> None:
             if pref_cookie in set_keys:
                 continue
             if hasattr(response, "delete_cookie"):
-                response.delete_cookie(pref_cookie, path="/", samesite="Lax", httponly=True)
+                response.delete_cookie(pref_cookie, path="/", samesite="Lax", httponly=True, secure=is_secure)
             else:
-                response.set_cookie(pref_cookie, "", max_age=0, path="/", samesite="Lax", httponly=True)
+                response.set_cookie(
+                    pref_cookie, "", max_age=0, path="/", samesite="Lax", httponly=True, secure=is_secure
+                )
     clean_en_ck = (
         _clean_engine_names(payload.get("enabled_engines"))
         if isinstance(payload.get("enabled_engines"), list)
@@ -2896,6 +2957,10 @@ def save_engines_settings_data(
                     "error_code": "unknown_engine",
                 }
 
+    # Hold _SETTINGS_FILE_WRITE_LOCK across disk persistence and in-memory mutation
+    # so concurrent saves cannot interleave into disk/memory divergence, while
+    # readers holding only _SETTINGS_YML_LOCK never stall on disk lock waits.
+    with _SETTINGS_FILE_WRITE_LOCK:
         if has_engine_changes or not has_general_prefs:
             sync_result = sync_engines_to_settings_file_result(clean_en, clean_dis)
             synced_yml = sync_result.persisted
@@ -2904,21 +2969,22 @@ def save_engines_settings_data(
             synced_yml = True
 
         # Only mutate live in-memory engine state when persistence succeeded.
-        if synced_yml and se and hasattr(se, "engines"):
-            for name in clean_en:
-                if name in se.engines:
-                    eng_obj = se.engines[name]
-                    if not hasattr(eng_obj, "_sxng_default_disabled"):
-                        with contextlib.suppress(AttributeError, TypeError):
-                            eng_obj._sxng_default_disabled = bool(getattr(eng_obj, "disabled", False))
-                    eng_obj.disabled = False
-            for name in clean_dis:
-                if name in se.engines:
-                    eng_obj = se.engines[name]
-                    if not hasattr(eng_obj, "_sxng_default_disabled"):
-                        with contextlib.suppress(AttributeError, TypeError):
-                            eng_obj._sxng_default_disabled = bool(getattr(eng_obj, "disabled", False))
-                    eng_obj.disabled = True
+        with _SETTINGS_YML_LOCK:
+            if synced_yml and se and hasattr(se, "engines"):
+                for name in clean_en:
+                    if name in se.engines:
+                        eng_obj = se.engines[name]
+                        if not hasattr(eng_obj, "_sxng_default_disabled"):
+                            with contextlib.suppress(AttributeError, TypeError):
+                                eng_obj._sxng_default_disabled = bool(getattr(eng_obj, "disabled", False))
+                        eng_obj.disabled = False
+                for name in clean_dis:
+                    if name in se.engines:
+                        eng_obj = se.engines[name]
+                        if not hasattr(eng_obj, "_sxng_default_disabled"):
+                            with contextlib.suppress(AttributeError, TypeError):
+                                eng_obj._sxng_default_disabled = bool(getattr(eng_obj, "disabled", False))
+                        eng_obj.disabled = True
 
     if not synced_yml:
         out_err: dict[str, Any] = {
@@ -3838,6 +3904,10 @@ header.topbar {
   position: sticky;
   top: 0;
   z-index: 50;
+}
+header.topbar nav {
+  min-width: 0;
+  max-width: 100%;
 }
 .brand-group {
   display: flex;
@@ -5362,6 +5432,9 @@ body.has-unsaved .toast-notice {
   .kbd-hint { display: none; }
   .search-input { padding-right: 0.95rem; }
   .preset-chips { margin-left: 0; width: 100%; }
+  header.topbar nav {
+    width: 100%;
+  }
   .nav-tabs {
     width: 100%;
     overflow-x: auto;
@@ -6591,8 +6664,8 @@ footer.ws-footer {
               div.id = 'suggest-opt-' + idx;
               div.setAttribute('aria-selected', 'false');
               div.innerHTML = icon('search') + '<span>' + escapeHtml(item) + '</span>';
-              div.addEventListener('mousedown', function (e) {
-                if (e.button !== 0) return;
+              div.addEventListener('pointerdown', function (e) {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
                 e.preventDefault();
                 document.getElementById('q').value = item;
                 closeSuggest();
@@ -6634,7 +6707,8 @@ footer.ws-footer {
         if (e && e.isComposing) return;
         scheduleSuggestFetch(val);
       });
-      document.getElementById('q').addEventListener('blur', function () {
+      document.getElementById('q').addEventListener('focusout', function (e) {
+        if (e && e.relatedTarget && suggestBox && suggestBox.contains(e.relatedTarget)) return;
         closeSuggest();
       });
 
@@ -6666,12 +6740,6 @@ footer.ws-footer {
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
           applySuggestIndex(activeSuggestIndex <= 0 ? (items.length - 1) : (activeSuggestIndex - 1));
-        } else if (e.key === 'Home') {
-          e.preventDefault();
-          applySuggestIndex(0);
-        } else if (e.key === 'End') {
-          e.preventDefault();
-          applySuggestIndex(items.length - 1);
         } else if (e.key === 'Enter') {
           if (activeSuggestIndex >= 0 && items[activeSuggestIndex]) {
             e.preventDefault();
@@ -6976,12 +7044,12 @@ footer.ws-footer {
 
         // 4. Tokenize links BEFORE bold/italic so URLs containing '*' cannot be corrupted
         var linkTokens = [];
-        fullHtml = fullHtml.replace(/\[((?:\\.|[^\]\\])+)\]\((https?:\/\/[^\s\)\"\'\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
+        fullHtml = fullHtml.replace(/\[((?:\\.|[^\]\\\n<>])+)\]\((https?:\/\/[^\s\)\"\'<>\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
           var strippedRaw = rawUrl.split('&quot;')[0].split('&#39;')[0];
           var cleanUrl = safeHttpUrl(strippedRaw.replace(/&amp;/g, '&'));
           var displayLabel = label.replace(/\\([\\\[\]])/g, '$1')
-            .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-            .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+            .replace(/\*\*([^*\n<>]+)\*\*/g, '<strong>$1</strong>')
+            .replace(/\*([^*\n<>]+)\*/g, '<em>$1</em>');
           if (cleanUrl === '#') {
             return displayLabel;
           }
@@ -7210,13 +7278,16 @@ footer.ws-footer {
           top.appendChild(badges);
           card.appendChild(top);
 
+          var itemHref = safeHttpUrl(item.url);
           var titleEl = document.createElement('div');
           titleEl.className = 'card-title';
           var link = document.createElement('a');
-          link.href = safeHttpUrl(item.url);
-          link.target = '_blank';
-          link.rel = 'noopener noreferrer';
-          link.textContent = item.title || item.url;
+          link.href = itemHref;
+          if (itemHref !== '#') {
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+          }
+          link.textContent = item.title || item.url || '';
           titleEl.appendChild(link);
           card.appendChild(titleEl);
 
@@ -7235,7 +7306,11 @@ footer.ws-footer {
           scrapeBtn.innerHTML = icon('fileText') + '<span>本文抽出</span>';
           scrapeBtn.setAttribute('aria-expanded', 'false');
           scrapeBtn.setAttribute('aria-controls', drawerId);
+          if (itemHref === '#') {
+            scrapeBtn.disabled = true;
+          }
           scrapeBtn.addEventListener('click', function () {
+            if (itemHref === '#') return;
             var existing = card.querySelector('.inline-scrape-drawer');
             if (existing && existing.dataset.loading === '1') {
               return;
@@ -7258,7 +7333,7 @@ footer.ws-footer {
             scrapeBtn.setAttribute('aria-expanded', 'true');
             var inlineCtrl = new AbortController();
             activeInlineControllers.add(inlineCtrl);
-            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(item.url) + '&q=' + encodeURIComponent(query || ''), { signal: inlineCtrl.signal })
+            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(itemHref) + '&q=' + encodeURIComponent(query || ''), { signal: inlineCtrl.signal })
               .then(function (res) {
                 if (inlineCtrl.signal.aborted || !drawer.isConnected) return;
                 delete drawer.dataset.loading;
@@ -7290,7 +7365,15 @@ footer.ws-footer {
           copyItemBtn.setAttribute('data-action', 'copy-citation');
           copyItemBtn.innerHTML = icon('copy') + '<span>引用コピー</span>';
           copyItemBtn.addEventListener('click', function () {
-            var hText = (item.highlights && item.highlights.length) ? item.highlights.join('\n\n') : (item.content || '');
+            var hParts = [];
+            if (Array.isArray(item.highlights)) {
+              hParts = item.highlights.map(function (h) {
+                if (typeof h === 'string') return h;
+                if (h && typeof h === 'object') return String(h.text || h.quote || '');
+                return h != null ? String(h) : '';
+              }).filter(Boolean);
+            }
+            var hText = hParts.length ? hParts.join('\n\n') : String(item.content || '');
             var citeMd = '### [' + (idx + 1) + '] ' + formatMarkdownLink(item.title, item.url) + '\n> ' + hText.replace(/\n/g, '\n> ');
             copyWithFeedback(citeMd, copyItemBtn, 'コピー完了');
           });
@@ -7374,6 +7457,9 @@ footer.ws-footer {
 
       function runUnifiedSearch(query) {
         cancelPendingRequest();
+        var pendingTelBar = document.getElementById('telemetry-bar');
+        if (pendingTelBar) pendingTelBar.classList.remove('visible');
+        clearContextState();
         var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
@@ -7406,7 +7492,12 @@ footer.ws-footer {
         var curlModeArg = (depth === 'balanced')
           ? ' --data-urlencode "mode=balanced"'
           : ' --data-urlencode "depth=' + escapeShellDoubleQuoted(depth) + '"';
-        var nextCurlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '"' + curlModeArg + ' --data-urlencode "format=markdown"';
+        var nextCurlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '"' +
+          curlModeArg +
+          ' --data-urlencode "max_results=' + escapeShellDoubleQuoted(count) + '"' +
+          ' --data-urlencode "max_tokens=' + escapeShellDoubleQuoted(String(maxTok)) + '"' +
+          (siteVal ? (' --data-urlencode "site=' + escapeShellDoubleQuoted(siteVal) + '"') : '') +
+          ' --data-urlencode "format=markdown"';
 
         fetchJson(url, { signal: signal })
           .then(function (res) {
@@ -7483,11 +7574,9 @@ footer.ws-footer {
         var pagBar = document.getElementById('classic-pagination-bar');
         if (!pagBar) return;
         pagBar.hidden = false;
-        var cCountEl = document.getElementById('classic-count');
-        var pageSize = cCountEl ? (parseInt(cCountEl.value, 10) || 10) : 10;
         var hasItems = Boolean(items && items.length > 0);
-        var hasMore = Boolean(items && items.length >= pageSize);
-        var isLastPage = !hasItems || !hasMore;
+        var hasMore = hasItems && page < 100;
+        var isLastPage = !hasMore;
 
         var indicator = document.getElementById('classic-page-indicator');
         if (indicator) {
@@ -7578,11 +7667,14 @@ footer.ws-footer {
             body.className = 'image-card-body';
 
             var a = document.createElement('a');
+            var imgItemHref = safeHttpUrl(item.url);
             a.className = 'image-card-title';
-            a.href = safeHttpUrl(item.url);
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
-            a.textContent = item.title || item.url;
+            a.href = imgItemHref;
+            if (imgItemHref !== '#') {
+              a.target = '_blank';
+              a.rel = 'noopener noreferrer';
+            }
+            a.textContent = item.title || item.url || '';
 
             var domRow = document.createElement('div');
             domRow.className = 'image-card-meta';
@@ -7596,15 +7688,18 @@ footer.ws-footer {
             domRow.appendChild(dom);
 
             if (item.img_src) {
-              var fullLink = document.createElement('a');
-              fullLink.className = 'image-full-link';
-              fullLink.href = safeHttpUrl(item.img_src);
-              fullLink.target = '_blank';
-              fullLink.rel = 'noopener noreferrer';
-              fullLink.title = '元画像を別タブで開く';
-              fullLink.setAttribute('aria-label', '元画像を別タブで開く');
-              fullLink.innerHTML = icon('externalLink');
-              domRow.appendChild(fullLink);
+              var fullImgHref = safeHttpUrl(item.img_src);
+              if (fullImgHref !== '#') {
+                var fullLink = document.createElement('a');
+                fullLink.className = 'image-full-link';
+                fullLink.href = fullImgHref;
+                fullLink.target = '_blank';
+                fullLink.rel = 'noopener noreferrer';
+                fullLink.title = '元画像を別タブで開く';
+                fullLink.setAttribute('aria-label', '元画像を別タブで開く');
+                fullLink.innerHTML = icon('externalLink');
+                domRow.appendChild(fullLink);
+              }
             }
 
             body.appendChild(a);
@@ -7629,11 +7724,14 @@ footer.ws-footer {
             card.className = 'video-card';
             card.dataset.index = String(idx);
 
+            var vItemHref = safeHttpUrl(item.url);
             var thumbWrap = document.createElement('a');
             thumbWrap.className = 'video-thumb-wrap';
-            thumbWrap.href = safeHttpUrl(item.url);
-            thumbWrap.target = '_blank';
-            thumbWrap.rel = 'noopener noreferrer';
+            thumbWrap.href = vItemHref;
+            if (vItemHref !== '#') {
+              thumbWrap.target = '_blank';
+              thumbWrap.rel = 'noopener noreferrer';
+            }
             thumbWrap.title = item.title || '';
 
             var videoThumb = item.thumbnail || item.thumbnail_src || item.img_src;
@@ -7726,10 +7824,12 @@ footer.ws-footer {
 
             var titleLink = document.createElement('a');
             titleLink.className = 'video-title-link';
-            titleLink.href = safeHttpUrl(item.url);
-            titleLink.target = '_blank';
-            titleLink.rel = 'noopener noreferrer';
-            titleLink.textContent = item.title || item.url;
+            titleLink.href = vItemHref;
+            if (vItemHref !== '#') {
+              titleLink.target = '_blank';
+              titleLink.rel = 'noopener noreferrer';
+            }
+            titleLink.textContent = item.title || item.url || '';
             contentDiv.appendChild(titleLink);
 
             if (item.content) {
@@ -7744,9 +7844,11 @@ footer.ws-footer {
 
             var watchBtn = document.createElement('a');
             watchBtn.className = 'btn btn-sm btn-primary';
-            watchBtn.href = safeHttpUrl(item.url);
-            watchBtn.target = '_blank';
-            watchBtn.rel = 'noopener noreferrer';
+            watchBtn.href = vItemHref;
+            if (vItemHref !== '#') {
+              watchBtn.target = '_blank';
+              watchBtn.rel = 'noopener noreferrer';
+            }
             watchBtn.setAttribute('aria-label', '動画を新しいタブで再生');
             watchBtn.innerHTML = icon('play') + '<span>動画を再生</span>';
             actRow.appendChild(watchBtn);
@@ -7812,12 +7914,15 @@ footer.ws-footer {
           metaRow.appendChild(badgeGroup);
           card.appendChild(metaRow);
 
+          var cItemHref = safeHttpUrl(item.url);
           var titleLink = document.createElement('a');
           titleLink.className = 'classic-title-link';
-          titleLink.href = safeHttpUrl(item.url);
-          titleLink.target = '_blank';
-          titleLink.rel = 'noopener noreferrer';
-          titleLink.textContent = item.title || item.url;
+          titleLink.href = cItemHref;
+          if (cItemHref !== '#') {
+            titleLink.target = '_blank';
+            titleLink.rel = 'noopener noreferrer';
+          }
+          titleLink.textContent = item.title || item.url || '';
           card.appendChild(titleLink);
 
           var snippetDiv = document.createElement('div');
@@ -7836,7 +7941,11 @@ footer.ws-footer {
           var drawerId = 'classic-scrape-drawer-' + idx;
           scrapeBtn.setAttribute('aria-expanded', 'false');
           scrapeBtn.setAttribute('aria-controls', drawerId);
+          if (cItemHref === '#') {
+            scrapeBtn.disabled = true;
+          }
           scrapeBtn.addEventListener('click', function () {
+            if (cItemHref === '#') return;
             var ex = card.querySelector('.inline-scrape-drawer');
             if (ex && ex.dataset.loading === '1') {
               return;
@@ -7859,7 +7968,7 @@ footer.ws-footer {
             scrapeBtn.setAttribute('aria-expanded', 'true');
             var cInlineCtrl = new AbortController();
             activeInlineControllers.add(cInlineCtrl);
-            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(item.url) + '&q=' + encodeURIComponent(query || ''), { signal: cInlineCtrl.signal })
+            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(cItemHref) + '&q=' + encodeURIComponent(query || ''), { signal: cInlineCtrl.signal })
               .then(function (res) {
                 if (cInlineCtrl.signal.aborted || !d.isConnected) return;
                 delete d.dataset.loading;
@@ -8037,8 +8146,8 @@ footer.ws-footer {
         var nextBtn = document.getElementById('classic-next-btn');
         if (nextBtn && nextBtn.disabled) return;
         var qVal = document.getElementById('q').value.trim();
-        if (qVal) {
-          runClassicSearch(qVal, state.classicPage + 1);
+        if (qVal && state.classicPage < 100) {
+          runClassicSearch(qVal, Math.min(100, state.classicPage + 1));
           window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
         }
       });
@@ -8069,6 +8178,9 @@ footer.ws-footer {
        * ------------------------------------------------------------- */
       function runScrapeMode(targetUrl) {
         cancelPendingRequest();
+        var pendingTelBar = document.getElementById('telemetry-bar');
+        if (pendingTelBar) pendingTelBar.classList.remove('visible');
+        clearContextState();
         var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
@@ -8085,7 +8197,9 @@ footer.ws-footer {
 
         var api = '/api/scrape_analyze?url=' + encodeURIComponent(targetUrl) + '&max_length=' + encodeURIComponent(maxLen);
         if (focusQ) api += '&q=' + encodeURIComponent(focusQ);
-        var nextScrapeCurl = 'curl -sG "' + window.location.origin + '/scrape" --data-urlencode "url=' + escapeShellDoubleQuoted(targetUrl) + '"';
+        var nextScrapeCurl = focusQ
+          ? ('curl -sG "' + window.location.origin + '/api/scrape_analyze" --data-urlencode "url=' + escapeShellDoubleQuoted(targetUrl) + '" --data-urlencode "max_length=' + escapeShellDoubleQuoted(maxLen) + '" --data-urlencode "q=' + escapeShellDoubleQuoted(focusQ) + '"')
+          : ('curl -sG "' + window.location.origin + '/scrape" --data-urlencode "url=' + escapeShellDoubleQuoted(targetUrl) + '" --data-urlencode "max_length=' + escapeShellDoubleQuoted(maxLen) + '"');
 
         fetchJson(api, { signal: signal })
           .then(function (res) {
@@ -8208,7 +8322,7 @@ footer.ws-footer {
           '#btn-enable-all-cat, #btn-disable-all-cat, #btn-reset-engines-def, ' +
           '#btn-save-settings-engines, #btn-save-unsaved, #btn-discard-unsaved, .engine-item-card button'
         ).forEach(function (el) {
-          el.disabled = engineMutationInFlight;
+          el.disabled = engineMutationInFlight || el.dataset.pinging === '1';
         });
       }
 
@@ -8385,7 +8499,8 @@ footer.ws-footer {
           testBtn.disabled = engineMutationInFlight;
           testBtn.textContent = 'テスト';
           testBtn.addEventListener('click', function () {
-            if (engineMutationInFlight) return;
+            if (engineMutationInFlight || testBtn.dataset.pinging === '1') return;
+            testBtn.dataset.pinging = '1';
             testBtn.disabled = true;
             testBtn.innerHTML = '<span class="ui-spinner"></span>';
             var t0 = performance.now();
@@ -8395,8 +8510,6 @@ footer.ws-footer {
               .then(function (res) {
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
                 var elapsed = Math.round(performance.now() - t0);
-                testBtn.disabled = engineMutationInFlight;
-                testBtn.textContent = 'テスト';
                 if (res.results && res.results.length) {
                   latPill.textContent = elapsed + ' ms';
                   latPill.className = 'pill pill-emerald';
@@ -8407,11 +8520,12 @@ footer.ws-footer {
               })
               .catch(function (err) {
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
-                testBtn.disabled = engineMutationInFlight;
-                testBtn.textContent = 'テスト';
                 showToast(engName + ': ' + (err && err.message ? err.message : '通信エラー'), true);
               })
               .finally(function () {
+                delete testBtn.dataset.pinging;
+                testBtn.disabled = engineMutationInFlight;
+                testBtn.textContent = 'テスト';
                 activePingControllers.delete(pingCtrl);
               });
           });
@@ -8462,7 +8576,18 @@ footer.ws-footer {
             }
             if (!safeGetStorage('sxng_pref_autocomplete', null) && res.autocomplete !== undefined && res.autocomplete !== null && document.getElementById('pref-autocomplete')) {
               var rawAc = String(res.autocomplete).trim().toLowerCase();
-              setSelectValue('pref-autocomplete', rawAc === '' ? 'off' : rawAc, 'duckduckgo');
+              var normAc = rawAc === '' ? 'off' : rawAc;
+              var acSel = document.getElementById('pref-autocomplete');
+              if (normAc !== 'off' && /^[a-z0-9_-]{1,32}$/.test(normAc)) {
+                var hasAcOpt = Array.prototype.some.call(acSel.options, function (opt) { return opt.value === normAc; });
+                if (!hasAcOpt) {
+                  var dynOpt = document.createElement('option');
+                  dynOpt.value = normAc;
+                  dynOpt.textContent = normAc;
+                  acSel.appendChild(dynOpt);
+                }
+              }
+              setSelectValue('pref-autocomplete', normAc, 'duckduckgo');
             }
 
             var totalStr = (typeof res.total_engines === 'number' && isFinite(res.total_engines)) ? String(res.total_engines) : '--';
@@ -8809,7 +8934,7 @@ footer.ws-footer {
             var defAc = (res && res.autocomplete !== undefined && res.autocomplete !== null) ? String(res.autocomplete).trim().toLowerCase() : 'duckduckgo';
             if (defAc === '') defAc = 'off';
             if (document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = 'deep';
-            if (document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = defSs;
+            if (document.getElementById('pref-safesearch')) setSelectValue('pref-safesearch', defSs, '1');
             applySearchPreferenceControls('10', '3000');
             if (document.getElementById('pref-autocomplete')) {
               setSelectValue('pref-autocomplete', defAc, 'duckduckgo');
@@ -9138,7 +9263,7 @@ footer.ws-footer {
         if (state.mode === 'deep' || state.mode === 'classic') {
           suppressUrlSync = true;
           try {
-            if (state.mode === 'classic' && initPage > 1) {
+            if (!isUrlText(initQ.trim()) && state.mode === 'classic' && initPage > 1) {
               runClassicSearch(initQ.trim(), initPage);
             } else {
               executeCurrentAction();
@@ -9358,16 +9483,24 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
         explicit_backend = req_backend or (cookie_ac if cookie_ac not in ("off", "none", "0", "false") else "")
         results: list[str] = []
+        upstream_ok = False
         # Skip orig_autocompleter when caller explicitly requested a backend override.
         if orig_autocompleter is not None and not req_backend:
             try:
                 upstream_resp = orig_autocompleter()
+                upstream_status = 200
                 if isinstance(upstream_resp, tuple) and upstream_resp:
+                    if len(upstream_resp) >= 2 and isinstance(upstream_resp[1], int):
+                        upstream_status = upstream_resp[1]
                     upstream_resp = upstream_resp[0]
+                elif hasattr(upstream_resp, "status_code") and isinstance(upstream_resp.status_code, int):
+                    upstream_status = upstream_resp.status_code
                 if hasattr(upstream_resp, "get_data"):
                     raw_data = upstream_resp.get_data(as_text=True)
                     parsed = json.loads(raw_data)
                     if isinstance(parsed, list):
+                        if 200 <= upstream_status < 300:
+                            upstream_ok = True
                         if len(parsed) >= 2 and isinstance(parsed[1], list):
                             results = [x for x in parsed[1] if isinstance(x, str) and x.strip()]
                         else:
@@ -9375,19 +9508,18 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("upstream autocompleter failed: %s", exc)
 
-        if not results:
+        if not results and not upstream_ok:
             try:
                 sxng_ac = importlib.import_module("searx.autocomplete")
                 backends_dict = getattr(sxng_ac, "backends", {})
                 if explicit_backend:
                     # Do not leak queries to unrelated fallback backends when user explicitly chose one.
                     fallback_backends = [explicit_backend] if explicit_backend in backends_dict else []
+                elif cfg_ac:
+                    # Respect explicitly configured settings.yml autocomplete backend instead of leaking elsewhere.
+                    fallback_backends = [cfg_ac] if cfg_ac in backends_dict else []
                 else:
-                    preferred = cfg_ac if cfg_ac and cfg_ac in backends_dict else "duckduckgo"
-                    fallback_backends = [preferred] if preferred in backends_dict else []
-                    for fb in ("duckduckgo", "brave"):
-                        if fb not in fallback_backends and fb in backends_dict:
-                            fallback_backends.append(fb)
+                    fallback_backends = [fb for fb in ("duckduckgo", "brave") if fb in backends_dict]
 
                 raw_locale = (
                     request.args.get("locale") or request.args.get("lang") or request.cookies.get("language") or ""
@@ -9927,6 +10059,24 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
         if not isinstance(url, str) or not url.strip():
             return jsonify({"error": "No URL provided", "url": "", "content": ""}), 400
+        if len(url) > _MAX_URL_LEN:
+            return jsonify(
+                {
+                    "error": f"URL exceeds maximum length ({_MAX_URL_LEN} chars)",
+                    "error_code": "invalid_request",
+                    "url": "",
+                    "content": "",
+                }
+            ), 400
+        if len(query) > _MAX_QUERY_LEN:
+            return jsonify(
+                {
+                    "error": f"query exceeds maximum length ({_MAX_QUERY_LEN} chars)",
+                    "error_code": "invalid_request",
+                    "url": url,
+                    "content": "",
+                }
+            ), 400
 
         res = execute_scrape_analyze(
             url=url,
@@ -9996,13 +10146,28 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         )
         out_fmt = str(out_fmt).strip().lower()
 
+        raw_mode = _first_present(request.values.get("mode"), payload.get("mode"), "auto")
+        mode = (str(raw_mode).strip().lower() if raw_mode is not None else "") or "auto"
+        max_q_len = _MAX_URL_LEN if mode == "scrape" else _MAX_QUERY_LEN
         if not isinstance(query, str) or not query.strip():
             if out_fmt in ("markdown", "md"):
                 return Response("### Error\n\nNo query provided.", status=400, mimetype="text/markdown")
             return jsonify({"error": "No query", "query": "", "results": []}), 400
-
-        raw_mode = _first_present(request.values.get("mode"), payload.get("mode"), "auto")
-        mode = (str(raw_mode).strip().lower() if raw_mode is not None else "") or "auto"
+        if len(query) > max_q_len:
+            if out_fmt in ("markdown", "md"):
+                return Response(
+                    f"### Error\n\nQuery exceeds maximum length ({max_q_len} chars).",
+                    status=400,
+                    mimetype="text/markdown",
+                )
+            return jsonify(
+                {
+                    "error": f"Query exceeds maximum length ({max_q_len} chars)",
+                    "error_code": "invalid_request",
+                    "query": "",
+                    "results": [],
+                }
+            ), 400
         raw_depth = _first_present(
             request.values.get("depth"),
             request.values.get("search_depth"),
@@ -10039,6 +10204,21 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             )
             or ""
         )
+        if isinstance(focus_query, str) and len(focus_query) > _MAX_QUERY_LEN:
+            if out_fmt in ("markdown", "md"):
+                return Response(
+                    f"### Error\n\nfocus_query exceeds maximum length ({_MAX_QUERY_LEN} chars).",
+                    status=400,
+                    mimetype="text/markdown",
+                )
+            return jsonify(
+                {
+                    "error": f"focus_query exceeds maximum length ({_MAX_QUERY_LEN} chars)",
+                    "error_code": "invalid_request",
+                    "query": "",
+                    "results": [],
+                }
+            ), 400
         raw_scrape_len = _first_present(
             request.values.get("max_scrape_length"),
             request.values.get("max_length"),
@@ -10182,6 +10362,15 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         )
         if not isinstance(query, str) or not query.strip():
             return jsonify({"error": "No query", "schema_version": "1.0", "results": []}), 400
+        if len(query) > _MAX_QUERY_LEN:
+            return jsonify(
+                {
+                    "error": f"Query exceeds maximum length ({_MAX_QUERY_LEN} chars)",
+                    "error_code": "invalid_request",
+                    "schema_version": "1.0",
+                    "results": [],
+                }
+            ), 400
 
         raw_mode = _first_present(request.values.get("mode"), payload.get("mode"), "balanced")
         mode = (str(raw_mode).strip().lower() if raw_mode is not None else "") or "balanced"
@@ -10286,11 +10475,12 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             ret_kwargs["include_answer"] = True
 
         res = execute_server_retrieval_search(**ret_kwargs)
+        res_status = 400 if res.get("error_code") == "blocked" else 200
 
         if out_fmt in ("markdown", "md"):
-            return Response(res.get("markdown", ""), status=200, mimetype="text/markdown")
+            return Response(res.get("markdown", ""), status=res_status, mimetype="text/markdown")
 
-        return jsonify(res), 200
+        return jsonify(res), res_status
 
     # --- Shared in-process adapters for Tavily/Exa/Answer/Research/Crawl/Map ---
     def _build_compat_search_fn() -> Callable[..., dict[str, Any]]:

@@ -593,6 +593,8 @@ class RetrievalCache:
                     self._conn.execute("DELETE FROM search_cache WHERE cache_key = ?", (cache_key,))
                     self._conn.commit()
                 except sqlite3.Error as del_exc:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.rollback()
                     self._log_db_error("get_search.delete_corrupt", del_exc)
                 self._pending_search_touch.pop(cache_key, None)
                 self._bump("_misses_search")
@@ -650,7 +652,8 @@ class RetrievalCache:
             data["_cache_hit"] = True
             if is_stale:
                 data["_stale"] = True
-            self._bump("_hits_search")
+            else:
+                self._bump("_hits_search")
             return data
 
     def put_search(self, cache_key: str, query: str, payload: dict[str, Any], ttl_sec: float | None = None) -> None:
@@ -720,7 +723,7 @@ class RetrievalCache:
                 self._bump("_misses_page")
                 return None
 
-        url_key = normalize_url(url) or url.strip()
+        url_key = normalize_url(url) or (url.strip() if isinstance(url, str) else "")
         if not url_key:
             self._bump("_misses_page")
             return None
@@ -806,7 +809,7 @@ class RetrievalCache:
                         with contextlib.suppress(sqlite3.Error):
                             self._conn.rollback()
                         self._log_db_error("get_page.flush_touches", fl_exc, level=logging.DEBUG)
-            self._bump("_hits_page")
+                self._bump("_hits_page")
 
             return CachedPage(
                 url=orig_url,
@@ -844,7 +847,7 @@ class RetrievalCache:
         if ttl <= 0:
             return
 
-        url_key = normalize_url(url) or url.strip()
+        url_key = normalize_url(url) or (url.strip() if isinstance(url, str) else "")
         if not url_key:
             return
 
@@ -897,7 +900,7 @@ class RetrievalCache:
         """Bump fetched_at/expires_at after an HTTP 304 Not Modified revalidation."""
         if not self.enabled or self._conn is None:
             return
-        url_key = normalize_url(url) or url.strip()
+        url_key = normalize_url(url) or (url.strip() if isinstance(url, str) else "")
         ttl = self.scrape_ttl_sec if ttl_sec is None else _coerce_finite_float(ttl_sec, 0.0, minimum=0.0)
         if not url_key or ttl <= 0:
             return
@@ -1078,13 +1081,14 @@ class RetrievalCache:
                     self._conn.rollback()
                 return 0
 
-    def _evict_if_needed(self, table: str, max_entries: int) -> None:
+    def _evict_if_needed(self, table: str, max_entries: int, *, stale_grace_sec: float = 7 * 86400.0) -> None:
         with self._lock:
             if self._conn is None:
                 return
             self._flush_pending_touches(table)
             now = time.time()
-            self._conn.execute(f"DELETE FROM {table} WHERE expires_at <= ?", (now,))
+            # Retain recently expired entries for HTTP 304 revalidation and stale outage fallback.
+            self._conn.execute(f"DELETE FROM {table} WHERE expires_at <= ?", (now - stale_grace_sec,))
             cnt_row = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
             cnt = int(cnt_row[0]) if cnt_row else 0
             if cnt > max_entries:
@@ -1092,9 +1096,18 @@ class RetrievalCache:
                 key_col = "cache_key" if table == "search_cache" else "url_key"
                 self._conn.execute(
                     f"DELETE FROM {table} WHERE {key_col} IN "
-                    f"(SELECT {key_col} FROM {table} ORDER BY last_accessed ASC LIMIT ?)",
-                    (overflow,),
+                    f"(SELECT {key_col} FROM {table} WHERE expires_at <= ? ORDER BY last_accessed ASC LIMIT ?)",
+                    (now, overflow),
                 )
+                cnt_row = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                cnt = int(cnt_row[0]) if cnt_row else 0
+                if cnt > max_entries:
+                    overflow = cnt - max_entries
+                    self._conn.execute(
+                        f"DELETE FROM {table} WHERE {key_col} IN "
+                        f"(SELECT {key_col} FROM {table} ORDER BY last_accessed ASC LIMIT ?)",
+                        (overflow,),
+                    )
                 try:
                     self._conn.execute("PRAGMA incremental_vacuum(64)")
                 except sqlite3.Error as vac_exc:

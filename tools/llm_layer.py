@@ -28,9 +28,17 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
+from passage_chunker import SecurityScanner
 from query_pipeline import QueryProcessor
 from retrieval_models import RetrievalResponse, RetrievalResultItem, sanitize_error_text
-from searxng_client import SafeRedirectHandler, _is_link_local_or_metadata_host, dump_json_safe
+from searxng_client import (
+    SafeRedirectHandler,
+    _is_link_local_or_metadata_host,
+    _is_loopback_host,
+    _origin_tuple,
+    _safe_urlopen,
+    dump_json_safe,
+)
 from semantic_rerank import SemanticReranker, apply_mmr_diversity, get_shared_semantic_reranker
 from url_normalizer import normalize_url
 
@@ -199,7 +207,14 @@ class OptionalLLMLayer:
         headers = {"Content-Type": "application/json"}
         clean_api_key = (self.config.api_key or "").replace("\r", "").replace("\n", "").strip()
         if clean_api_key:
-            headers["Authorization"] = f"Bearer {clean_api_key}"
+            origin = _origin_tuple(url)
+            if origin is not None and origin[0] == "http" and not _is_loopback_host(origin[1]):
+                logger.warning(
+                    "Refusing to send SEARXNG_LLM_API_KEY over plaintext http:// to non-loopback host '%s'.",
+                    origin[1],
+                )
+            else:
+                headers["Authorization"] = f"Bearer {clean_api_key}"
 
         eff_timeout = self.config.timeout_sec
         if timeout is not None and not isinstance(timeout, bool):
@@ -224,7 +239,7 @@ class OptionalLLMLayer:
             method="POST",
         )
         try:
-            with self._opener.open(req, timeout=eff_timeout) as resp:
+            with _safe_urlopen(req, timeout=eff_timeout, allow_redirects=False) as resp:
                 data = json.loads(resp.read(2_000_000).decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
             with contextlib.closing(exc):
@@ -404,13 +419,14 @@ class OptionalLLMLayer:
         for r in results[:8]:
             if "possible_prompt_injection" in (r.security_flags or []):
                 continue
-            safe_results.append(r)
             src_entries: list[tuple[str, str]] = []
             src_sents: list[tuple[str, str, float]] = []
             r_score = _safe_score(r.score)
+            any_ev_flagged = False
             if r.evidence:
                 for ev in r.evidence:
                     if "possible_prompt_injection" in (ev.security_flags or []):
+                        any_ev_flagged = True
                         continue
                     src_entries.append((r.id, f"[{r.id}] ({r.title} - {r.url}): {ev.text}"))
                     for s_clean in self._split_sentences_cjk(ev.text, min_latin=25):
@@ -419,6 +435,9 @@ class OptionalLLMLayer:
                 src_entries.append((r.id, f"[{r.id}] ({r.title} - {r.url}): {r.snippet}"))
                 for s_clean in self._split_sentences_cjk(r.snippet, min_latin=20):
                     src_sents.append((r.id, s_clean, r_score))
+            if any_ev_flagged and not src_entries:
+                continue
+            safe_results.append(r)
             if src_entries:
                 evidence_by_source.append(src_entries)
             if src_sents:
@@ -506,15 +525,18 @@ class OptionalLLMLayer:
 
         # 2. Deterministic extractive cited synthesis fallback (zero LLM dependency)
         if not candidate_sentences:
-            if not safe_results:
-                return {"answer": "", "citations": [], "answer_mode": "none"}
-            first = safe_results[0]
-            fallback_txt = first.snippet or first.title
-            return {
-                "answer": f"{fallback_txt} [{first.id}]" if fallback_txt else "",
-                "citations": [first.id] if fallback_txt else [],
-                "answer_mode": "extractive",
-            }
+            for cand in safe_results:
+                fallback_txt = cand.snippet or cand.title
+                if not fallback_txt:
+                    continue
+                if SecurityScanner.scan_for_injection(f"{cand.title}\n{fallback_txt}"):
+                    continue
+                return {
+                    "answer": f"{fallback_txt} [{cand.id}]",
+                    "citations": [cand.id],
+                    "answer_mode": "extractive",
+                }
+            return {"answer": "", "citations": [], "answer_mode": "none"}
 
         sent_texts = [s[1] for s in candidate_sentences]
         if deadline is not None and time.monotonic() >= deadline:
@@ -620,7 +642,7 @@ class OptionalLLMLayer:
             try:
                 raw_timeout = float(timeout)
                 if math.isfinite(raw_timeout):
-                    eff_timeout = max(3.0, min(120.0, raw_timeout))
+                    eff_timeout = max(1.0, min(120.0, raw_timeout))
             except TypeError, ValueError, OverflowError:
                 eff_timeout = 25.0
         deadline = t0 + eff_timeout

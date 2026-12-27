@@ -878,14 +878,7 @@ def handle_exa_contents(
             hl_texts = [p.text for p in passages]
             item["highlights"] = hl_texts
             item["highlightScores"] = [round(p.score, 4) for p in passages]
-        sec_flags: list[str] = []
-        # Scan the entire body in overlapping windows so payloads past 20k chars are caught.
-        for off in range(0, len(body), 100_000):
-            for fl in SecurityScanner.scan_for_injection(body[off : off + 101_000]):
-                if fl not in sec_flags:
-                    sec_flags.append(fl)
-            if "possible_prompt_injection" in sec_flags:
-                break
+        sec_flags: list[str] = list(SecurityScanner.scan_for_injection(body))
         if hl_texts and "possible_prompt_injection" not in sec_flags:
             for fl in SecurityScanner.scan_for_injection("\n".join(hl_texts)):
                 if fl not in sec_flags:

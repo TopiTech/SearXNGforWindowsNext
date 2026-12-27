@@ -747,7 +747,7 @@ def patch_valkeydb(content, path):
         flags=re.MULTILINE,
     )
     content = re.sub(
-        r"^([ \t]+)\w+\s*=\s*pwd\.getpwuid\([^)]+\)(?![ \t]*(?:\r?\n[ \t]*return ))",
+        r"^([ \t]+)\w+\s*=\s*pwd\.getpwuid\((?:[^()]+|\([^()]*\))+\)(?![ \t]*(?:\r?\n[ \t]*return ))",
         r"\1_user_name, _user_uid = _windows_safe_current_user()",
         content,
         flags=re.MULTILINE,
@@ -846,8 +846,8 @@ def _find_balanced_delimiter(text: str, open_idx: int) -> int:
     return -1
 
 
-def _find_unquoted_hash(text: str) -> int:
-    """Return index of the first '#' outside single/double-quoted strings, or -1."""
+def _find_unquoted_hash(text: str, *, is_yaml: bool = False) -> int:
+    """Return index of the first '#' comment marker outside single/double-quoted strings, or -1."""
     in_quote: str | None = None
     i = 0
     n = len(text)
@@ -856,14 +856,14 @@ def _find_unquoted_hash(text: str) -> int:
         if in_quote is None:
             if ch in ("'", '"'):
                 in_quote = ch
-            elif ch == "#":
+            elif ch == "#" and (not is_yaml or i == 0 or text[i - 1].isspace()):
                 return i
         else:
-            if ch == "\\" and in_quote == '"':
+            if ch == "\\" and (in_quote == '"' or not is_yaml):
                 i += 2
                 continue
             if ch == in_quote:
-                if in_quote == "'" and i + 1 < n and text[i + 1] == "'":
+                if is_yaml and in_quote == "'" and i + 1 < n and text[i + 1] == "'":
                     i += 2
                     continue
                 in_quote = None
@@ -4062,13 +4062,13 @@ def patch_config_settings_yml_json_lite_format(content, path):
         fmt_indent, fmt_key, rest, nl = match.groups()
         prefix = fmt_indent + fmt_key
         nl = nl or "\n"
-        h_idx = _find_unquoted_hash(rest)
+        h_idx = _find_unquoted_hash(rest, is_yaml=True)
         rest_code = (rest[:h_idx] if h_idx != -1 else rest).rstrip()
         if re.search(r"\bjson_lite\b", rest_code):
             return "ALREADY_APPLIED"
         if rest_code.startswith("["):
             inline_raw = rest.rstrip()
-            h_pos = _find_unquoted_hash(inline_raw)
+            h_pos = _find_unquoted_hash(inline_raw, is_yaml=True)
             inline = inline_raw[:h_pos].rstrip() if h_pos != -1 else inline_raw
             if not inline.endswith("]"):
                 logger.warning("Malformed inline search.formats list in %s; cannot safely insert json_lite.", path)
@@ -4094,7 +4094,7 @@ def patch_config_settings_yml_json_lite_format(content, path):
             if cand_m and len(cand_m.group(1).expandtabs(8)) > fmt_col:
                 item_indent = cand_m.group(1)
                 c_rest = cand_m.group(2)
-                c_hash = _find_unquoted_hash(c_rest)
+                c_hash = _find_unquoted_hash(c_rest, is_yaml=True)
                 c_code = c_rest[:c_hash] if c_hash != -1 else c_rest
                 if re.search(r"\bjson_lite\b", c_code):
                     return "ALREADY_APPLIED"
@@ -6731,9 +6731,9 @@ def main() -> int:
     if not all_failures and not args.check:
         if disable_engines_failed:
             logger.warning("Skipping patch cache update because missing-engine check failed.")
-        else:
-            logger.info("All patches processed successfully.")
-            save_patch_cache()
+            return 1 if args.strict else 0
+        logger.info("All patches processed successfully.")
+        save_patch_cache()
         return 0
 
     if critical_failures:

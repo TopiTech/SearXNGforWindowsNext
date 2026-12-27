@@ -97,9 +97,9 @@ class TestTier2OversizedQueriesAndBuffers(unittest.TestCase):
         """Verify non-matching ReDoS input under 2000 chars terminates promptly on /api/retrieval."""
         pathological = "item と item " * 160 + "比較"
         self.assertLess(len(pathological), 2000)
-        start_t = time.time()
+        start_t = time.perf_counter()
         resp = self.client.get("/api/retrieval", params={"q": pathological, "mode": "fast", "count": 1}, timeout=10.0)
-        elapsed = time.time() - start_t
+        elapsed = time.perf_counter() - start_t
         self.assertLess(elapsed, 5.0, f"Query execution took {elapsed:.2f}s, potential ReDoS detected")
         self.assertIn(resp.status_code, (200, 400))
 
@@ -241,9 +241,9 @@ class TestTier2SSRFBoundaries(unittest.TestCase):
 
     def test_ssrf_unicode_dot_hosts(self) -> None:
         """Verify fullwidth, ideographic, and halfwidth Unicode dots are normalized and blocked."""
-        self._assert_blocked("http://127%E3%80%820%E3%80%820%E3%80%821/", "ideographic dot loopback")
-        self._assert_blocked("http://127%EF%BC%8E0%EF%BC%8E0%EF%BC%8E1/", "fullwidth dot loopback")
-        self._assert_blocked("http://127%EF%BD%A10%EF%BD%A10%EF%BD%A11/", "halfwidth dot loopback")
+        self._assert_blocked("http://127\u30020\u30020\u30021/", "ideographic dot loopback")
+        self._assert_blocked("http://127\uff0e0\uff0e0\uff0e1/", "fullwidth dot loopback")
+        self._assert_blocked("http://127\uff610\uff610\uff611/", "halfwidth dot loopback")
 
     def test_ssrf_invalid_ports(self) -> None:
         """Verify port 0 and out-of-range ports are blocked."""

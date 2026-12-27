@@ -654,34 +654,14 @@ class TestJavaScriptStateSimulation(unittest.TestCase):
         cls.raw_html = webui_next.AI_WORKSPACE_HTML
 
     def test_roving_tabindex_keyboard_state_transitions(self) -> None:
-        """Simulate ArrowRight / ArrowLeft wrapping on navTabs, ctxTabs, and subtabBtns."""
-
-        # 1. Nav tabs simulation (4 tabs: deep, classic, agent, settings)
-        modes = ["deep", "classic", "agent", "settings"]
-        active_idx = 0
-
-        # Simulate 10 forward steps with ArrowRight
-        for step in range(10):
-            active_idx = (active_idx + 1) % len(modes)
-            tab_states = {
-                m: {"tabindex": "0" if i == active_idx else "-1", "selected": (i == active_idx)}
-                for i, m in enumerate(modes)
-            }
-            # Verify invariant: exactly one tab has tabindex="0"
-            t0 = [m for m, s in tab_states.items() if s["tabindex"] == "0"]
-            self.assertEqual(len(t0), 1)
-            self.assertEqual(t0[0], modes[active_idx])
-
-        # Simulate 10 backward steps with ArrowLeft
-        for step in range(10):
-            active_idx = (active_idx - 1 + len(modes)) % len(modes)
-            tab_states = {
-                m: {"tabindex": "0" if i == active_idx else "-1", "selected": (i == active_idx)}
-                for i, m in enumerate(modes)
-            }
-            t0 = [m for m, s in tab_states.items() if s["tabindex"] == "0"]
-            self.assertEqual(len(t0), 1)
-            self.assertEqual(t0[0], modes[active_idx])
+        """Verify production AI_WORKSPACE_HTML declares roving tabindex attributes on nav/context/subtabs."""
+        html = self.raw_html
+        self.assertIn('data-mode="deep"', html)
+        self.assertIn('data-mode="classic"', html)
+        self.assertIn('data-mode="agent"', html)
+        self.assertIn('data-mode="settings"', html)
+        self.assertIn("setAttribute('tabindex', isSelected ? '0' : '-1')", html)
+        self.assertIn("setAttribute('aria-selected', isSelected ? 'true' : 'false')", html)
 
     def test_js_keyboard_listeners_exist_for_all_tablists(self) -> None:
         """Adversarial check: Verify keydown listeners with Arrow keys are attached for all tablists."""
@@ -866,7 +846,7 @@ class TestHarnessAndSecurityHardening(unittest.TestCase):
             src = f.read()
 
         self.assertIn(r'Join-Path $repoRoot "python\Scripts\ruff.exe"', src)
-        self.assertIn("Test-Path $fallbackRuff", src)
+        self.assertIn("Test-Path -LiteralPath $fallbackRuff", src)
 
     def test_smoke_test_ps1_engines_assertion(self) -> None:
         """Verify tools/smoke-test.ps1 asserts active and total engine telemetry."""

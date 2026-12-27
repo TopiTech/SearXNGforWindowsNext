@@ -65,7 +65,7 @@ jobs:
       - name: Install Python dependencies
         shell: pwsh
         run: |
-          .\tools\install-requirements.ps1 -Dev
+          .\tools\install-requirements.ps1 -Dev -NoUpgradeBootstrap
 
       - name: Run upstream sync
         id: sync
@@ -173,7 +173,7 @@ jobs:
         if: steps.sync.outcome == 'success' && steps.changes.outputs.has_changes == 'true'
         shell: pwsh
         run: |
-          .\tools\run-tests.ps1
+          .\tools\run-tests.ps1 -SkipInstall
 
       - name: Create or update PR
         if: (steps.sync.outcome == 'success') && (steps.changes.outputs.has_changes == 'true' || github.event.inputs.force_pr == 'true')

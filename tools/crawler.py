@@ -680,17 +680,17 @@ def crawl_site(
             source_id=f"crawl_{len(crawled_results) + 1:02d}",
             max_passages=eff_chunks_per_source,
         )
-        md_out = str(parsed_html.get("markdown") or body)[:eff_max_length]
+        md_full = str(parsed_html.get("markdown") or body)
+        md_out = md_full[:eff_max_length]
         body_out = body[:eff_max_length]
-        scan_targets = [body_out]
-        if md_out and md_out != body_out:
-            scan_targets.append(md_out)
         sec_flags_set: set[str] = set()
+        for p in passages:
+            sec_flags_set.update(p.security_flags)
+        scan_targets = [body]
+        if md_full and md_full != body:
+            scan_targets.append(md_full)
         for scan_target in scan_targets:
-            for off in range(0, max(1, len(scan_target)), 100_000):
-                sec_flags_set.update(SecurityScanner.scan_for_injection(scan_target[off : off + 150_000]))
-                if "possible_prompt_injection" in sec_flags_set:
-                    break
+            sec_flags_set.update(SecurityScanner.scan_for_injection(scan_target))
             if "possible_prompt_injection" in sec_flags_set:
                 break
         sec_flags = sorted(sec_flags_set)

@@ -70,6 +70,8 @@ class TestTier1SearchEndpoint(unittest.TestCase):
             item = payload["results"][0]
             for field in ("title", "url", "content", "source"):
                 self.assertIn(field, item, f"json_lite item missing field: {field}")
+        else:
+            self.skipTest("Upstream search returned 0 results for json_lite contract check")
 
     def test_search_category_filter(self) -> None:
         """Verify category filtering is accepted and processed without error."""
@@ -205,6 +207,22 @@ class TestTier1DeepSearchEndpoint(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         payload = resp.json()
         self.assertIn("results", payload)
+        results = payload.get("results", [])
+        if not results:
+            self.skipTest("Upstream search returned 0 results for domain filtering check")
+        import urllib.parse
+
+        for item in results:
+            dom = str(item.get("domain") or "").lower()
+            url = str(item.get("url") or "")
+            host = (urllib.parse.urlsplit(url).hostname or "").lower()
+            self.assertTrue(
+                dom == "python.org"
+                or dom.endswith(".python.org")
+                or host == "python.org"
+                or host.endswith(".python.org"),
+                f"Result escaped include_domains=python.org: {item}",
+            )
 
 
 class TestTier1RetrievalEndpoint(unittest.TestCase):
@@ -244,11 +262,12 @@ class TestTier1RetrievalEndpoint(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         payload = resp.json()
         results = payload.get("results", [])
-        if results:
-            item = results[0]
-            self.assertIn("title", item)
-            self.assertIn("url", item)
-            self.assertIn("score", item)
+        if not results:
+            self.skipTest("Upstream search returned 0 results for retrieval item contract check")
+        item = results[0]
+        self.assertIn("title", item)
+        self.assertIn("url", item)
+        self.assertIn("score", item)
 
     def test_retrieval_category_filter(self) -> None:
         """Verify category filtering works on /api/retrieval."""
@@ -293,8 +312,12 @@ class TestTier1JsonFormats(unittest.TestCase):
         self.assertEqual(resp_std.status_code, 200)
         self.assertEqual(resp_lite.status_code, 200)
 
+        std_data = resp_std.json()
         lite_data = resp_lite.json()
+        self.assertIn("results", std_data)
         self.assertIn("results", lite_data)
+        if not lite_data["results"]:
+            self.skipTest("Upstream search returned 0 results for json vs json_lite comparison")
         allowed_lite_keys = {
             "title",
             "url",
@@ -319,6 +342,9 @@ class TestTier1JsonFormats(unittest.TestCase):
                 self.assertIn(k, lite_item)
             self.assertEqual(set(lite_item.keys()) & forbidden_heavy_keys, set())
             self.assertTrue(set(lite_item.keys()).issubset(allowed_lite_keys))
+        if std_data["results"]:
+            for k in ("title", "url"):
+                self.assertIn(k, std_data["results"][0])
 
     def test_json_lite_empty_query_error_contract(self) -> None:
         """Verify format=json_lite returns 400 on empty query."""

@@ -3291,6 +3291,91 @@ class TestLayerBCFixes(unittest.TestCase):
             resolve_vertical_route(intent="research", query_text="Python asyncio internals").vertical, "research"
         )
 
+    def test_batch2_cache_url_and_client_regressions(self) -> None:
+        import sqlite3
+        import tempfile
+        import time
+
+        from retrieval_cache import RetrievalCache
+        from searxng_client import validate_host_and_origin
+        from url_normalizer import extract_domain, get_dedup_key, normalize_url
+
+        # 1) Unhashable non-string URLs return "" instead of TypeError
+        for bad_url in ({"u": "https://example.com"}, ["https://example.com"], None, 123):
+            bad_any: Any = bad_url
+            self.assertEqual(normalize_url(bad_any), "")
+            self.assertEqual(get_dedup_key(bad_any), "")
+            self.assertEqual(extract_domain(bad_any), "")
+
+        # 2) validate_host_and_origin strips :port from SEARXNG_BIND_ADDRESS
+        with patch.dict("os.environ", {"SEARXNG_BIND_ADDRESS": "192.168.1.50:8888", "SEARXNG_BASE_URL": ""}):
+            self.assertIsNone(validate_host_and_origin({"Host": "192.168.1.50:8888"}))
+            self.assertIsNone(validate_host_and_origin({"Host": "192.168.1.50"}))
+        with patch.dict("os.environ", {"SEARXNG_BIND_ADDRESS": "[2001:db8::1]:8888", "SEARXNG_BASE_URL": ""}):
+            self.assertIsNone(validate_host_and_origin({"Host": "[2001:db8::1]:8888"}))
+
+        # 3) RetrievalCache retains recently expired rows for stale/304, does not count stale as hit, and handles non-str URL
+        with tempfile.TemporaryDirectory() as td:
+            cache = RetrievalCache(db_path=os.path.join(td, "cache.db"), max_page_entries=10, max_search_entries=10)
+            try:
+                cache.put_page("https://example.com/stale", content="old", etag='"v1"', ttl_sec=0.01)
+                cache.put_search("k_stale", "q", {"results": [{"url": "https://example.com"}]}, ttl_sec=0.01)
+                time.sleep(0.05)
+                # Trigger writes below max_entries: recently expired rows must remain retained
+                cache.put_page("https://example.com/fresh", content="new", ttl_sec=60.0)
+                cache.put_search("k_fresh", "q2", {"results": [{"url": "https://example.org"}]}, ttl_sec=60.0)
+                stale_page = cache.get_page("https://example.com/stale", allow_stale=True)
+                self.assertIsNotNone(stale_page)
+                assert stale_page is not None
+                self.assertTrue(stale_page.is_stale)
+                self.assertEqual(stale_page.etag, '"v1"')
+                stale_search = cache.get_search("k_stale", allow_stale=True)
+                self.assertIsNotNone(stale_search)
+                assert stale_search is not None
+                self.assertTrue(stale_search.get("_stale"))
+                stats = cache.stats()
+                self.assertEqual(stats["page_hits"], 0)
+                self.assertEqual(stats["search_hits"], 0)
+
+                # Non-string URLs do not raise AttributeError
+                non_str: Any = None
+                self.assertIsNone(cache.get_page(non_str))
+                cache.put_page(non_str, content="x")
+                cache.refresh_page_ttl(non_str)
+
+                # Corrupt timestamp delete failure triggers rollback
+                assert cache._conn is not None
+                cache._conn.execute(
+                    "INSERT INTO search_cache (cache_key, query, payload_json, created_at, expires_at, last_accessed) "
+                    "VALUES ('bad_ts', 'q', '{}', 'NaN', 'NaN', 0)"
+                )
+                cache._conn.commit()
+                orig_conn = cache._conn
+
+                class _FailDelConn:
+                    def __init__(self, real: sqlite3.Connection) -> None:
+                        self._real = real
+                        self.rolled_back = False
+
+                    def execute(self, sql: str, params: Any = ()) -> Any:
+                        if sql.startswith("DELETE FROM search_cache"):
+                            raise sqlite3.OperationalError("locked")
+                        return self._real.execute(sql, params)
+
+                    def commit(self) -> None:
+                        self._real.commit()
+
+                    def rollback(self) -> None:
+                        self.rolled_back = True
+                        self._real.rollback()
+
+                wrapper = _FailDelConn(orig_conn)
+                with patch.object(cache, "_conn", wrapper):
+                    self.assertIsNone(cache.get_search("bad_ts"))
+                    self.assertTrue(wrapper.rolled_back)
+            finally:
+                cache.close()
+
 
 if __name__ == "__main__":
     unittest.main()

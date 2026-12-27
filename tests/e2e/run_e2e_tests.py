@@ -113,6 +113,7 @@ def run_e2e_tests(
         total_expected_failures = 0
         total_unexpected = 0
         any_all_skipped_tier = False
+        any_empty_tier = False
         tier_results: list[dict[str, Any]] = []
 
         for tier_num, suite in tier_suites.items():
@@ -144,6 +145,9 @@ def run_e2e_tests(
             failed_count = len(result.failures)
             error_count = len(result.errors)
             all_skipped_tier = result.testsRun > 0 and skipped_count == result.testsRun
+            if result.testsRun == 0:
+                any_empty_tier = True
+                print(f"[WARN] {tier_title}: discovered 0 tests.", file=sys.stderr)
             if all_skipped_tier:
                 any_all_skipped_tier = True
                 print(f"[WARN] {tier_title}: all {result.testsRun} test(s) were skipped.", file=sys.stderr)
@@ -195,6 +199,7 @@ def run_e2e_tests(
         total_elapsed = time.time() - start_time
         all_passed = (
             total_tests > 0
+            and not any_empty_tier
             and not any_all_skipped_tier
             and total_skipped < total_tests
             and total_failed == 0

@@ -36,9 +36,15 @@ import time
 from typing import Any
 from unittest import mock
 
-if hasattr(sys.stdout, "reconfigure") and getattr(sys.stdout, "encoding", "").lower() != "utf-8":
+if hasattr(sys.stdout, "reconfigure") and (getattr(sys.stdout, "encoding", None) or "").lower() not in (
+    "utf-8",
+    "utf8",
+):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if hasattr(sys.stderr, "reconfigure") and getattr(sys.stderr, "encoding", "").lower() != "utf-8":
+if hasattr(sys.stderr, "reconfigure") and (getattr(sys.stderr, "encoding", None) or "").lower() not in (
+    "utf-8",
+    "utf8",
+):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # Ensure tools directory is in sys.path
@@ -330,6 +336,7 @@ def run_m2_adversarial_stress():
                 with (
                     mock.patch.object(apply_patches, "REPO_ROOT", tmp_repo),
                     mock.patch.object(apply_patches, "CACHE_FILE", os.path.join(tmp_repo, ".patch_cache.json")),
+                    mock.patch.object(apply_patches, "PATCH_SPECS", []),
                     mock.patch.object(apply_patches, "_atomic_write", side_effect=_guarded_atomic_write),
                     mock.patch("sys.stderr", err_stream),
                     mock.patch("sys.argv", ["apply-patches.py", "--check", "--report", r_payload]),

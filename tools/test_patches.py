@@ -3699,6 +3699,7 @@ class TestPatchHardeningM2(unittest.TestCase):
         with (
             mock.patch("sys.platform", "win32"),
             mock.patch.dict(os.environ, {"USERNAME": "win_user", "USERDOMAIN": "TESTDOM"}, clear=True),
+            mock.patch.object(ensure_secret_key, "_resolve_windows_user_identity", return_value=("", "")),
             mock.patch("subprocess.run") as mock_run,
         ):
             mock_run.side_effect = [
@@ -3744,6 +3745,7 @@ class TestPatchHardeningM2(unittest.TestCase):
         with (
             mock.patch("sys.platform", "win32"),
             mock.patch.dict(os.environ, {"USER": "fallback_user"}, clear=True),
+            mock.patch.object(ensure_secret_key, "_resolve_windows_user_identity", return_value=("", "")),
             mock.patch("subprocess.run") as mock_run,
         ):
             mock_run.side_effect = [
@@ -6491,6 +6493,112 @@ class TestSearchQualityAndAntiBotHardening(unittest.TestCase):
         self.assertNotIn("min(e.suspended_time, _jit)", upgraded)
         self.assertIn("max(e.suspended_time, retry_after)", upgraded)
         self.assertIn("max(e.suspended_time, _jit)", upgraded)
+
+    def test_ensure_secret_key_sid_and_microsoft_account_allowed(self) -> None:
+        dummy_path = r"C:\fake\config\secret.key"
+        sid = "S-1-5-21-1000-2000-3000-1001"
+        ms_account = r"MicrosoftAccount\user@example.com"
+        query_out = f"{dummy_path} {ms_account}:(R,W,D)\nBUILTIN\\Users:(R)\n"
+        with (
+            mock.patch("sys.platform", "win32"),
+            mock.patch.dict(os.environ, {"USERNAME": "user", "USERDOMAIN": "DESKTOP"}, clear=True),
+            mock.patch("subprocess.run") as mock_run,
+        ):
+            mock_run.side_effect = [
+                types.SimpleNamespace(returncode=0, stdout=f'"{ms_account}","{sid}"\n', stderr=""),
+                types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+                types.SimpleNamespace(returncode=0, stdout=query_out, stderr=""),
+                types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+            ]
+            self.assertTrue(ensure_secret_key.set_file_permissions(dummy_path))
+            self.assertEqual(mock_run.call_args_list[1].args[0][-1], f"*{sid}:(R,W,D)")
+            self.assertEqual(
+                mock_run.call_args_list[3].args[0],
+                ["icacls", dummy_path, "/l", "/remove", "BUILTIN\\Users"],
+            )
+
+    def test_ensure_secret_key_post_write_verification_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            key_path = os.path.join(td, "secret.key")
+            with (
+                mock.patch.object(ensure_secret_key, "SECRET_KEY_PATH", key_path),
+                mock.patch.object(ensure_secret_key, "_ensure_settings_file"),
+                mock.patch.object(ensure_secret_key, "_write_key", return_value=True),
+                mock.patch.object(ensure_secret_key, "_read_key", side_effect=[None, "invalid"]),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+            ):
+                self.assertEqual(ensure_secret_key.main(), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("missing or invalid after write", err.getvalue())
+
+    def test_disable_missing_engines_uses_aligned_sibling_lockfile(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "disable_missing_engines_lock_test",
+            os.path.join(os.path.dirname(__file__), "disable-missing-engines.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "settings.yml")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("engines: []\n")
+            with mod._file_lock(target):
+                expected_lock = f"{os.path.realpath(os.path.abspath(target))}.lock"
+                self.assertTrue(os.path.exists(expected_lock))
+
+    def test_patch_valkeydb_nested_parens_custom_var(self) -> None:
+        src = (
+            "import pwd\n"
+            "import os\n"
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def connect():\n"
+            "    try:\n"
+            "        pass\n"
+            "    except Exception:\n"
+            '        pw = pwd.getpwuid(os.getuid())\n        logger.exception("[%s (%s)] can\'t connect valkey DB ...", pw.pw_name, pw.pw_uid)\n'
+        )
+        out = apply_patches.patch_valkeydb(src, "valkeydb.py")
+        self.assertNotEqual(out, "ALREADY_APPLIED")
+        self.assertIn("_user_name, _user_uid = _windows_safe_current_user()", out)
+        self.assertNotIn("_windows_safe_current_user())", out)
+        import ast
+
+        ast.parse(out)
+
+    def test_find_unquoted_hash_python_and_yaml_modes(self) -> None:
+        self.assertEqual(apply_patches._find_unquoted_hash("'it\\'s ok' # comment"), 11)
+        self.assertEqual(apply_patches._find_unquoted_hash("value#notcomment", is_yaml=True), -1)
+        self.assertEqual(apply_patches._find_unquoted_hash("value # comment", is_yaml=True), 6)
+        self.assertEqual(apply_patches._find_unquoted_hash("'it''s # ok' # comment", is_yaml=True), 13)
+
+    def test_apply_patches_exits_nonzero_when_disable_missing_engines_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            engines_dir = os.path.join(td, "searx", "engines")
+            os.makedirs(engines_dir, exist_ok=True)
+            cfg_dir = os.path.join(td, "config")
+            os.makedirs(cfg_dir, exist_ok=True)
+            with open(os.path.join(cfg_dir, "settings.yml"), "w", encoding="utf-8") as fh:
+                fh.write("engines: []\n")
+            fake_loader = mock.Mock()
+            fake_loader.exec_module.side_effect = RuntimeError("boom")
+            fake_spec = types.SimpleNamespace(loader=fake_loader)
+            with (
+                mock.patch.object(apply_patches, "SITE_PACKAGES", td),
+                mock.patch.object(apply_patches, "REPO_ROOT", td),
+                mock.patch.object(apply_patches, "run_all_patches", return_value=[]),
+                mock.patch.object(apply_patches, "save_patch_cache"),
+                mock.patch("importlib.util.spec_from_file_location", return_value=fake_spec),
+                mock.patch("importlib.util.module_from_spec", return_value=types.SimpleNamespace()),
+            ):
+                with mock.patch("sys.argv", ["apply-patches.py"]):
+                    self.assertEqual(apply_patches.main(), 0)
+                with mock.patch("sys.argv", ["apply-patches.py", "--strict"]):
+                    self.assertEqual(apply_patches.main(), 1)
 
 
 if __name__ == "__main__":

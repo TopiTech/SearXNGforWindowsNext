@@ -124,6 +124,10 @@ header.topbar {
   top: 0;
   z-index: 50;
 }
+header.topbar nav {
+  min-width: 0;
+  max-width: 100%;
+}
 .brand-group {
   display: flex;
   align-items: center;
@@ -1647,6 +1651,9 @@ body.has-unsaved .toast-notice {
   .kbd-hint { display: none; }
   .search-input { padding-right: 0.95rem; }
   .preset-chips { margin-left: 0; width: 100%; }
+  header.topbar nav {
+    width: 100%;
+  }
   .nav-tabs {
     width: 100%;
     overflow-x: auto;

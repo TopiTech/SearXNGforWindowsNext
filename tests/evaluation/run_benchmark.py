@@ -56,7 +56,7 @@ class QueryBenchmarkResult:
     recall_at_10: float
     mrr: float
     ndcg_at_10: float
-    dedup_rate: float
+    dedup_rate: float | None
     official_source_present: bool
     evidence_rate: float
     extract_success_rate: float
@@ -227,16 +227,33 @@ def _compute_groundedness_metrics(
         )
         raw_j = llm_judge._chat_completion([{"role": "user", "content": judge_prompt}], max_tokens=100, temperature=0.0)
         if raw_j:
-            m = re.search(r"\{.*\}", raw_j, re.DOTALL)
-            if m:
-                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError):
-                    jd = json.loads(m.group(0))
-                    if isinstance(jd.get("answerability"), (int, float)):
-                        answerability = 0.5 * answerability + 0.5 * max(0.0, min(1.0, float(jd["answerability"])))
-                    if isinstance(jd.get("passage_precision"), (int, float)):
-                        passage_precision = 0.5 * passage_precision + 0.5 * max(
-                            0.0, min(1.0, float(jd["passage_precision"]))
-                        )
+            decoder = json.JSONDecoder()
+            jd: dict[str, Any] | None = None
+            idx_brace = raw_j.find("{")
+            while idx_brace != -1:
+                try:
+                    cand, _ = decoder.raw_decode(raw_j, idx_brace)
+                    if isinstance(cand, dict) and ("answerability" in cand or "passage_precision" in cand):
+                        jd = cand
+                        break
+                except json.JSONDecodeError, ValueError, TypeError:
+                    pass
+                idx_brace = raw_j.find("{", idx_brace + 1)
+            if jd is not None:
+                raw_ans_j = jd.get("answerability")
+                if (
+                    isinstance(raw_ans_j, (int, float))
+                    and not isinstance(raw_ans_j, bool)
+                    and math.isfinite(float(raw_ans_j))
+                ):
+                    answerability = 0.5 * answerability + 0.5 * max(0.0, min(1.0, float(raw_ans_j)))
+                raw_pp_j = jd.get("passage_precision")
+                if (
+                    isinstance(raw_pp_j, (int, float))
+                    and not isinstance(raw_pp_j, bool)
+                    and math.isfinite(float(raw_pp_j))
+                ):
+                    passage_precision = 0.5 * passage_precision + 0.5 * max(0.0, min(1.0, float(raw_pp_j)))
 
     serialized_len = max(1, len(json.dumps(resp.to_dict(), ensure_ascii=False)))
     if useful_chars == 0:
@@ -378,7 +395,8 @@ class OfflineRetrievalEvaluator:
 
             # True Precision@5 always uses fixed denominator 5.0
             p_at_5 = sum(1.0 for s in relevance_list[:5] if s > 0) / 5.0
-            recall_at_10 = min(1.0, len(matched_rel_domains) / max(len(rel_domains), 1))
+            target_domains = rel_domains | off_domains
+            recall_at_10 = min(1.0, len(matched_rel_domains) / max(len(target_domains), 1))
             mrr = 1.0 / mrr_rank if mrr_rank > 0 else 0.0
             ndcg_10 = calculate_ndcg(relevance_list, 10, ideal_scores=fixture_ideal_scores or None)
 
@@ -396,9 +414,12 @@ class OfflineRetrievalEvaluator:
                     returned_counts[u_norm] = returned_counts.get(u_norm, 0) + 1
             eligible_dups = sum(max(0, raw_counts.get(u, 0) - 1) for u in returned_counts)
             remaining_dups = sum(max(0, c - 1) for c in returned_counts.values())
-            dedup_rate = (
-                max(0.0, min(1.0, (eligible_dups - remaining_dups) / eligible_dups)) if eligible_dups > 0 else 0.0
-            )
+            if eligible_dups > 0:
+                dedup_rate: float | None = max(0.0, min(1.0, (eligible_dups - remaining_dups) / eligible_dups))
+            elif remaining_dups > 0:
+                dedup_rate = 0.0
+            else:
+                dedup_rate = None
 
             has_evidence_count = sum(1.0 for r in resp.results if len(r.evidence) > 0)
             evidence_rate = has_evidence_count / max(len(resp.results), 1)
@@ -829,6 +850,8 @@ def main() -> int:
             ignored_flags.append("--baseline")
         if args.eval_mcp_routing or args.min_mcp_accuracy is not None:
             ignored_flags.append("--eval-mcp-routing/--min-mcp-accuracy")
+        if args.mode not in ("all", "balanced"):
+            ignored_flags.append(f"--mode={args.mode}")
         if ignored_flags:
             print(
                 f"WARNING: --tune-weights ignores {', '.join(ignored_flags)}.",
@@ -843,7 +866,7 @@ def main() -> int:
         ]
         tuning_out = []
         for cw in candidates:
-            res = evaluator.run_evaluation(queries, mode="balanced", score_weights=cw)
+            res = evaluator.run_evaluation(queries, mode="balanced", score_weights=cw, llm_judge=llm_judge)
             nd = sum(r.ndcg_at_10 for r in res) / len(res)
             p5 = sum(r.precision_at_5 for r in res) / len(res)
             ans = sum(r.answerability for r in res) / len(res)
@@ -895,7 +918,8 @@ def main() -> int:
         r10 = sum(r.recall_at_10 for r in run_results) / len(run_results)
         mrr_avg = sum(r.mrr for r in run_results) / len(run_results)
         ndcg_avg = sum(r.ndcg_at_10 for r in run_results) / len(run_results)
-        dedup_avg = sum(r.dedup_rate for r in run_results) / len(run_results)
+        dedup_samples = [r.dedup_rate for r in run_results if r.dedup_rate is not None]
+        dedup_avg = (sum(dedup_samples) / len(dedup_samples)) if dedup_samples else 0.0
         official_rate = sum(1.0 for r in run_results if r.official_source_present) / len(run_results)
         evidence_rate = sum(r.evidence_rate for r in run_results) / len(run_results)
         extract_success = sum(r.extract_success_rate for r in run_results) / len(run_results)
@@ -1003,6 +1027,12 @@ def main() -> int:
 
     # CI Regression Gates
     exit_code = 0
+    if "live_comparison" in summary_data and summary_data["live_comparison"].get("errors"):
+        print(
+            f"LIVE COMPARE FAILURE: {len(summary_data['live_comparison']['errors'])} error(s) occurred.",
+            file=sys.stderr,
+        )
+        exit_code = 1
     for m in modes_to_test:
         d = summary_data[m]
         if args.min_ndcg > 0 and d["ndcg_at_10"] < args.min_ndcg:

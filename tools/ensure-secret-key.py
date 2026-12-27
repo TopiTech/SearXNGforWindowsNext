@@ -36,6 +36,8 @@ never used at runtime.
 from __future__ import annotations
 
 import contextlib
+import csv
+import io
 import os
 import re
 import secrets
@@ -45,7 +47,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 
 if sys.platform == "win32":
     import msvcrt
@@ -217,10 +219,11 @@ def _is_allowed_principal(found_principal: str, allowed_principal: str) -> bool:
     return False
 
 
-def _extract_other_icacls_principals(stdout: str, path: str, allowed_principal: str) -> list[str]:
+def _extract_other_icacls_principals(stdout: str, path: str, allowed_principal: str | Iterable[str]) -> list[str]:
     """Parse ``icacls <path> /l`` output and return non-allowed ACE principals."""
     path = os.path.normpath(path)
     path_cf = path.casefold()
+    allowed_list = [allowed_principal] if isinstance(allowed_principal, str) else list(allowed_principal)
     others: list[str] = []
     seen: set[str] = set()
     for raw_line in stdout.splitlines():
@@ -236,13 +239,40 @@ def _extract_other_icacls_principals(stdout: str, path: str, allowed_principal: 
         ace_principal = candidate.split(":(", 1)[0].strip()
         if not ace_principal:
             continue
-        if _is_allowed_principal(ace_principal, allowed_principal):
+        if any(_is_allowed_principal(ace_principal, allowed) for allowed in allowed_list if allowed):
             continue
         key = ace_principal.casefold()
         if key not in seen:
             seen.add(key)
             others.append(ace_principal)
     return others
+
+
+def _resolve_windows_user_identity() -> tuple[str, str]:
+    """Return ``(account_name, sid)`` from ``whoami /user`` or ``("", "")`` on failure."""
+    try:
+        proc = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+    except subprocess.SubprocessError, OSError:
+        return "", ""
+    if not (isinstance(proc.returncode, int) and proc.returncode == 0):
+        return "", ""
+    raw_out = getattr(proc, "stdout", "")
+    if not isinstance(raw_out, str) or not raw_out.strip():
+        return "", ""
+    for row in csv.reader(io.StringIO(raw_out)):
+        if len(row) >= 2:
+            account = row[0].strip()
+            sid = row[1].strip()
+            if sid.startswith("S-1-"):
+                return account, sid
+    return "", ""
 
 
 def _resolve_windows_principal() -> str:
@@ -284,13 +314,19 @@ def set_file_permissions(path: str) -> bool:
 
     if sys.platform == "win32":
         path = os.path.normpath(path)
-        principal = _resolve_windows_principal()
-        if not principal:
+        whoami_account, sid = _resolve_windows_user_identity()
+        env_principal = _resolve_windows_principal()
+        allowed_principals = [p for p in (whoami_account, env_principal) if p]
+        if not sid and not allowed_principals:
             print(f"[ERROR] Could not determine current user for icacls on {path}", file=sys.stderr)
             return False
+        grant_target = f"*{sid}" if sid else env_principal
+        query_allowed = list(allowed_principals)
+        if sid:
+            query_allowed.append(f"*{sid}")
         try:
             result = subprocess.run(
-                ["icacls", path, "/l", "/inheritance:r", "/grant:r", f"{principal}:(R,W,D)"],
+                ["icacls", path, "/l", "/inheritance:r", "/grant:r", f"{grant_target}:(R,W,D)"],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -321,7 +357,7 @@ def set_file_permissions(path: str) -> bool:
 
             query_stdout = getattr(query, "stdout", "")
             if isinstance(query_stdout, str) and query_stdout:
-                other_principals = _extract_other_icacls_principals(query_stdout, path, principal)
+                other_principals = _extract_other_icacls_principals(query_stdout, path, query_allowed)
                 if other_principals:
                     remove_cmd = ["icacls", path, "/l"]
                     for other in other_principals:
@@ -476,7 +512,7 @@ def _write_key(path: str, key: str, *, _lock_held: bool = False) -> bool:
     try:
         if _lock_held:
             return _write_key_unlocked(path, key)
-        with _file_lock(f"{os.path.abspath(path)}.lock"):
+        with _file_lock(f"{os.path.realpath(os.path.abspath(path))}.lock"):
             return _write_key_unlocked(path, key)
     except OSError as exc:
         print(f"[ERROR] Could not write {path}: {exc}", file=sys.stderr)
@@ -496,7 +532,7 @@ def _ensure_settings_file() -> bool:
     target_dir = os.path.dirname(os.path.abspath(SETTINGS_PATH))
     try:
         os.makedirs(target_dir, exist_ok=True)
-        with _file_lock(f"{os.path.abspath(SETTINGS_PATH)}.lock"):
+        with _file_lock(f"{os.path.realpath(os.path.abspath(SETTINGS_PATH))}.lock"):
             exists, size = _inspect_existing_file_size(SETTINGS_PATH)
             if exists:
                 if size is None:
@@ -643,6 +679,12 @@ def main() -> int:
                 if persisted and _SAFE_KEY_RE.fullmatch(persisted):
                     adopted = persisted != generated_key
                     key = persisted
+                else:
+                    print(
+                        f"[ERROR] Persisted secret_key in {SECRET_KEY_PATH} is missing or invalid after write.",
+                        file=sys.stderr,
+                    )
+                    return 1
                 if adopted:
                     if not set_file_permissions(SECRET_KEY_PATH):
                         print(

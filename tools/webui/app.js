@@ -720,8 +720,8 @@
               div.id = 'suggest-opt-' + idx;
               div.setAttribute('aria-selected', 'false');
               div.innerHTML = icon('search') + '<span>' + escapeHtml(item) + '</span>';
-              div.addEventListener('mousedown', function (e) {
-                if (e.button !== 0) return;
+              div.addEventListener('pointerdown', function (e) {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
                 e.preventDefault();
                 document.getElementById('q').value = item;
                 closeSuggest();
@@ -763,7 +763,8 @@
         if (e && e.isComposing) return;
         scheduleSuggestFetch(val);
       });
-      document.getElementById('q').addEventListener('blur', function () {
+      document.getElementById('q').addEventListener('focusout', function (e) {
+        if (e && e.relatedTarget && suggestBox && suggestBox.contains(e.relatedTarget)) return;
         closeSuggest();
       });
 
@@ -795,12 +796,6 @@
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
           applySuggestIndex(activeSuggestIndex <= 0 ? (items.length - 1) : (activeSuggestIndex - 1));
-        } else if (e.key === 'Home') {
-          e.preventDefault();
-          applySuggestIndex(0);
-        } else if (e.key === 'End') {
-          e.preventDefault();
-          applySuggestIndex(items.length - 1);
         } else if (e.key === 'Enter') {
           if (activeSuggestIndex >= 0 && items[activeSuggestIndex]) {
             e.preventDefault();
@@ -1105,12 +1100,12 @@
 
         // 4. Tokenize links BEFORE bold/italic so URLs containing '*' cannot be corrupted
         var linkTokens = [];
-        fullHtml = fullHtml.replace(/\[((?:\\.|[^\]\\])+)\]\((https?:\/\/[^\s\)\"\'\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
+        fullHtml = fullHtml.replace(/\[((?:\\.|[^\]\\\n<>])+)\]\((https?:\/\/[^\s\)\"\'<>\u0001\u0002]+)\)/g, function (_, label, rawUrl) {
           var strippedRaw = rawUrl.split('&quot;')[0].split('&#39;')[0];
           var cleanUrl = safeHttpUrl(strippedRaw.replace(/&amp;/g, '&'));
           var displayLabel = label.replace(/\\([\\\[\]])/g, '$1')
-            .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-            .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+            .replace(/\*\*([^*\n<>]+)\*\*/g, '<strong>$1</strong>')
+            .replace(/\*([^*\n<>]+)\*/g, '<em>$1</em>');
           if (cleanUrl === '#') {
             return displayLabel;
           }
@@ -1339,13 +1334,16 @@
           top.appendChild(badges);
           card.appendChild(top);
 
+          var itemHref = safeHttpUrl(item.url);
           var titleEl = document.createElement('div');
           titleEl.className = 'card-title';
           var link = document.createElement('a');
-          link.href = safeHttpUrl(item.url);
-          link.target = '_blank';
-          link.rel = 'noopener noreferrer';
-          link.textContent = item.title || item.url;
+          link.href = itemHref;
+          if (itemHref !== '#') {
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+          }
+          link.textContent = item.title || item.url || '';
           titleEl.appendChild(link);
           card.appendChild(titleEl);
 
@@ -1364,7 +1362,11 @@
           scrapeBtn.innerHTML = icon('fileText') + '<span>本文抽出</span>';
           scrapeBtn.setAttribute('aria-expanded', 'false');
           scrapeBtn.setAttribute('aria-controls', drawerId);
+          if (itemHref === '#') {
+            scrapeBtn.disabled = true;
+          }
           scrapeBtn.addEventListener('click', function () {
+            if (itemHref === '#') return;
             var existing = card.querySelector('.inline-scrape-drawer');
             if (existing && existing.dataset.loading === '1') {
               return;
@@ -1387,7 +1389,7 @@
             scrapeBtn.setAttribute('aria-expanded', 'true');
             var inlineCtrl = new AbortController();
             activeInlineControllers.add(inlineCtrl);
-            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(item.url) + '&q=' + encodeURIComponent(query || ''), { signal: inlineCtrl.signal })
+            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(itemHref) + '&q=' + encodeURIComponent(query || ''), { signal: inlineCtrl.signal })
               .then(function (res) {
                 if (inlineCtrl.signal.aborted || !drawer.isConnected) return;
                 delete drawer.dataset.loading;
@@ -1419,7 +1421,15 @@
           copyItemBtn.setAttribute('data-action', 'copy-citation');
           copyItemBtn.innerHTML = icon('copy') + '<span>引用コピー</span>';
           copyItemBtn.addEventListener('click', function () {
-            var hText = (item.highlights && item.highlights.length) ? item.highlights.join('\n\n') : (item.content || '');
+            var hParts = [];
+            if (Array.isArray(item.highlights)) {
+              hParts = item.highlights.map(function (h) {
+                if (typeof h === 'string') return h;
+                if (h && typeof h === 'object') return String(h.text || h.quote || '');
+                return h != null ? String(h) : '';
+              }).filter(Boolean);
+            }
+            var hText = hParts.length ? hParts.join('\n\n') : String(item.content || '');
             var citeMd = '### [' + (idx + 1) + '] ' + formatMarkdownLink(item.title, item.url) + '\n> ' + hText.replace(/\n/g, '\n> ');
             copyWithFeedback(citeMd, copyItemBtn, 'コピー完了');
           });
@@ -1503,6 +1513,9 @@
 
       function runUnifiedSearch(query) {
         cancelPendingRequest();
+        var pendingTelBar = document.getElementById('telemetry-bar');
+        if (pendingTelBar) pendingTelBar.classList.remove('visible');
+        clearContextState();
         var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
@@ -1535,7 +1548,12 @@
         var curlModeArg = (depth === 'balanced')
           ? ' --data-urlencode "mode=balanced"'
           : ' --data-urlencode "depth=' + escapeShellDoubleQuoted(depth) + '"';
-        var nextCurlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '"' + curlModeArg + ' --data-urlencode "format=markdown"';
+        var nextCurlStr = 'curl -sG "' + origin + '/deep_search" --data-urlencode "q=' + escapeShellDoubleQuoted(query) + '"' +
+          curlModeArg +
+          ' --data-urlencode "max_results=' + escapeShellDoubleQuoted(count) + '"' +
+          ' --data-urlencode "max_tokens=' + escapeShellDoubleQuoted(String(maxTok)) + '"' +
+          (siteVal ? (' --data-urlencode "site=' + escapeShellDoubleQuoted(siteVal) + '"') : '') +
+          ' --data-urlencode "format=markdown"';
 
         fetchJson(url, { signal: signal })
           .then(function (res) {
@@ -1612,11 +1630,9 @@
         var pagBar = document.getElementById('classic-pagination-bar');
         if (!pagBar) return;
         pagBar.hidden = false;
-        var cCountEl = document.getElementById('classic-count');
-        var pageSize = cCountEl ? (parseInt(cCountEl.value, 10) || 10) : 10;
         var hasItems = Boolean(items && items.length > 0);
-        var hasMore = Boolean(items && items.length >= pageSize);
-        var isLastPage = !hasItems || !hasMore;
+        var hasMore = hasItems && page < 100;
+        var isLastPage = !hasMore;
 
         var indicator = document.getElementById('classic-page-indicator');
         if (indicator) {
@@ -1707,11 +1723,14 @@
             body.className = 'image-card-body';
 
             var a = document.createElement('a');
+            var imgItemHref = safeHttpUrl(item.url);
             a.className = 'image-card-title';
-            a.href = safeHttpUrl(item.url);
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
-            a.textContent = item.title || item.url;
+            a.href = imgItemHref;
+            if (imgItemHref !== '#') {
+              a.target = '_blank';
+              a.rel = 'noopener noreferrer';
+            }
+            a.textContent = item.title || item.url || '';
 
             var domRow = document.createElement('div');
             domRow.className = 'image-card-meta';
@@ -1725,15 +1744,18 @@
             domRow.appendChild(dom);
 
             if (item.img_src) {
-              var fullLink = document.createElement('a');
-              fullLink.className = 'image-full-link';
-              fullLink.href = safeHttpUrl(item.img_src);
-              fullLink.target = '_blank';
-              fullLink.rel = 'noopener noreferrer';
-              fullLink.title = '元画像を別タブで開く';
-              fullLink.setAttribute('aria-label', '元画像を別タブで開く');
-              fullLink.innerHTML = icon('externalLink');
-              domRow.appendChild(fullLink);
+              var fullImgHref = safeHttpUrl(item.img_src);
+              if (fullImgHref !== '#') {
+                var fullLink = document.createElement('a');
+                fullLink.className = 'image-full-link';
+                fullLink.href = fullImgHref;
+                fullLink.target = '_blank';
+                fullLink.rel = 'noopener noreferrer';
+                fullLink.title = '元画像を別タブで開く';
+                fullLink.setAttribute('aria-label', '元画像を別タブで開く');
+                fullLink.innerHTML = icon('externalLink');
+                domRow.appendChild(fullLink);
+              }
             }
 
             body.appendChild(a);
@@ -1758,11 +1780,14 @@
             card.className = 'video-card';
             card.dataset.index = String(idx);
 
+            var vItemHref = safeHttpUrl(item.url);
             var thumbWrap = document.createElement('a');
             thumbWrap.className = 'video-thumb-wrap';
-            thumbWrap.href = safeHttpUrl(item.url);
-            thumbWrap.target = '_blank';
-            thumbWrap.rel = 'noopener noreferrer';
+            thumbWrap.href = vItemHref;
+            if (vItemHref !== '#') {
+              thumbWrap.target = '_blank';
+              thumbWrap.rel = 'noopener noreferrer';
+            }
             thumbWrap.title = item.title || '';
 
             var videoThumb = item.thumbnail || item.thumbnail_src || item.img_src;
@@ -1855,10 +1880,12 @@
 
             var titleLink = document.createElement('a');
             titleLink.className = 'video-title-link';
-            titleLink.href = safeHttpUrl(item.url);
-            titleLink.target = '_blank';
-            titleLink.rel = 'noopener noreferrer';
-            titleLink.textContent = item.title || item.url;
+            titleLink.href = vItemHref;
+            if (vItemHref !== '#') {
+              titleLink.target = '_blank';
+              titleLink.rel = 'noopener noreferrer';
+            }
+            titleLink.textContent = item.title || item.url || '';
             contentDiv.appendChild(titleLink);
 
             if (item.content) {
@@ -1873,9 +1900,11 @@
 
             var watchBtn = document.createElement('a');
             watchBtn.className = 'btn btn-sm btn-primary';
-            watchBtn.href = safeHttpUrl(item.url);
-            watchBtn.target = '_blank';
-            watchBtn.rel = 'noopener noreferrer';
+            watchBtn.href = vItemHref;
+            if (vItemHref !== '#') {
+              watchBtn.target = '_blank';
+              watchBtn.rel = 'noopener noreferrer';
+            }
             watchBtn.setAttribute('aria-label', '動画を新しいタブで再生');
             watchBtn.innerHTML = icon('play') + '<span>動画を再生</span>';
             actRow.appendChild(watchBtn);
@@ -1941,12 +1970,15 @@
           metaRow.appendChild(badgeGroup);
           card.appendChild(metaRow);
 
+          var cItemHref = safeHttpUrl(item.url);
           var titleLink = document.createElement('a');
           titleLink.className = 'classic-title-link';
-          titleLink.href = safeHttpUrl(item.url);
-          titleLink.target = '_blank';
-          titleLink.rel = 'noopener noreferrer';
-          titleLink.textContent = item.title || item.url;
+          titleLink.href = cItemHref;
+          if (cItemHref !== '#') {
+            titleLink.target = '_blank';
+            titleLink.rel = 'noopener noreferrer';
+          }
+          titleLink.textContent = item.title || item.url || '';
           card.appendChild(titleLink);
 
           var snippetDiv = document.createElement('div');
@@ -1965,7 +1997,11 @@
           var drawerId = 'classic-scrape-drawer-' + idx;
           scrapeBtn.setAttribute('aria-expanded', 'false');
           scrapeBtn.setAttribute('aria-controls', drawerId);
+          if (cItemHref === '#') {
+            scrapeBtn.disabled = true;
+          }
           scrapeBtn.addEventListener('click', function () {
+            if (cItemHref === '#') return;
             var ex = card.querySelector('.inline-scrape-drawer');
             if (ex && ex.dataset.loading === '1') {
               return;
@@ -1988,7 +2024,7 @@
             scrapeBtn.setAttribute('aria-expanded', 'true');
             var cInlineCtrl = new AbortController();
             activeInlineControllers.add(cInlineCtrl);
-            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(item.url) + '&q=' + encodeURIComponent(query || ''), { signal: cInlineCtrl.signal })
+            fetchJson('/api/scrape_analyze?url=' + encodeURIComponent(cItemHref) + '&q=' + encodeURIComponent(query || ''), { signal: cInlineCtrl.signal })
               .then(function (res) {
                 if (cInlineCtrl.signal.aborted || !d.isConnected) return;
                 delete d.dataset.loading;
@@ -2166,8 +2202,8 @@
         var nextBtn = document.getElementById('classic-next-btn');
         if (nextBtn && nextBtn.disabled) return;
         var qVal = document.getElementById('q').value.trim();
-        if (qVal) {
-          runClassicSearch(qVal, state.classicPage + 1);
+        if (qVal && state.classicPage < 100) {
+          runClassicSearch(qVal, Math.min(100, state.classicPage + 1));
           window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
         }
       });
@@ -2198,6 +2234,9 @@
        * ------------------------------------------------------------- */
       function runScrapeMode(targetUrl) {
         cancelPendingRequest();
+        var pendingTelBar = document.getElementById('telemetry-bar');
+        if (pendingTelBar) pendingTelBar.classList.remove('visible');
+        clearContextState();
         var urlSyncReplace = suppressUrlSync;
         var reqId = activeRequestId;
         currentAbortController = new AbortController();
@@ -2214,7 +2253,9 @@
 
         var api = '/api/scrape_analyze?url=' + encodeURIComponent(targetUrl) + '&max_length=' + encodeURIComponent(maxLen);
         if (focusQ) api += '&q=' + encodeURIComponent(focusQ);
-        var nextScrapeCurl = 'curl -sG "' + window.location.origin + '/scrape" --data-urlencode "url=' + escapeShellDoubleQuoted(targetUrl) + '"';
+        var nextScrapeCurl = focusQ
+          ? ('curl -sG "' + window.location.origin + '/api/scrape_analyze" --data-urlencode "url=' + escapeShellDoubleQuoted(targetUrl) + '" --data-urlencode "max_length=' + escapeShellDoubleQuoted(maxLen) + '" --data-urlencode "q=' + escapeShellDoubleQuoted(focusQ) + '"')
+          : ('curl -sG "' + window.location.origin + '/scrape" --data-urlencode "url=' + escapeShellDoubleQuoted(targetUrl) + '" --data-urlencode "max_length=' + escapeShellDoubleQuoted(maxLen) + '"');
 
         fetchJson(api, { signal: signal })
           .then(function (res) {
@@ -2337,7 +2378,7 @@
           '#btn-enable-all-cat, #btn-disable-all-cat, #btn-reset-engines-def, ' +
           '#btn-save-settings-engines, #btn-save-unsaved, #btn-discard-unsaved, .engine-item-card button'
         ).forEach(function (el) {
-          el.disabled = engineMutationInFlight;
+          el.disabled = engineMutationInFlight || el.dataset.pinging === '1';
         });
       }
 
@@ -2514,7 +2555,8 @@
           testBtn.disabled = engineMutationInFlight;
           testBtn.textContent = 'テスト';
           testBtn.addEventListener('click', function () {
-            if (engineMutationInFlight) return;
+            if (engineMutationInFlight || testBtn.dataset.pinging === '1') return;
+            testBtn.dataset.pinging = '1';
             testBtn.disabled = true;
             testBtn.innerHTML = '<span class="ui-spinner"></span>';
             var t0 = performance.now();
@@ -2524,8 +2566,6 @@
               .then(function (res) {
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
                 var elapsed = Math.round(performance.now() - t0);
-                testBtn.disabled = engineMutationInFlight;
-                testBtn.textContent = 'テスト';
                 if (res.results && res.results.length) {
                   latPill.textContent = elapsed + ' ms';
                   latPill.className = 'pill pill-emerald';
@@ -2536,11 +2576,12 @@
               })
               .catch(function (err) {
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
-                testBtn.disabled = engineMutationInFlight;
-                testBtn.textContent = 'テスト';
                 showToast(engName + ': ' + (err && err.message ? err.message : '通信エラー'), true);
               })
               .finally(function () {
+                delete testBtn.dataset.pinging;
+                testBtn.disabled = engineMutationInFlight;
+                testBtn.textContent = 'テスト';
                 activePingControllers.delete(pingCtrl);
               });
           });
@@ -2591,7 +2632,18 @@
             }
             if (!safeGetStorage('sxng_pref_autocomplete', null) && res.autocomplete !== undefined && res.autocomplete !== null && document.getElementById('pref-autocomplete')) {
               var rawAc = String(res.autocomplete).trim().toLowerCase();
-              setSelectValue('pref-autocomplete', rawAc === '' ? 'off' : rawAc, 'duckduckgo');
+              var normAc = rawAc === '' ? 'off' : rawAc;
+              var acSel = document.getElementById('pref-autocomplete');
+              if (normAc !== 'off' && /^[a-z0-9_-]{1,32}$/.test(normAc)) {
+                var hasAcOpt = Array.prototype.some.call(acSel.options, function (opt) { return opt.value === normAc; });
+                if (!hasAcOpt) {
+                  var dynOpt = document.createElement('option');
+                  dynOpt.value = normAc;
+                  dynOpt.textContent = normAc;
+                  acSel.appendChild(dynOpt);
+                }
+              }
+              setSelectValue('pref-autocomplete', normAc, 'duckduckgo');
             }
 
             var totalStr = (typeof res.total_engines === 'number' && isFinite(res.total_engines)) ? String(res.total_engines) : '--';
@@ -2938,7 +2990,7 @@
             var defAc = (res && res.autocomplete !== undefined && res.autocomplete !== null) ? String(res.autocomplete).trim().toLowerCase() : 'duckduckgo';
             if (defAc === '') defAc = 'off';
             if (document.getElementById('pref-default-mode')) document.getElementById('pref-default-mode').value = 'deep';
-            if (document.getElementById('pref-safesearch')) document.getElementById('pref-safesearch').value = defSs;
+            if (document.getElementById('pref-safesearch')) setSelectValue('pref-safesearch', defSs, '1');
             applySearchPreferenceControls('10', '3000');
             if (document.getElementById('pref-autocomplete')) {
               setSelectValue('pref-autocomplete', defAc, 'duckduckgo');
@@ -3267,7 +3319,7 @@
         if (state.mode === 'deep' || state.mode === 'classic') {
           suppressUrlSync = true;
           try {
-            if (state.mode === 'classic' && initPage > 1) {
+            if (!isUrlText(initQ.trim()) && state.mode === 'classic' && initPage > 1) {
               runClassicSearch(initQ.trim(), initPage);
             } else {
               executeCurrentAction();

@@ -20,9 +20,15 @@ import threading
 import time
 from typing import Any
 
-if hasattr(sys.stdout, "reconfigure") and getattr(sys.stdout, "encoding", "").lower() != "utf-8":
+if hasattr(sys.stdout, "reconfigure") and (getattr(sys.stdout, "encoding", None) or "").lower() not in (
+    "utf-8",
+    "utf8",
+):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if hasattr(sys.stderr, "reconfigure") and getattr(sys.stderr, "encoding", "").lower() != "utf-8":
+if hasattr(sys.stderr, "reconfigure") and (getattr(sys.stderr, "encoding", None) or "").lower() not in (
+    "utf-8",
+    "utf8",
+):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # Ensure tools directory is in sys.path

@@ -76,11 +76,15 @@ if not defined SEARXNG_GC_FREEZE set "SEARXNG_GC_FREEZE=1"
 echo.
 echo [INFO] Starting SearXNG for Windows...
 echo [INFO] Server: Granian (High Performance WSGI)
-echo [INFO] Settings: %SEARXNG_SETTINGS_PATH%
-echo [INFO] Web server: http://%SEARXNG_BIND_ADDRESS%:%SEARXNG_PORT%
-echo [INFO] Blocking threads: %SEARXNG_BLOCKING_THREADS%
+setlocal EnableDelayedExpansion
+echo [INFO] Settings: !SEARXNG_SETTINGS_PATH!
+echo [INFO] Web server: http://!SEARXNG_BIND_ADDRESS!:!SEARXNG_PORT!
+echo [INFO] Blocking threads: !SEARXNG_BLOCKING_THREADS!
+endlocal
 echo.
 
 ".\python\python.exe" -m granian --interface wsgi searx.webapp:application --host "%SEARXNG_BIND_ADDRESS%" --port "%SEARXNG_PORT%" --workers 1 --runtime-threads 1 --blocking-threads "%SEARXNG_BLOCKING_THREADS%" --backpressure 16 --no-ws
+set "SERVER_EXIT=%ERRORLEVEL%"
 
 pause
+exit /b %SERVER_EXIT%

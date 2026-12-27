@@ -80,10 +80,14 @@ class TestSecretKeyAdversarial(unittest.TestCase):
             self.assertIn(username, output)
             self.assertIn("(R,W,D)", output)
 
-            # Ensure inheritance is stripped: '(I)' indicates inherited permission
-            lines = [l for l in output.splitlines() if test_file in l or username in l]
-            for line in lines:
+            # Ensure inheritance is stripped on ALL ACE lines and no broad principals remain.
+            ace_lines = [line.strip() for line in output.splitlines() if ":(" in line]
+            self.assertTrue(ace_lines, f"No ACE lines parsed from icacls output:\n{output}")
+            for line in ace_lines:
                 self.assertNotIn("(I)", line, f"Found inherited permission in icacls output: {line}")
+                low = line.lower()
+                self.assertNotIn("everyone:(", low, f"Unexpected Everyone ACE in icacls output: {line}")
+                self.assertNotIn("builtin\\users:(", low, f"Unexpected BUILTIN\\Users ACE in icacls output: {line}")
 
     def test_acl_missing_username_fallback(self):
         """Verify behavior when USERNAME/USER/LOGNAME are unset: fails closed without crashing."""
@@ -101,6 +105,7 @@ class TestSecretKeyAdversarial(unittest.TestCase):
         with (
             patch.dict(os.environ, preserved_env, clear=True),
             patch("getpass.getuser", return_value=""),
+            patch.object(self.esk, "_resolve_windows_user_identity", return_value=("", "")),
         ):
             try:
                 ok = self.esk.set_file_permissions(test_file)
@@ -176,7 +181,6 @@ class TestSecretKeyAdversarial(unittest.TestCase):
         outputs = [r[1] for r in results]
         stderrs = [r[2] for r in results]
 
-        print(f"\n[DEBUG] Multiprocess results: exit codes={exit_codes}")
         for i, code in enumerate(exit_codes):
             self.assertEqual(
                 code, 0, f"Process {i} failed with return code {code}. stdout: {outputs[i]}, stderr: {stderrs[i]}"
@@ -254,7 +258,6 @@ class TestSecretKeyAdversarial(unittest.TestCase):
                 self.assertFalse(success)
 
             orphaned = [f for f in os.listdir(self.temp_dir.name) if f.startswith(".tmp_key_")]
-            print(f"\n[DEBUG] Orphaned files after open failure: {orphaned}")
             self.assertEqual(
                 orphaned, [], f"Bug in ensure-secret-key.py: temp_fd leaked and orphaned file remaining: {orphaned}"
             )
@@ -412,7 +415,6 @@ class TestScrapeKeepaliveAdversarial(unittest.TestCase):
             client_reuse.close()
 
         ports_reuse = [addr[1] for addr in KeepaliveTrackingHandler.requests_received]
-        print(f"\n[DEBUG] max_keepalive_connections=20 client ports: {ports_reuse}")
         self.assertEqual(len(ports_reuse), 2)
         self.assertEqual(ports_reuse[0], ports_reuse[1], "max_keepalive_connections=20 should reuse TCP socket")
 
@@ -431,7 +433,6 @@ class TestScrapeKeepaliveAdversarial(unittest.TestCase):
             client_no_reuse.close()
 
         ports_no_reuse = [addr[1] for addr in KeepaliveTrackingHandler.requests_received]
-        print(f"[DEBUG] max_keepalive_connections=0 client ports: {ports_no_reuse}")
         self.assertEqual(len(ports_no_reuse), 2)
         self.assertNotEqual(
             ports_no_reuse[0], ports_no_reuse[1], "max_keepalive_connections=0 must NOT reuse TCP socket"
@@ -446,7 +447,6 @@ class TestScrapeKeepaliveAdversarial(unittest.TestCase):
         match = re.search(r"scrape_limits\s*=\s*httpx\.Limits\((.*?)\)", content)
         self.assertIsNotNone(match, "Could not find scrape_limits in site-packages searx/webapp.py")
         limits_str = match.group(1)
-        print(f"\n[DEBUG] Site-packages webapp.py scrape_limits: {limits_str}")
         self.assertIn(
             "max_keepalive_connections=0",
             limits_str,

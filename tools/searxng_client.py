@@ -477,8 +477,10 @@ def validate_host_and_origin(
                 if bp.port is not None
                 else (443 if base_scheme == "https" else (80 if base_scheme == "http" else None))
             )
-    env_bind = (os.environ.get("SEARXNG_BIND_ADDRESS") or "").strip().lower().strip("[]")
-    eff_bind = (bind_host or env_bind).strip().lower().strip("[]")
+    env_bind = (os.environ.get("SEARXNG_BIND_ADDRESS") or "").strip().lower()
+    eff_bind_raw = (bind_host or env_bind).strip().lower()
+    bind_name, _ = extract_host_port(eff_bind_raw)
+    eff_bind = bind_name or eff_bind_raw.strip("[]")
 
     host_vals = _header_get_all_ci(headers, "Host")
     if not host_vals:

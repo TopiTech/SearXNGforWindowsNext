@@ -412,7 +412,9 @@ def _normalize_url_cached(url: str, strip_tracking: bool = True) -> str:
 
 def normalize_url(url: str, strip_tracking: bool = True) -> str:
     """Convenience wrapper for URL normalizer."""
-    if isinstance(url, str) and len(url) > _MAX_CACHE_URL_LEN:
+    if not isinstance(url, str):
+        return ""
+    if len(url) > _MAX_CACHE_URL_LEN:
         return URLNormalizer.normalize_url(url, strip_tracking=strip_tracking)
     return _normalize_url_cached(url, strip_tracking=strip_tracking)
 
@@ -424,7 +426,9 @@ def _get_dedup_key_cached(url: str) -> str:
 
 def get_dedup_key(url: str) -> str:
     """Convenience wrapper for dedup key extraction."""
-    if isinstance(url, str) and len(url) > _MAX_CACHE_URL_LEN:
+    if not isinstance(url, str):
+        return ""
+    if len(url) > _MAX_CACHE_URL_LEN:
         return URLNormalizer.get_dedup_key(url)
     return _get_dedup_key_cached(url)
 
@@ -436,7 +440,9 @@ def _extract_domain_cached(url: str) -> str:
 
 def extract_domain(url: str) -> str:
     """Convenience wrapper for domain extraction."""
-    if isinstance(url, str) and len(url) > _MAX_CACHE_URL_LEN:
+    if not isinstance(url, str):
+        return ""
+    if len(url) > _MAX_CACHE_URL_LEN:
         return URLNormalizer.extract_domain(url)
     return _extract_domain_cached(url)
 

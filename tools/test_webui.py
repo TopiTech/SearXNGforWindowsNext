@@ -585,7 +585,7 @@ class TestRunTestsHarnessRuffFallback(unittest.TestCase):
             content = f.read()
 
         self.assertIn(r'Join-Path $repoRoot "python\Scripts\ruff.exe"', content)
-        self.assertIn("Test-Path $fallbackRuff", content)
+        self.assertIn("Test-Path -LiteralPath $fallbackRuff", content)
 
 
 class TestSmokeTestHarnessEnginesAssertion(unittest.TestCase):
@@ -1391,7 +1391,8 @@ class TestWebUIAccessibilityDeepSearchAndKeybindings(unittest.TestCase):
     def test_classic_pagination_next_button_disabled_when_under_limit(self) -> None:
         """Classic search next page button must be disabled only when empty or max pages reached, not on under-limit items."""
         html = webui_next.AI_WORKSPACE_HTML
-        self.assertIn("var isLastPage = !hasItems || !hasMore;", html)
+        self.assertIn("var hasMore = hasItems && page < 100;", html)
+        self.assertIn("var isLastPage = !hasMore;", html)
         self.assertIn("nextBtn.disabled = isLastPage;", html)
         self.assertNotIn("classic-next-btn').disabled = (items.length < countVal)", html)
 
@@ -1431,7 +1432,7 @@ class TestWebUIAccessibilityDeepSearchAndKeybindings(unittest.TestCase):
     def test_markdown_escaped_brackets_link_parsing(self) -> None:
         """Verify markdown link regex handles escaped brackets AND trailing backslashes properly."""
         html = webui_next.AI_WORKSPACE_HTML
-        self.assertIn(r"\[((?:\\.|[^\]\\])+)\]", html)
+        self.assertIn(r"\[((?:\\.|[^\]\\\n<>])+)\]", html)
         self.assertIn(r"label.replace(/\\([\\\[\]])/g, '$1')", html)
 
         import subprocess
@@ -4916,6 +4917,181 @@ class TestLayer6And7Fixes(unittest.TestCase):
         self.assertEqual(bing_row["status"], "suspended")
         self.assertIn("CAPTCHA", bing_row["suspend_reason"])
         self.assertNotIn("secret\\path.py", bing_row["suspend_reason"])
+
+    def test_batch4_backend_security_and_contract_regressions(self) -> None:
+        import socket
+        import threading
+        import types
+
+        import httpx
+
+        # 1) _resolve_safe_ip does not leak resolved private IP or raw socket error string
+        fake_webapp = types.SimpleNamespace(
+            _is_blocked_scrape_host=lambda _h: False,
+            _is_ip_blocked=lambda _ip: True,
+            _scrape_client_lock=threading.Lock(),
+            pinned_dns=lambda *_a, **_kw: None,
+            httpx=httpx,
+        )
+        with (
+            patch.object(
+                webui_next.socket,
+                "getaddrinfo",
+                return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.30.40", 80))],
+            ),
+            self.assertLogs("webui_next", level="WARNING"),
+        ):
+            res_priv = webui_next._scrape_url_direct(webapp_mod=fake_webapp, url="http://internal.corp-probe.com/")
+        self.assertEqual(res_priv.get("error_code"), "blocked")
+        self.assertNotIn("10.20.30.40", str(res_priv.get("error", "")))
+
+        with (
+            patch.object(webui_next.socket, "getaddrinfo", side_effect=socket.gaierror(11001, "secret resolver text")),
+            self.assertLogs("webui_next", level="WARNING"),
+        ):
+            res_dns = webui_next._scrape_url_direct(webapp_mod=fake_webapp, url="http://missing.corp-probe.com/")
+        self.assertEqual(res_dns.get("error_code"), "blocked")
+        self.assertNotIn("secret resolver text", str(res_dns.get("error", "")))
+
+        # 2) _clone_preferences isolates mutable nested structures
+        orig_prefs = types.SimpleNamespace(
+            engines=types.SimpleNamespace(choices={"google": True}, enabled_list=["google"]),
+            key_value_settings={"safesearch": types.SimpleNamespace(value=1)},
+        )
+        cloned = webui_next._clone_preferences(orig_prefs)
+        cloned.engines.choices["google"] = False
+        cloned.engines.enabled_list.append("bing")
+        cloned.key_value_settings["safesearch"].value = 2
+        self.assertTrue(orig_prefs.engines.choices["google"])
+        self.assertEqual(orig_prefs.engines.enabled_list, ["google"])
+        self.assertEqual(orig_prefs.key_value_settings["safesearch"].value, 1)
+
+        # 3) unified_autocompleter_view skips fallback on valid empty upstream & honors cfg_ac privacy
+        app = Flask(__name__)
+        ac_webapp = types.SimpleNamespace(
+            searx=types.SimpleNamespace(settings={"search": {"autocomplete": "wikipedia"}})
+        )
+        with app.test_request_context("/autocompleter?q=py"):
+            app.view_functions["autocompleter"] = lambda: app.response_class("[]", mimetype="application/json")
+            webui_next.register_next_webui(app, ac_webapp)
+            client = app.test_client()
+            with patch("searx.autocomplete.search_autocomplete") as mock_ac:
+                r_empty = client.get("/autocompleter?q=py", headers={"Accept": "application/json"})
+            self.assertEqual(r_empty.status_code, 200)
+            self.assertEqual(r_empty.get_json(), [])
+            mock_ac.assert_not_called()
+
+        # 4) Oversized query/URL rejected with HTTP 400 invalid_request
+        r_long_q = client.get("/deep_search", query_string={"q": "x" * (webui_next._MAX_QUERY_LEN + 1)})
+        self.assertEqual(r_long_q.status_code, 400)
+        self.assertEqual(r_long_q.get_json().get("error_code"), "invalid_request")
+        r_long_ret = client.get("/api/retrieval", query_string={"q": "x" * (webui_next._MAX_QUERY_LEN + 1)})
+        self.assertEqual(r_long_ret.status_code, 400)
+        self.assertEqual(r_long_ret.get_json().get("error_code"), "invalid_request")
+        r_long_url = client.get(
+            "/api/scrape_analyze", query_string={"url": "https://example.com/" + ("a" * webui_next._MAX_URL_LEN)}
+        )
+        self.assertEqual(r_long_url.status_code, 400)
+        self.assertEqual(r_long_url.get_json().get("error_code"), "invalid_request")
+
+        # 5) apply_settings_cookies sets secure=True over HTTPS
+        resp_https = app.make_response("ok")
+        with app.test_request_context(
+            "/api/settings/engines",
+            method="POST",
+            base_url="https://search.example.com",
+        ):
+            webui_next.apply_settings_cookies(resp_https, {"safesearch": "1", "reset_preferences": True})
+        set_cookies = resp_https.headers.getlist("Set-Cookie")
+        self.assertTrue(any("safesearch=1" in c and "Secure" in c for c in set_cookies))
+
+        # 6) retrieval_api_route returns HTTP 400 on error_code == "blocked"
+        with patch.object(
+            webui_next,
+            "execute_server_retrieval_search",
+            return_value={"error": "blocked", "error_code": "blocked", "results": [], "schema_version": "1.0"},
+        ):
+            r_blk = client.get("/api/retrieval?q=test")
+        self.assertEqual(r_blk.status_code, 400)
+
+    def test_batch5_frontend_and_bundle_regressions(self) -> None:
+        import importlib.util
+        import re
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        webui_dir = Path(__file__).resolve().parent / "webui"
+        app_js = (webui_dir / "app.js").read_text(encoding="utf-8")
+        styles_css = (webui_dir / "styles.css").read_text(encoding="utf-8")
+
+        # 1) Static checks for telemetry clearing, combobox, pinging flag, mobile nav, initial URL guard
+        self.assertIn("pendingTelBar.classList.remove('visible');", app_js)
+        self.assertIn("testBtn.dataset.pinging = '1';", app_js)
+        self.assertIn("el.disabled = engineMutationInFlight || el.dataset.pinging === '1';", app_js)
+        self.assertNotIn("} else if (e.key === 'Home') {", app_js)
+        self.assertIn("header.topbar nav {", styles_css)
+        self.assertIn("if (!isUrlText(initQ.trim()) && state.mode === 'classic' && initPage > 1)", app_js)
+        self.assertIn("setSelectValue('pref-safesearch', defSs, '1');", app_js)
+
+        # 2) Node behavioral check for renderSimpleMarkdown cross-paragraph link safety & updateClassicPagination bounds
+        node_bin = shutil.which("node")
+        if node_bin:
+            escape_fn = re.search(r"(^      function escapeHtml\(.*?^      \})", app_js, re.MULTILINE | re.DOTALL)
+            safe_fn = re.search(r"(^      function safeHttpUrl\(.*?^      \})", app_js, re.MULTILINE | re.DOTALL)
+            md_fn = re.search(
+                r"(^      function renderSimpleMarkdown\(md\) \{.*?^      \})", app_js, re.MULTILINE | re.DOTALL
+            )
+            pag_fn = re.search(
+                r"(^      function updateClassicPagination\(page, items\) \{.*?^      \})",
+                app_js,
+                re.MULTILINE | re.DOTALL,
+            )
+            assert escape_fn and safe_fn and md_fn and pag_fn
+            script = (
+                escape_fn.group(1)
+                + "\n"
+                + safe_fn.group(1)
+                + "\n"
+                + md_fn.group(1)
+                + "\n"
+                + pag_fn.group(1)
+                + "\n"
+                + """
+const out = renderSimpleMarkdown('[unclosed\\n\\nnext](https://example.com)');
+if (out.includes('<a ')) { throw new Error('Link crossed paragraph boundary: ' + out); }
+const els = {
+  'classic-pagination-bar': { hidden: true },
+  'classic-page-indicator': { textContent: '' },
+  'classic-prev-btn': { disabled: false },
+  'classic-next-btn': { disabled: false },
+};
+global.document = { getElementById: (id) => els[id] || null };
+updateClassicPagination(1, [{ title: 'only one' }]);
+if (els['classic-next-btn'].disabled !== false) { throw new Error('Next disabled when < pageSize'); }
+updateClassicPagination(100, [{ title: 'cap' }]);
+if (els['classic-next-btn'].disabled !== true) { throw new Error('Next enabled at page 100 cap'); }
+console.log('OK');
+"""
+            )
+            proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+        # 3) bundle.py wraps subprocess.TimeoutExpired as ValueError
+        bundle_spec = importlib.util.spec_from_file_location("webui_bundle_test", webui_dir / "bundle.py")
+        assert bundle_spec is not None and bundle_spec.loader is not None
+        bundle_mod = importlib.util.module_from_spec(bundle_spec)
+        bundle_spec.loader.exec_module(bundle_mod)
+        with (
+            patch.object(bundle_mod.shutil, "which", return_value="node"),
+            patch.object(
+                bundle_mod.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["node"], timeout=30),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            bundle_mod._check_js_syntax(webui_dir / "app.js")
 
 
 if __name__ == "__main__":

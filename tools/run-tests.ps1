@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 
 # Determine workspace root directory
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
-Push-Location $repoRoot
+Push-Location -LiteralPath $repoRoot
 
 $serverProcess = $null
 $tempCacheDb = $null
@@ -86,7 +86,7 @@ try {
 
     # 2. Ensure settings.yml is present.
     Write-Host "[2/6] Checking configuration files..." -ForegroundColor Green
-    if (-not (Test-Path "config\settings.yml")) {
+    if (-not (Test-Path -LiteralPath "config\settings.yml")) {
         if ($NoMutate) {
             Write-Host "  -> config\settings.yml not found (-NoMutate active; using defaults/temp)." -ForegroundColor Yellow
         } else {
@@ -121,14 +121,25 @@ try {
         $env:SEARXNG_CACHE_DB = $tempCacheDb
         $env:PYTHONDONTWRITEBYTECODE = "1"
     } else {
-        $secretKeyLine = & ".\python\python.exe" "tools\ensure-secret-key.py"
+        $secretKeyLines = @(& ".\python\python.exe" "tools\ensure-secret-key.py")
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to verify or generate secure secret key."
         }
-        if ($secretKeyLine -notmatch '^set SEARXNG_SECRET=(.+)$') {
-            throw "tools\ensure-secret-key.py did not emit a SEARXNG_SECRET line. Got: $secretKeyLine"
+        $resolvedSecret = $null
+        foreach ($line in $secretKeyLines) {
+            if ($null -ne $line -and ([string]$line) -match '^set SEARXNG_SECRET=([0-9a-fA-F]{64})$') {
+                $resolvedSecret = $Matches[1]
+                break
+            }
         }
-        $env:SEARXNG_SECRET = $Matches[1]
+        if ([string]::IsNullOrEmpty($resolvedSecret)) {
+            $safePreview = @(
+                $secretKeyLines |
+                    Where-Object { $null -ne $_ -and ([string]$_) -notmatch 'SEARXNG_SECRET=' }
+            ) -join "; "
+            throw "tools\ensure-secret-key.py did not emit a valid 64-char hex SEARXNG_SECRET line. Output lines: $($secretKeyLines.Count) ($safePreview)"
+        }
+        $env:SEARXNG_SECRET = $resolvedSecret
     }
 
     # 3.5 Ensure all patches are applied / verified
@@ -213,7 +224,7 @@ try {
     $ruffCmd = Get-Command "ruff" -ErrorAction SilentlyContinue
     if (-not $ruffCmd) {
         $fallbackRuff = Join-Path $repoRoot "python\Scripts\ruff.exe"
-        if (Test-Path $fallbackRuff) {
+        if (Test-Path -LiteralPath $fallbackRuff) {
             $ruffCmd = [PSCustomObject]@{ Source = $fallbackRuff }
         }
     }
@@ -241,7 +252,7 @@ try {
     } else {
     # 5. Start SearXNG server in the background
     Write-Host "[5/6] Starting SearXNG server in background..." -ForegroundColor Green
-    if ($NoMutate -and -not (Test-Path "$repoRoot\config\settings.yml")) {
+    if ($NoMutate -and -not (Test-Path -LiteralPath "$repoRoot\config\settings.yml")) {
         $env:SEARXNG_SETTINGS_PATH = "$repoRoot\config\settings.yml.example"
     } else {
         $env:SEARXNG_SETTINGS_PATH = "$repoRoot\config\settings.yml"

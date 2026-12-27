@@ -210,13 +210,18 @@ class SearchResultItem:
 
     def to_dict(self) -> dict[str, Any]:
         """Convert item to serializable dictionary."""
+        safe_score = (
+            round(self.score, 4)
+            if isinstance(self.score, (int, float)) and not isinstance(self.score, bool) and math.isfinite(self.score)
+            else 0.0
+        )
         data: dict[str, Any] = {
             "title": self.title,
             "url": self.url,
             "domain": self.domain,
             "content": self.content,
             "source": self.source,
-            "score": round(self.score, 4),
+            "score": safe_score,
             "highlights": self.highlights,
             "is_scraped": self.is_scraped,
         }
@@ -712,8 +717,14 @@ class BM25PassageExtractor:
     """Extracts the most relevant text highlights from scraped pages using BM25."""
 
     def __init__(self, k1: float = 1.5, b: float = 0.75) -> None:
-        self.k1 = k1
-        self.b = b
+        raw_k1 = (
+            float(k1) if isinstance(k1, (int, float)) and not isinstance(k1, bool) and math.isfinite(float(k1)) else 1.5
+        )
+        raw_b = (
+            float(b) if isinstance(b, (int, float)) and not isinstance(b, bool) and math.isfinite(float(b)) else 0.75
+        )
+        self.k1 = max(0.0, raw_k1)
+        self.b = max(0.0, min(1.0, raw_b))
 
     def _tokenize(self, text: str) -> list[str]:
         """Tokenize text into lowercase words and CJK fragments with Unicode NFKC normalization."""
@@ -1440,13 +1451,7 @@ def execute_scrape_pipeline(
     is_truncated = payload["is_truncated"]
     orig_len = payload["original_length"]
 
-    sec_flags: list[str] = []
-    for off in range(0, len(content), 100_000):
-        for flag in SecurityScanner.scan_for_injection(content[off : off + 101_000]):
-            if flag not in sec_flags:
-                sec_flags.append(flag)
-        if "possible_prompt_injection" in sec_flags:
-            break
+    sec_flags: list[str] = list(SecurityScanner.scan_for_injection(content))
 
     highlights: list[str] = []
     if clean_q and content:
@@ -1773,12 +1778,7 @@ def execute_unified_search(
     if isinstance(infoboxes_val, list):
         for ib in infoboxes_val:
             ib_json = json.dumps(ib, ensure_ascii=False, default=str)
-            ib_flagged = False
-            for off in range(0, len(ib_json), 100_000):
-                if SecurityScanner.scan_for_injection(ib_json[off : off + 101_000]):
-                    ib_flagged = True
-                    break
-            if not ib_flagged:
+            if not SecurityScanner.scan_for_injection(ib_json):
                 infoboxes.append(ib)
 
     header_label = (
@@ -1882,12 +1882,9 @@ def execute_unified_search(
             if f not in flags:
                 flags.append(f)
         if item.full_content and "possible_prompt_injection" not in flags:
-            for off in range(0, len(item.full_content), 100_000):
-                for f in SecurityScanner.scan_for_injection(item.full_content[off : off + 101_000]):
-                    if f not in flags:
-                        flags.append(f)
-                if "possible_prompt_injection" in flags:
-                    break
+            for f in SecurityScanner.scan_for_injection(item.full_content):
+                if f not in flags:
+                    flags.append(f)
         item.security_flags = flags
 
     packed_markdown = TokenBudgeter.pack_markdown(

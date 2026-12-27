@@ -32,15 +32,18 @@ def _check_js_syntax(js_path: Path) -> None:
     node_bin = shutil.which("node")
     if not node_bin:
         return
-    proc = subprocess.run(
-        [node_bin, "--check", str(js_path)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    except subprocess.SubprocessError as exc:
+        raise ValueError(f"JavaScript syntax check failed for {js_path.name}: {exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         raise ValueError(f"JavaScript syntax check failed for {js_path.name}: {detail}")

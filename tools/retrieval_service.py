@@ -910,12 +910,16 @@ class RetrievalService:
         if max_bytes <= 0 or _payload_bytes() <= max_bytes:
             return
 
+        def _mark_partial() -> None:
+            resp.partial = True
+            resp.search.partial = True
+
         # Step 1: Drop raw_content from serialized output and clear items directly
         if resp.include_raw_content:
             resp.include_raw_content = False
             for item in resp.results:
                 item.raw_content = ""
-            resp.partial = True
+            _mark_partial()
             _add_warning("raw_content omitted to satisfy max_response_bytes budget.")
             if _payload_bytes() <= max_bytes:
                 return
@@ -935,7 +939,7 @@ class RetrievalService:
                     if curr_bytes <= max_bytes:
                         break
             if popped_evidence:
-                resp.partial = True
+                _mark_partial()
                 _add_warning("Evidence passages trimmed to satisfy max_response_bytes budget.")
             if _payload_bytes() <= max_bytes:
                 return
@@ -944,7 +948,7 @@ class RetrievalService:
         for item in reversed(resp.results):
             if len(item.snippet) > 120 and _payload_bytes() > max_bytes:
                 item.snippet = item.snippet[:120].rstrip() + "..."
-        resp.partial = True
+        _mark_partial()
         _add_warning("Response truncated to enforce max_response_bytes budget.")
         if len(resp.results) > 1 and _payload_bytes() > max_bytes:
             trimmed_results = RetrievalService._trim_results_for_budget(resp, max_bytes)
@@ -1150,12 +1154,7 @@ class RetrievalService:
                     if ib in infoboxes:
                         continue
                     ib_json = json.dumps(ib, ensure_ascii=False, default=str)
-                    ib_flagged = False
-                    for off in range(0, len(ib_json), 100_000):
-                        if SecurityScanner.scan_for_injection(ib_json[off : off + 101_000]):
-                            ib_flagged = True
-                            break
-                    if ib_flagged:
+                    if SecurityScanner.scan_for_injection(ib_json):
                         warn_msg = "Infobox excluded due to suspected prompt injection."
                         if warn_msg not in warnings_list:
                             warnings_list.append(warn_msg)
@@ -1685,14 +1684,10 @@ class RetrievalService:
             for meta_flag in SecurityScanner.scan_for_injection(f"{item_title}\n{snippet}"):
                 if meta_flag not in security_flags:
                     security_flags.append(meta_flag)
-            if raw_body:
-                # Scan the entire raw body in overlapping windows so payloads past 50k chars are caught.
-                for off in range(0, len(raw_body), 100_000):
-                    for raw_flag in SecurityScanner.scan_for_injection(raw_body[off : off + 101_000]):
-                        if raw_flag not in security_flags:
-                            security_flags.append(raw_flag)
-                    if "possible_prompt_injection" in security_flags:
-                        break
+            if raw_body and "possible_prompt_injection" not in security_flags:
+                for raw_flag in SecurityScanner.scan_for_injection(raw_body):
+                    if raw_flag not in security_flags:
+                        security_flags.append(raw_flag)
 
             if len(snippet) > remaining_chars_budget:
                 snippet = snippet[:remaining_chars_budget].rstrip()
@@ -1721,12 +1716,18 @@ class RetrievalService:
                         ranking_query,
                         [f"{p.heading}\n{p.text}" for p in cand_passages],
                     )
-                    max_bm25 = max((p.score for p in cand_passages), default=1.0) or 1.0
+                    max_bm25 = max((p.score for p in cand_passages if math.isfinite(p.score)), default=1.0) or 1.0
                     for p_obj, sem_sc in zip(cand_passages, sem_p_scores, strict=True):
-                        norm_bm25 = p_obj.score / max_bm25 if max_bm25 > 0 else 0.0
-                        p_obj.score = round(
-                            0.55 * p_obj.score + 0.45 * (sem_sc * max(max_bm25, 1.0)) + 0.1 * norm_bm25, 4
+                        base_p = p_obj.score if math.isfinite(p_obj.score) else 0.0
+                        safe_sem = (
+                            float(sem_sc)
+                            if isinstance(sem_sc, (int, float))
+                            and not isinstance(sem_sc, bool)
+                            and math.isfinite(float(sem_sc))
+                            else 0.0
                         )
+                        norm_bm25 = base_p / max_bm25 if max_bm25 > 0 else 0.0
+                        p_obj.score = round(0.55 * base_p + 0.45 * (safe_sem * max(max_bm25, 1.0)) + 0.1 * norm_bm25, 4)
                     passages = apply_mmr_diversity(
                         cand_passages,
                         score_getter=lambda p: p.score,
@@ -1803,20 +1804,38 @@ class RetrievalService:
         if len(scraped_positions) >= 2:
             q_toks_ev = set(MultilingualTokenizer.tokenize(ranking_query))
             best_ev_raw = (
-                max((max(p.score for p in final_result_items[i].evidence) for i in scraped_positions), default=1.0)
+                max(
+                    (
+                        max((p.score for p in final_result_items[i].evidence if math.isfinite(p.score)), default=0.0)
+                        for i in scraped_positions
+                    ),
+                    default=1.0,
+                )
                 or 1.0
             )
-            max_ri_score = max((final_result_items[i].score for i in scraped_positions), default=1.0) or 1.0
+            max_ri_score = (
+                max(
+                    (
+                        final_result_items[i].score
+                        for i in scraped_positions
+                        if math.isfinite(final_result_items[i].score)
+                    ),
+                    default=1.0,
+                )
+                or 1.0
+            )
             for i in scraped_positions:
                 ri = final_result_items[i]
-                ev_max = max(p.score for p in ri.evidence) / best_ev_raw if best_ev_raw > 0 else 0.0
+                ev_peak = max((p.score for p in ri.evidence if math.isfinite(p.score)), default=0.0)
+                ev_max = ev_peak / best_ev_raw if best_ev_raw > 0 else 0.0
                 if q_toks_ev:
                     ev_text = " ".join(p.text for p in ri.evidence)
                     ev_cov = len(q_toks_ev & set(MultilingualTokenizer.tokenize(ev_text))) / len(q_toks_ev)
                 else:
                     ev_cov = 0.0
                 ev_quality = min(1.0, 0.55 * ev_max + 0.45 * ev_cov)
-                ri.score = round(0.78 * ri.score + 0.22 * max_ri_score * ev_quality, 4)
+                base_ri = ri.score if math.isfinite(ri.score) else 0.0
+                ri.score = round(0.78 * base_ri + 0.22 * max_ri_score * ev_quality, 4)
             final_result_items.sort(key=lambda x: x.score, reverse=True)
             for idx_new, ri in enumerate(final_result_items, start=1):
                 new_id = f"src_{idx_new:02d}"

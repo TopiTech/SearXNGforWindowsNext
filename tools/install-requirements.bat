@@ -2,7 +2,7 @@
 SETLOCAL
 set "PY=%~dp0..\python\python.exe"
 IF NOT EXIST "%PY%" (
-  echo Embedded python not found at %PY%
+  echo Embedded python not found at "%PY%"
   exit /b 1
 )
 "%PY%" -m pip install --prefer-binary --upgrade pip setuptools wheel
@@ -11,7 +11,7 @@ if errorlevel 1 (
   exit /b 1
 )
 IF NOT EXIST "%~dp0..\config\requirements.txt" (
-  echo [ERROR] Requirements file not found: %~dp0..\config\requirements.txt
+  echo [ERROR] Requirements file not found: "%~dp0..\config\requirements.txt"
   exit /b 1
 )
 IF EXIST "%~dp0..\config\requirements-server.upstream.txt" (
