@@ -10,7 +10,7 @@ __pycache__/
 *$py.class
 *.so
 .Python
-build/
+/build/
 develop-eggs/
 dist/
 downloads/
@@ -47,6 +47,8 @@ coverage.xml
 htmlcov/
 .tox/
 .nox/
+.venv/
+venv/
 
 # ------------------------------------------------------------------------------
 # Embedded Python environment (Windows Native)
@@ -73,6 +75,9 @@ htmlcov/
 **/*.py[cod]
 **/*$py.class
 
+# Keep embedded Python standard-library native extension modules (.pyd)
+!/python/*.pyd
+
 # Embedded Python scripts directory: pip entry points and local console shims
 # (Console shims contain machine-local paths and are generated via install-requirements)
 /python/Scripts/*
@@ -92,6 +97,8 @@ htmlcov/
 /config/secret_key
 /config/*.lock
 /config/.*.lock
+/python/Lib/site-packages/searx/*.lock
+/python/Lib/site-packages/searx/.*.lock
 # Egress proxy pool (may contain proxy credentials) — see config/proxy_pool.example.txt
 /config/proxy_pool.txt
 
@@ -100,6 +107,7 @@ htmlcov/
 .env.*
 !.env.example
 *.pem
+!/python/Lib/site-packages/pip/_vendor/certifi/cacert.pem
 *.key
 *.cert
 *.crt
@@ -174,8 +182,12 @@ $RECYCLE.BIN/
 # ------------------------------------------------------------------------------
 .agent/
 .agents/teamwork/
+.cloud-attachments/
 .commandcode/
+.crush/
+.dirac-cache/
 .freebuff/
+.mimocode/
 .claude/
 .cursor/
 .windsurf/
