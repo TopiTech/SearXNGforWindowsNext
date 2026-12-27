@@ -4758,6 +4758,160 @@ class TestLayer6And7Fixes(unittest.TestCase):
         self.assertIn("drawer.closest('.result-card, .classic-card')", app_js)
         self.assertNotIn("category: cat,", app_js)
 
+    def test_search_in_process_cache_coalescing_kana_hint_and_unresponsive(self) -> None:
+        import json
+        import threading
+        import time
+        import types
+
+        import retrieval_cache
+
+        calls: list[dict[str, Any]] = []
+        call_lock = threading.Lock()
+        gate = threading.Event()
+        unresp_mode = {"on": False}
+
+        class _FakeRC:
+            def __init__(self, unresp: list[list[str]]) -> None:
+                self.unresponsive_engines = unresp
+
+        class _FakeSearch:
+            def __init__(self, sq: Any, _req: Any, _plugins: Any) -> None:
+                self.sq = sq
+
+            def search(self) -> _FakeRC:
+                with call_lock:
+                    calls.append({"q": self.sq.query, "lang": self.sq.lang})
+                if len(calls) == 1:
+                    gate.wait(timeout=2.0)
+                return _FakeRC([["mojeek", "Access denied"]] if unresp_mode["on"] else [])
+
+        def _fake_get_sq(_prefs: Any, form_dict: dict[str, str]) -> tuple[Any, None, None, None, None]:
+            return (
+                types.SimpleNamespace(
+                    query=form_dict["q"],
+                    lang=form_dict.get("language", "all"),
+                    engineref_list=[object()],
+                ),
+                None,
+                None,
+                None,
+                None,
+            )
+
+        def _fake_json_lite(sq: Any, rc: Any) -> str:
+            payload: dict[str, Any] = {
+                "query": sq.query,
+                "results": [
+                    {
+                        "title": "OK",
+                        "url": "https://example.com/",
+                        "content": "ok",
+                        "source": "bing, keenable",
+                        "engines": ["bing", "keenable"],
+                    }
+                ],
+                "answers": [],
+                "infoboxes": [],
+                "suggestions": [],
+            }
+            if rc.unresponsive_engines:
+                payload["unresponsive_engines"] = rc.unresponsive_engines
+            return json.dumps(payload, ensure_ascii=False)
+
+        fake_prefs = types.SimpleNamespace(
+            get_value=lambda k: "all" if k == "language" else (0 if k == "safesearch" else ""),
+            engines=None,
+        )
+        fake_req = types.SimpleNamespace(preferences=fake_prefs, user_plugins=[], headers={})
+        fake_webapp = types.SimpleNamespace(
+            app=object(),
+            sxng_request=fake_req,
+            get_search_query_from_webapp=_fake_get_sq,
+            searx=types.SimpleNamespace(search=types.SimpleNamespace(SearchWithPlugins=_FakeSearch)),
+            webutils=types.SimpleNamespace(get_json_lite_response=_fake_json_lite),
+        )
+        tmp_cache = retrieval_cache.RetrievalCache(db_path=":memory:")
+        self.addCleanup(tmp_cache.close)
+
+        with patch.object(retrieval_cache, "get_server_cache", return_value=tmp_cache):
+            # 1) Kanji-only query does NOT get forced ja-JP; Kana query DOES get ja-JP when Accept-Language absent.
+            gate.set()
+            r_kanji = webui_next._search_in_process(fake_webapp, "山岡家", count=5)
+            self.assertEqual(calls[-1]["lang"], "all")
+            self.assertEqual(r_kanji["engines_used"], ["bing", "keenable"])
+            # Second identical clean request hits Layer-1 cache
+            prev_n = len(calls)
+            r_cached = webui_next._search_in_process(fake_webapp, "山岡家", count=5)
+            self.assertEqual(len(calls), prev_n)
+            self.assertTrue(r_cached.get("_cache_hit"))
+
+            r_kana = webui_next._search_in_process(fake_webapp, "ラーメン", count=5)
+            self.assertEqual(calls[-1]["lang"], "ja-JP")
+            self.assertEqual(r_kana["results"][0]["source"], "bing, keenable")
+
+            # 2) Partial/unresponsive response is preserved and NOT stored in cache.
+            unresp_mode["on"] = True
+            prev_n = len(calls)
+            r_part = webui_next._search_in_process(fake_webapp, "test partial", count=5)
+            self.assertEqual(r_part.get("unresponsive_engines"), [["mojeek", "Access denied"]])
+            _ = webui_next._search_in_process(fake_webapp, "test partial", count=5)
+            self.assertEqual(len(calls), prev_n + 2)
+
+            # 3) Concurrent identical requests coalesce into a single backend search.
+            unresp_mode["on"] = False
+            calls.clear()
+            gate.clear()
+            out_list: list[dict[str, Any]] = []
+            t1 = threading.Thread(target=lambda: out_list.append(webui_next._search_in_process(fake_webapp, "coalesce q", count=5)))
+            t2 = threading.Thread(target=lambda: out_list.append(webui_next._search_in_process(fake_webapp, "coalesce q", count=5)))
+            t1.start()
+            time.sleep(0.05)
+            t2.start()
+            time.sleep(0.05)
+            gate.set()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(out_list), 2)
+
+    def test_autocompleter_uses_separate_rate_bucket_and_settings_exposes_suspend_reason(self) -> None:
+        import time
+        import types
+        from flask import Flask
+
+        app = Flask("test_ac_bucket")
+        webui_next.register_next_webui(app, webapp_mod=None)
+        client = app.test_client()
+        self.assertIn("/autocompleter", webui_next._RATE_LIMITED_PATHS)
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
+        with patch.dict(os.environ, {"SEARXNG_RATE_CAPACITY": "2", "SEARXNG_RATE_REFILL": "0.01"}, clear=False):
+            for _ in range(5):
+                _ = client.get("/autocompleter?q=")
+            # Separate ac: bucket must not starve main /deep_search bucket.
+            r_ds = client.get("/deep_search?q=")
+            self.assertNotEqual(r_ds.status_code, 429)
+
+        # Settings exposes sanitized suspend_reason when engine is suspended.
+        fake_proc = types.SimpleNamespace(
+            suspend_end_time=time.time() + 120.0,
+            suspended_status=types.SimpleNamespace(suspend_reason="CAPTCHA C:\\secret\\path.py"),
+        )
+        fake_eng = types.SimpleNamespace(categories=["general"], disabled=False, shortcut="bi", about="")
+        fake_webapp = types.SimpleNamespace(
+            searx=types.SimpleNamespace(
+                engines=types.SimpleNamespace(engines={"bing": fake_eng}),
+                search=types.SimpleNamespace(processors=types.SimpleNamespace(PROCESSORS={"bing": fake_proc})),
+            )
+        )
+        with patch.object(webui_next, "get_engines_settings_data", wraps=webui_next.get_engines_settings_data):
+            data = webui_next.get_engines_settings_data(webapp_mod=fake_webapp)
+        bing_row = next(item for item in data["engines"] if item["name"] == "bing")
+        self.assertEqual(bing_row["status"], "suspended")
+        self.assertIn("CAPTCHA", bing_row["suspend_reason"])
+        self.assertNotIn("secret\\path.py", bing_row["suspend_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

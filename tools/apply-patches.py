@@ -970,6 +970,7 @@ def patch_webutils(content, path):
         and ("ensure_ascii=False" in fn_body or "def get_themes" not in content)
         and "d.get('title') or ''" in fn_body
         and ("unresponsive_engines" in fn_body or "def get_themes" not in content)
+        and "eng = d.get('engine', '')\n        if eng:\n            return str(eng)\n        engs = d.get('engines')" not in fn_body
     ):
         return "ALREADY_APPLIED"
 
@@ -992,14 +993,16 @@ def get_json_lite_response(sq: "SearchQuery", rc: "ResultContainer") -> str:
             return 0
 
     def _format_source(d):
+        engs = d.get('engines')
+        if isinstance(engs, (list, tuple, set)):
+            engs = {str(e) for e in engs if e is not None and str(e).strip()}
+            if engs:
+                return ', '.join(sorted(str(e) for e in engs if e is not None))
+        elif isinstance(engs, str) and engs.strip():
+            return engs
         eng = d.get('engine', '')
         if eng:
             return str(eng)
-        engs = d.get('engines')
-        if isinstance(engs, (list, tuple, set)):
-            return ', '.join(sorted(str(e) for e in engs if e is not None))
-        if isinstance(engs, str):
-            return engs
         return ''
 
     def _r(res):
@@ -1035,8 +1038,8 @@ def get_json_lite_response(sq: "SearchQuery", rc: "ResultContainer") -> str:
         if isinstance(meta, (dict, list)) and meta:
             r_item['metadata'] = meta
         engs = d.get('engines')
-        if isinstance(engs, (list, tuple)) and engs:
-            r_item['engines'] = [str(e) for e in engs if e is not None]
+        if isinstance(engs, (list, tuple, set)) and engs:
+            r_item['engines'] = sorted({str(e) for e in engs if e is not None and str(e).strip()})
         return r_item
 
     raw_results = []
@@ -3120,6 +3123,8 @@ def patch_online_captcha(content, path):
         and ("datetime.timezone.utc" in content or "return max(5, min(v, 900))" not in content)
         and ("hdr.isascii()" in content or "return max(5, min(v, 900))" not in content)
         and "e.suspended_time = min(e.suspended_time, retry_after)" not in content
+        and "e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)" not in content
+        and "min(e.suspended_time, _jit)" not in content
         and "min(e.suspended_time, 900)" not in content
         and "utcnow" not in content
         and ("_ENGINE_SEMAPHORES" in content or "class OnlineProcessor" not in content)
@@ -3211,7 +3216,11 @@ def patch_online_captcha(content, path):
         content = content.replace("            e.suspended_time = min(e.suspended_time, 900)\n", "")
         content = content.replace(
             "e.suspended_time = min(e.suspended_time, retry_after)",
+            "e.suspended_time = retry_after if e.suspended_time is None else max(e.suspended_time, retry_after)",
+        )
+        content = content.replace(
             "e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)",
+            "e.suspended_time = retry_after if e.suspended_time is None else max(e.suspended_time, retry_after)",
         )
 
     # Inject progressive 429 suspension + per-engine concurrency gate on real OnlineProcessor
@@ -3288,13 +3297,13 @@ def patch_online_captcha(content, path):
         "        except SearxEngineCaptchaException as e:\n"
         "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
         "            if retry_after is not None:\n"
-        "                e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)\n"
+        "                e.suspended_time = retry_after if e.suspended_time is None else max(e.suspended_time, retry_after)\n"
         "            self.handle_exception(result_container, e, suspend=True)\n"
         '            self.logger.warning("CAPTCHA %s suspended for %ss: %s", self.engine.name, e.suspended_time, e.message)\n'
         "        except SearxEngineTooManyRequestsException as e:\n"
         "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
         "            if retry_after is not None:\n"
-        "                e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)\n"
+        "                e.suspended_time = retry_after if e.suspended_time is None else max(e.suspended_time, retry_after)\n"
         "            self.handle_exception(result_container, e, suspend=True)\n"
         "            self.logger.debug(e.message)\n"
         "        except SearxEngineAccessDeniedException as e:\n"
@@ -3313,7 +3322,7 @@ def patch_online_captcha(content, path):
         "        except SearxEngineTooManyRequestsException as e:\n"
         "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
         "            if retry_after is not None:\n"
-        "                e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)\n"
+        "                e.suspended_time = retry_after if e.suspended_time is None else max(e.suspended_time, retry_after)\n"
         "            self.handle_exception(result_container, e, suspend=True)\n"
         "            self.logger.debug(e.message)\n"
         "        except SearxEngineAccessDeniedException as e:\n"
@@ -3393,7 +3402,7 @@ def patch_online_captcha(content, path):
             "        except SearxEngineTooManyRequestsException as e:\n"
             "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
             "            if retry_after is not None:\n"
-            "                e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)\n"
+            "                e.suspended_time = retry_after if e.suspended_time is None else max(e.suspended_time, retry_after)\n"
             "            self.handle_exception(result_container, e, suspend=True)\n"
             "            self.logger.debug(e.message)\n"
         )
@@ -3402,7 +3411,7 @@ def patch_online_captcha(content, path):
             "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
             "            if retry_after is not None:\n"
             "                _jit = _jitter_suspend_seconds(retry_after)\n"
-            "                e.suspended_time = _jit if e.suspended_time is None else min(e.suspended_time, _jit)\n"
+            "                e.suspended_time = _jit if e.suspended_time is None else max(e.suspended_time, _jit)\n"
             "            else:\n"
             "                with self.suspended_status.lock:\n"
             "                    _cont = getattr(self.suspended_status, 'continuous_errors', 0)\n"
@@ -3423,12 +3432,17 @@ def patch_online_captcha(content, path):
             "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
             "            if retry_after is not None:\n"
             "                _jit = _jitter_suspend_seconds(retry_after)\n"
-            "                e.suspended_time = _jit if e.suspended_time is None else min(e.suspended_time, _jit)\n"
+            "                e.suspended_time = _jit if e.suspended_time is None else max(e.suspended_time, _jit)\n"
             "            self.handle_exception(result_container, e, suspend=True)\n"
             "            self.logger.debug(e.message)\n"
         )
         if old_403_handler in content:
             content = content.replace(old_403_handler, new_403_handler, 1)
+        # Upgrade previously installed min(..., _jit) caps so Retry-After never shortens CAPTCHA/403/429 cooldowns
+        content = content.replace(
+            "e.suspended_time = _jit if e.suspended_time is None else min(e.suspended_time, _jit)",
+            "e.suspended_time = _jit if e.suspended_time is None else max(e.suspended_time, _jit)",
+        )
 
     # Adaptive per-engine pacing (v2): env-tunable concurrency and a gap that grows on
     # rate-limit / anti-bot responses and slowly decays after successful requests.
@@ -3933,6 +3947,75 @@ def patch_raise_for_httperror(content, path):
                 1,
             )
             content = content.replace(_old_200, _new_200, 1)
+
+    # Upgrade v2: detect reCAPTCHA on 403/429/503, scan text[:65536] on HTTP>=400, expand conservative markers
+    v2_marker = "# --- SXNG Anti-Bot Block Page Detection v2 ---"
+    if v2_marker not in content:
+        content = content.replace(
+            "# --- SXNG Generic Anti-Bot Block Page Detection ---",
+            v2_marker,
+            1,
+        )
+        old_recaptcha = (
+            "def raise_for_recaptcha(resp: \"SXNG_Response\"):\n"
+            "    if resp.status_code == 503 and '\"https://www.google.com/recaptcha/' in resp.text:\n"
+        )
+        new_recaptcha = (
+            "def raise_for_recaptcha(resp: \"SXNG_Response\"):\n"
+            "    _rtxt = resp.text or ''\n"
+            "    if resp.status_code in (403, 429, 503) and (\n"
+            "        '\"https://www.google.com/recaptcha/' in _rtxt\n"
+            "        or '\"https://www.recaptcha.net/recaptcha/' in _rtxt\n"
+            "        or 'recaptcha/api.js' in _rtxt\n"
+            "        or 'class=\"g-recaptcha\"' in _rtxt\n"
+            "        or \"class='g-recaptcha'\" in _rtxt\n"
+            "    ):\n"
+        )
+        if old_recaptcha in content:
+            content = content.replace(old_recaptcha, new_recaptcha, 1)
+
+        old_markers_tail = "    'Access to this page has been denied',\n)"
+        new_markers_tail = (
+            "    'Access to this page has been denied',\n"
+            "    'id=\"challenge-form\"',\n"
+            "    'automated queries',\n"
+            "    'are you a robot',\n"
+            "    'verify you are not a robot',\n"
+            "    'recaptcha/api.js',\n"
+            "    'www.recaptcha.net/recaptcha/',\n"
+            ")"
+        )
+        if old_markers_tail in content and "'id=\"challenge-form\"'" not in content:
+            content = content.replace(old_markers_tail, new_markers_tail, 1)
+
+        old_sig_tail = "    ('Attention Required! | Cloudflare',),\n)"
+        new_sig_tail = (
+            "    ('Attention Required! | Cloudflare',),\n"
+            "    ('<form id=\"challenge-form\"', 'anomaly'),\n"
+            "    (\"id='challenge-form'\", 'anomaly'),\n"
+            "    ('automated queries', 'captcha'),\n"
+            "    ('recaptcha/api.js', 'g-recaptcha'),\n"
+            ")"
+        )
+        if old_sig_tail in content and "('<form id=\"challenge-form\"', 'anomaly')" not in content:
+            content = content.replace(old_sig_tail, new_sig_tail, 1)
+
+        old_size_guard = (
+            "        text = resp.text or ''\n"
+            "        if not text or len(text) > 60000:\n"
+            "            return None\n"
+            "        status = int(getattr(resp, 'status_code', 0) or 0)\n"
+        )
+        new_size_guard = (
+            "        text = resp.text or ''\n"
+            "        if not text:\n"
+            "            return None\n"
+            "        status = int(getattr(resp, 'status_code', 0) or 0)\n"
+            "        if status >= 400:\n"
+            "            text = text[:65536]\n"
+        )
+        if old_size_guard in content:
+            content = content.replace(old_size_guard, new_size_guard, 1)
 
     return "ALREADY_APPLIED" if content == original else content
 
@@ -4510,6 +4593,7 @@ def patch_network_resilience(content: str, path: str) -> str:
     marker_v3 = "# --- SXNG Network 429 Resilience v3 ---"
     marker_v4 = "# --- SXNG Network 429 Resilience v4 ---"
     marker_v5 = "# --- SXNG Network 429 Resilience v5 ---"
+    marker_v6 = "# --- SXNG Network 429 Resilience v6 ---"
     marker = marker_v2
 
     def _upgrade_v3(text: str) -> str:
@@ -5369,17 +5453,94 @@ def patch_network_resilience(content: str, path: str) -> str:
 
         return out
 
-    if marker_v5 in content:
+    def _upgrade_v6(text: str) -> str:
+        if marker_v6 in text or marker_v5 not in text:
+            return text
+        out = text.replace(marker_v5, marker_v6, 1)
+
+        # 1) Expand conservative anti-bot challenge detection and scan 64KB on HTTP >= 400
+        out = out.replace("        txt = _full[:32768]\n", "        txt = _full[:65536]\n", 1)
+        _old_ch_tail = "    'Please verify you are a human',\n)"
+        _new_ch_tail = (
+            "    'Please verify you are a human',\n"
+            "    'id=\"challenge-form\"',\n"
+            "    'automated queries',\n"
+            "    'are you a robot',\n"
+            "    'verify you are not a robot',\n"
+            "    'recaptcha/api.js',\n"
+            ")"
+        )
+        if _old_ch_tail in out and "'id=\"challenge-form\"'" not in out:
+            out = out.replace(_old_ch_tail, _new_ch_tail, 1)
+
+        _old_h200_tail = "    ('captcha-delivery.com', 'dd='),\n)"
+        _new_h200_tail = (
+            "    ('captcha-delivery.com', 'dd='),\n"
+            "    ('<form id=\"challenge-form\"', 'anomaly'),\n"
+            "    ('automated queries', 'captcha'),\n"
+            "    ('recaptcha/api.js', 'g-recaptcha'),\n"
+            ")"
+        )
+        if _old_h200_tail in out and "('<form id=\"challenge-form\"', 'anomaly')" not in out:
+            out = out.replace(_old_h200_tail, _new_h200_tail, 1)
+
+        # 2) Remove TLS-profile rotation on 403/405/429/503 and fail fast on 403/405/challenges.
+        #    On 429/503 without a challenge page, retry at most once ONLY when the server sends Retry-After <= 2.5s.
+        _v6_retry_block = (
+            "                _hard_ch = _is_hard_challenge_response(response)\n"
+            "                if response.status_code < 400 and not _hard_ch:\n"
+            "                    _reward_proxy(getattr(client, '_sxng_proxy_url', None))\n"
+            "                if response.status_code in (429, 503) or _hard_ch:\n"
+            "                    self._cooldown_until = _sxng_net_time.monotonic() + 30.0\n"
+            "                    if _hard_ch:\n"
+            "                        return self.patch_response(response, do_raise_for_httperror)\n"
+            "                    if not _did_429_retry:\n"
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        _req_to = kwargs.get('timeout')\n"
+            "                        _to_ok = True\n"
+            "                        if isinstance(_req_to, (int, float)) and not isinstance(_req_to, bool) and _req_to > 0:\n"
+            "                            _to_ok = (_req_to - (response.elapsed.total_seconds() if getattr(response, 'elapsed', None) is not None else 0.0)) > (float(_ra if _ra is not None else 0.4) + 0.8)\n"
+            "                        if _to_ok and _ra is not None and _ra <= 2.5:\n"
+            "                            _wait_s = min(_ra, 2.0) + _sxng_net_random.uniform(0.1, 0.35)\n"
+            "                            _did_429_retry = True\n"
+            "                            self._logger.debug('Retrying %s after %s honoring Retry-After (wait %.2fs)', url, response.status_code, _wait_s)\n"
+            "                            await asyncio.sleep(_wait_s)\n"
+            "                            continue\n"
+            "                if response.status_code in (403, 405):\n"
+            "                    return self.patch_response(response, do_raise_for_httperror)\n"
+        )
+        _start_anchor = "                _hard_ch = _is_hard_challenge_response(response)\n"
+        _end_anchor = "                if self.is_valid_response(response) or retries <= 0:\n"
+        _legacy_403_anchor = "                if response.status_code in (403, 405) and not _did_429_retry:\n"
+        if _start_anchor in out and _end_anchor in out:
+            _si = out.index(_start_anchor)
+            _ei = out.index(_end_anchor, _si)
+            out = out[:_si] + _v6_retry_block + out[_ei:]
+        elif _legacy_403_anchor in out and _end_anchor in out:
+            _si = out.index(_legacy_403_anchor)
+            _ei = out.index(_end_anchor, _si)
+            out = (
+                out[:_si]
+                + "                if response.status_code in (403, 405):\n"
+                + "                    return self.patch_response(response, do_raise_for_httperror)\n"
+                + out[_ei:]
+            )
+        return out
+
+    if marker_v6 in content:
         upgraded = _ensure_v5_hardening(content)
         return "ALREADY_APPLIED" if upgraded == content else upgraded
+    if marker_v5 in content:
+        upgraded = _upgrade_v6(_ensure_v5_hardening(content))
+        return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v4 in content:
-        upgraded = _ensure_v5_hardening(_upgrade_v5(content))
+        upgraded = _upgrade_v6(_ensure_v5_hardening(_upgrade_v5(content)))
         return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v3 in content:
-        upgraded = _ensure_v5_hardening(_upgrade_v5(_upgrade_v4(content)))
+        upgraded = _upgrade_v6(_ensure_v5_hardening(_upgrade_v5(_upgrade_v4(content))))
         return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v2 in content:
-        upgraded = _ensure_v5_hardening(_upgrade_v5(_upgrade_v4(_upgrade_v3(content))))
+        upgraded = _upgrade_v6(_ensure_v5_hardening(_upgrade_v5(_upgrade_v4(_upgrade_v3(content)))))
         return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v1 in content:
         content = content.replace(marker_v1, marker, 1)
@@ -5410,7 +5571,7 @@ def patch_network_resilience(content: str, path: str) -> str:
             "                        if _to_ok and (_ra is None or _ra <= 2.5):\n",
             1,
         )
-        return _ensure_v5_hardening(_upgrade_v5(_upgrade_v4(_upgrade_v3(content))))
+        return _upgrade_v6(_ensure_v5_hardening(_upgrade_v5(_upgrade_v4(_upgrade_v3(content)))))
 
     helper_block = f"""
 
@@ -5567,7 +5728,7 @@ def _is_hard_challenge_response(response: t.Any) -> bool:
     if old_call in updated:
         updated = updated.replace(old_call, new_call, 1)
 
-    updated = _ensure_v5_hardening(_upgrade_v5(_upgrade_v4(_upgrade_v3(updated))))
+    updated = _upgrade_v6(_ensure_v5_hardening(_upgrade_v5(_upgrade_v4(_upgrade_v3(updated)))))
     return "ALREADY_APPLIED" if updated == content else updated
 
 
@@ -5773,16 +5934,38 @@ def _compute_result_relevance_multiplier(query: str, result: t.Any) -> float:
 
 # --- Patch 22-24: engine resilience for Brave, Mojeek and Qwant ---
 def patch_brave_engine(content: str, path: str) -> str:
-    """Force HTTP/2 for Brave; HTTP/3 reliably triggers 405/429 anti-bot responses."""
-    if "enable_http3 = False" in content:
+    """Force HTTP/2 for Brave and drop broken relative/empty-host URLs (e.g. /go/v1/...)."""
+    marker = "# --- SXNG Brave invalid URL filter ---"
+    has_h2 = "enable_http3 = False" in content
+    has_parse_fn = "def _parse_results(" in content
+    if has_h2 and (marker in content or not has_parse_fn):
         return "ALREADY_APPLIED"
-    if "enable_http3 = True" not in content:
-        return content
-    return content.replace(
-        "enable_http3 = True",
-        "enable_http3 = False  # SXNG Windows: HTTP/3 triggers Brave 405/429; HTTP/2 succeeds",
-        1,
-    )
+    updated = content
+    if "enable_http3 = True" in updated:
+        updated = updated.replace(
+            "enable_http3 = True",
+            "enable_http3 = False  # SXNG Windows: HTTP/3 triggers Brave 405/429; HTTP/2 succeeds",
+            1,
+        )
+    if has_parse_fn and marker not in updated:
+        old_loop = (
+            "    json_results: list[dict[str, t.Any]] = json_resp[\"results\"]\n"
+            "    for result in json_results:\n"
+            "        results.add(parse_func(result))\n"
+        )
+        new_loop = (
+            "    " + marker + "\n"
+            "    from urllib.parse import urlsplit as _sxng_urlsplit\n"
+            "    json_results: list[dict[str, t.Any]] = json_resp[\"results\"]\n"
+            "    for result in json_results:\n"
+            "        _item = parse_func(result)\n"
+            "        _u = _sxng_urlsplit(str(getattr(_item, \"url\", \"\") or \"\").strip())\n"
+            "        if _u.scheme.lower() in (\"http\", \"https\") and _u.hostname:\n"
+            "            results.add(_item)\n"
+        )
+        if old_loop in updated:
+            updated = updated.replace(old_loop, new_loop, 1)
+    return "ALREADY_APPLIED" if updated == content else updated
 
 
 def patch_mojeek_engine(content: str, path: str) -> str:
@@ -5831,6 +6014,35 @@ def patch_mojeek_engine(content: str, path: str) -> str:
         return content
     updated = updated.replace(old_resp, new_resp, 1)
     return updated if updated != content else "ALREADY_APPLIED"
+
+
+def patch_duckduckgo_captcha(content: str, path: str) -> str:
+    """Honor configured CAPTCHA cooldown and attach resp instead of suspended_time=0."""
+    marker = "# SXNG: honor configured CAPTCHA cooldown"
+    if marker in content:
+        return "ALREADY_APPLIED"
+    old_block = (
+        "    if is_ddg_captcha(doc):\n"
+        "        # set suspend time to zero is OK --> ddg does not block the IP\n"
+        "        raise SearxEngineCaptchaException(suspended_time=0, message=f\"CAPTCHA ({params['data'].get('kl')})\")\n"
+    )
+    new_block = (
+        "    if is_ddg_captcha(doc):\n"
+        "        " + marker + "\n"
+        "        _exc = SearxEngineCaptchaException(suspended_time=None, message=f\"CAPTCHA ({params['data'].get('kl')})\")\n"
+        "        _exc.response = resp\n"
+        "        raise _exc\n"
+    )
+    if old_block in content:
+        return content.replace(old_block, new_block, 1)
+    alt = "raise SearxEngineCaptchaException(suspended_time=0, message=f\"CAPTCHA ({params['data'].get('kl')})\")"
+    if alt in content:
+        return content.replace(
+            alt,
+            f"{marker}\n        _exc = SearxEngineCaptchaException(suspended_time=None, message=f\"CAPTCHA ({{params['data'].get('kl')}})\")\n        _exc.response = resp\n        raise _exc",
+            1,
+        )
+    return "ALREADY_APPLIED" if "suspended_time=0" not in content else content
 
 
 def patch_qwant_engine(content: str, path: str) -> str:
@@ -6220,6 +6432,16 @@ PATCH_SPECS = [
             'def response(resp: "SXNG_Response") -> EngineResults:',
         ],
         diagnostic_hint="Fixes missing logger import and suspends Mojeek for 1h on network-level automated-query 403.",
+    ),
+    PatchSpec(
+        name="duckduckgo_captcha_backoff",
+        target_path=os.path.join(SITE_PACKAGES, "searx", "engines", "duckduckgo.py"),
+        description="engines/duckduckgo.py (honor CAPTCHA cooldown & attach resp)",
+        patch_func=patch_duckduckgo_captcha,
+        severity=PatchSeverity.OPTIONAL,
+        required_file=False,
+        expected_anchors=["def is_ddg_captcha("],
+        diagnostic_hint="Avoids hammering DuckDuckGo on CAPTCHA by using configured cooldown instead of suspended_time=0.",
     ),
     PatchSpec(
         name="qwant_engine_datadome",

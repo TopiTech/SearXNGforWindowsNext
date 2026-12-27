@@ -1185,6 +1185,54 @@ def _capture_request_snapshot(webapp_mod: Any) -> dict[str, Any] | None:
         return None
 
 
+_INFLIGHT_SEARCH_LOCK = threading.Lock()
+_INFLIGHT_SEARCHES: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+_INFLIGHT_SEARCH_MAX = 128
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+
+
+def _has_accept_language(req_obj: Any) -> bool:
+    hdrs = getattr(req_obj, "headers", None)
+    if hdrs is None:
+        return False
+    with contextlib.suppress(Exception):
+        return bool((hdrs.get("Accept-Language") or "").strip())
+    return False
+
+
+def _extract_unresponsive_engines(raw: Any) -> list[list[str]]:
+    if not raw or not isinstance(raw, (list, tuple, set)):
+        return []
+    out: list[list[str]] = []
+    for entry in raw:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            out.append([str(entry[0]), str(entry[1])])
+        elif entry:
+            out.append([str(entry), "error"])
+    return sorted(out, key=lambda pair: pair[0])
+
+
+def _extract_engines_used(results: list[Any]) -> list[str]:
+    names: set[str] = set()
+    for row in results:
+        if not isinstance(row, dict):
+            continue
+        engs = row.get("engines")
+        if isinstance(engs, (list, tuple, set)):
+            for e in engs:
+                es = str(e or "").strip()
+                if es:
+                    names.add(es)
+        for key in ("source", "engine"):
+            raw = str(row.get(key) or "").strip()
+            if raw:
+                for part in raw.split(","):
+                    ps = part.strip()
+                    if ps:
+                        names.add(ps)
+    return sorted(names)
+
+
 def _search_in_process(
     webapp_mod: Any,
     query: str,
@@ -1197,6 +1245,7 @@ def _search_in_process(
     timeout: float | None = None,
     request_snapshot: dict[str, Any] | None = None,
     no_fallback: bool = False,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """Execute SearXNG meta-search in-process when running inside webapp.py, or fallback to HTTP client."""
     clean_query = (query or "").strip()
@@ -1216,6 +1265,17 @@ def _search_in_process(
         def _run_form(form_dict: dict[str, str]) -> dict[str, Any]:
             sq, _, _, _, _ = webapp_mod.get_search_query_from_webapp(prefs, form_dict)
             if (
+                not form_dict.get("language")
+                and getattr(sq, "lang", "all") == "all"
+                and ":all" not in clean_query.lower()
+                and _KANA_RE.search(clean_query)
+                and not _has_accept_language(sxng_req)
+            ):
+                with contextlib.suppress(Exception):
+                    lang_form = dict(form_dict)
+                    lang_form["language"] = "ja-JP"
+                    sq, _, _, _, _ = webapp_mod.get_search_query_from_webapp(prefs, lang_form)
+            if (
                 not no_fallback
                 and not getattr(sq, "engineref_list", None)
                 and ("categories" in form_dict or "engines" in form_dict)
@@ -1231,42 +1291,161 @@ def _search_in_process(
             lite_raw = webapp_mod.webutils.get_json_lite_response(sq, rc)
             return json.loads(lite_raw)
 
-        form: dict[str, str] = {"q": clean_query}
-        if categories.strip():
-            form["categories"] = categories.strip()
-        if engines.strip():
-            form["engines"] = engines.strip()
-        if time_range.strip():
-            form["time_range"] = time_range.strip()
-        if page_int > 1:
-            form["pageno"] = str(page_int)
-
-        data = _run_form(form)
-        results = data.get("results", [])
-
-        # If specialized engine routing returned 0 results, retry once with user's default enabled engines
-        # (Only when engines were explicitly specified without categories, never override a specific user category
-        # or explicit no_fallback probes such as the Settings engine ping button)
-        if not results and engines.strip() and not categories.strip() and not no_fallback:
-            fallback_form = {"q": clean_query}
+        def _execute_uncached() -> dict[str, Any]:
+            form: dict[str, str] = {"q": clean_query}
+            if categories.strip():
+                form["categories"] = categories.strip()
+            if engines.strip():
+                form["engines"] = engines.strip()
             if time_range.strip():
-                fallback_form["time_range"] = time_range.strip()
+                form["time_range"] = time_range.strip()
             if page_int > 1:
-                fallback_form["pageno"] = str(page_int)
-            data = _run_form(fallback_form)
+                form["pageno"] = str(page_int)
+
+            data = _run_form(form)
             results = data.get("results", [])
 
-        if count_int and len(results) > count_int:
-            results = results[:count_int]
+            # If specialized engine routing returned 0 results, retry once with user's default enabled engines
+            # (Only when engines were explicitly specified without categories, never override a specific user category
+            # or explicit no_fallback probes such as the Settings engine ping button)
+            if not results and engines.strip() and not categories.strip() and not no_fallback:
+                fallback_form = {"q": clean_query}
+                if time_range.strip():
+                    fallback_form["time_range"] = time_range.strip()
+                if page_int > 1:
+                    fallback_form["pageno"] = str(page_int)
+                data = _run_form(fallback_form)
+                results = data.get("results", [])
 
-        return {
-            "query": clean_query,
-            "results": results,
-            "page": page_int,
-            "answers": data.get("answers", []),
-            "infoboxes": data.get("infoboxes", []),
-            "suggestions": data.get("suggestions", []),
-        }
+            if count_int and len(results) > count_int:
+                results = results[:count_int]
+
+            out: dict[str, Any] = {
+                "query": clean_query,
+                "results": results,
+                "page": page_int,
+                "answers": data.get("answers", []),
+                "infoboxes": data.get("infoboxes", []),
+                "suggestions": data.get("suggestions", []),
+            }
+            unresp = _extract_unresponsive_engines(data.get("unresponsive_engines"))
+            if unresp:
+                out["unresponsive_engines"] = unresp
+            timings = data.get("timings")
+            if timings is not None:
+                out["timings"] = timings
+            engs_used = _extract_engines_used(results)
+            if engs_used:
+                out["engines_used"] = engs_used
+            return out
+
+        active_cache: retrieval_cache.RetrievalCache | None = None
+        cache_key = ""
+        if use_cache and not no_fallback and webapp_mod is not None and hasattr(webapp_mod, "app"):
+            with contextlib.suppress(Exception):
+                cand_cache = retrieval_cache.get_server_cache()
+                if cand_cache is not None and cand_cache.enabled:
+                    active_cache = cand_cache
+                    pref_lang = ""
+                    pref_ss = ""
+                    ext_tags: list[str] = []
+                    with contextlib.suppress(Exception):
+                        pref_lang = str(prefs.get_value("language") or "")
+                    with contextlib.suppress(Exception):
+                        pref_ss = str(prefs.get_value("safesearch"))
+                    with contextlib.suppress(Exception):
+                        hdrs = getattr(sxng_req, "headers", None)
+                        accept_lang = (hdrs.get("Accept-Language") or "").strip() if hdrs is not None else ""
+                        if accept_lang:
+                            pref_lang = f"{pref_lang}|{accept_lang}"
+                    with contextlib.suppress(Exception):
+                        eng_prefs = getattr(prefs, "engines", None)
+                        if eng_prefs is not None:
+                            dis = sorted(str(e) for e in (getattr(eng_prefs, "disabled", None) or ()))
+                            en = sorted(str(e) for e in (getattr(eng_prefs, "enabled", None) or ()))
+                            if dis or en:
+                                ext_tags.append(f"pref:{','.join(en)}|{','.join(dis)}")
+                    cache_key = retrieval_cache.RetrievalCache.build_search_key(
+                        clean_query,
+                        categories=categories,
+                        engines=engines,
+                        time_range=time_range,
+                        pageno=page_int,
+                        count=count_int,
+                        safesearch=pref_ss,
+                        language=pref_lang,
+                        base_url=base_url or "",
+                        ext_providers=ext_tags,
+                    )
+
+        if active_cache is not None and cache_key:
+            cached = active_cache.get_search(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached)
+
+        if not cache_key:
+            return _execute_uncached()
+
+        is_leader = False
+        event: threading.Event | None = None
+        holder: dict[str, Any] | None = None
+        with _INFLIGHT_SEARCH_LOCK:
+            existing = _INFLIGHT_SEARCHES.get(cache_key)
+            if existing is not None:
+                event, holder = existing
+            elif len(_INFLIGHT_SEARCHES) < _INFLIGHT_SEARCH_MAX:
+                event = threading.Event()
+                holder = {}
+                _INFLIGHT_SEARCHES[cache_key] = (event, holder)
+                is_leader = True
+
+        if not is_leader and event is not None and holder is not None:
+            wait_s = 15.0
+            if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0:
+                wait_s = max(0.5, min(30.0, float(timeout)))
+            if event.wait(timeout=wait_s) and "result" in holder:
+                return copy.deepcopy(holder["result"])
+            return _execute_uncached()
+
+        try:
+            res = _execute_uncached()
+            if active_cache is not None:
+                if res.get("results") and not res.get("error") and not res.get("partial") and not res.get("unresponsive_engines"):
+                    active_cache.put_search(cache_key, clean_query, res)
+                elif not res.get("results"):
+                    stale = active_cache.get_search(cache_key, allow_stale=True)
+                    if stale is not None and stale.get("results"):
+                        stale_copy = copy.deepcopy(stale)
+                        stale_copy["partial"] = True
+                        warnings = list(stale_copy.get("warnings") or [])
+                        warnings.append("上流エンジンから結果を取得できなかったためキャッシュを返しています")
+                        stale_copy["warnings"] = warnings
+                        if res.get("unresponsive_engines"):
+                            stale_copy["unresponsive_engines"] = res["unresponsive_engines"]
+                        res = stale_copy
+            if holder is not None:
+                holder["result"] = copy.deepcopy(res)
+            return res
+        except Exception as exc:
+            if active_cache is not None:
+                stale = active_cache.get_search(cache_key, allow_stale=True)
+                if stale is not None and stale.get("results"):
+                    stale_copy = copy.deepcopy(stale)
+                    stale_copy["partial"] = True
+                    warnings = list(stale_copy.get("warnings") or [])
+                    warnings.append("上流エンジンエラーのためキャッシュを返しています")
+                    stale_copy["warnings"] = warnings
+                    if holder is not None:
+                        holder["result"] = copy.deepcopy(stale_copy)
+                    return stale_copy
+            if holder is not None:
+                holder["error"] = exc
+            raise
+        finally:
+            if is_leader and event is not None:
+                with _INFLIGHT_SEARCH_LOCK:
+                    _INFLIGHT_SEARCHES.pop(cache_key, None)
+                event.set()
 
     if webapp_mod is not None:
         try:
@@ -1490,6 +1669,7 @@ def execute_server_retrieval_search(
             timeout=timeout,
             request_snapshot=req_snapshot,
             no_fallback=no_fallback,
+            use_cache=False,
         )
 
     def _sc_func(
@@ -1937,6 +2117,7 @@ def get_engines_settings_data(
 
         p = processors.get(name) if processors else None
         suspend_sec = 0
+        suspend_reason = ""
         raw_suspend_end = getattr(p, "suspend_end_time", None) if p is not None else None
         if raw_suspend_end is not None:
             with contextlib.suppress(ValueError, TypeError, OverflowError):
@@ -1944,6 +2125,14 @@ def get_engines_settings_data(
                 if math.isfinite(suspend_end) and suspend_end > now:
                     suspend_sec = max(1, math.ceil(suspend_end - now))
                     suspended_count += 1
+                    with contextlib.suppress(Exception):
+                        raw_sr = getattr(getattr(p, "suspended_status", None), "suspend_reason", "") or getattr(
+                            p, "suspend_reason", ""
+                        )
+                        if raw_sr:
+                            suspend_reason = re.sub(r"[A-Za-z]:\\[^\s]+", "<path>", " ".join(str(raw_sr).split()))[
+                                :160
+                            ]
 
         status = "suspended" if suspend_sec > 0 else ("online" if is_enabled else "disabled")
 
@@ -1989,6 +2178,7 @@ def get_engines_settings_data(
                 "default_enabled": not def_disabled,
                 "status": status,
                 "suspend_remaining_sec": suspend_sec,
+                "suspend_reason": suspend_reason,
                 "reliability": rel_pct,
                 "latency_ms": med_ms,
                 "shortcut": getattr(e, "shortcut", "") or "",
@@ -7514,7 +7704,7 @@ footer.ws-footer {
             var badgeGroup = document.createElement('div');
             badgeGroup.className = 'card-badge-group';
 
-            var engName = item.engine || item.source;
+            var engName = item.source || item.engine;
             if (engName) {
               var engPill = document.createElement('span');
               engPill.className = 'pill pill-accent';
@@ -7602,7 +7792,7 @@ footer.ws-footer {
           var badgeGroup = document.createElement('div');
           badgeGroup.className = 'card-badge-group';
 
-          var engName = item.engine || item.source;
+          var engName = item.source || item.engine;
           if (engName) {
             var engPill = document.createElement('span');
             engPill.className = 'pill pill-accent';
@@ -7762,9 +7952,17 @@ footer.ws-footer {
             }
             if (telPill) {
               telPill.hidden = false;
+              var unrespHtml = '';
+              if (res.unresponsive_engines && res.unresponsive_engines.length) {
+                var unrespText = res.unresponsive_engines.map(function (u) {
+                  return Array.isArray(u) ? (u[0] + (u[1] ? ' (' + u[1] + ')' : '')) : String(u);
+                }).join(', ');
+                unrespHtml = ' <span class="pill pill-amber" title="' + escapeHtml(unrespText) + '">一部エンジン停止: ' + escapeHtml(res.unresponsive_engines.length) + '件</span>';
+              }
               telPill.innerHTML = '取得: ' + escapeHtml(res.results_count || 0) + '件 (' + escapeHtml(res.elapsed_ms || 0) + ' ms)' +
                 (cat ? ' &middot; カテゴリー: ' + escapeHtml(cat) : '') +
-                (tr ? ' &middot; 期間: ' + escapeHtml(tr) : '');
+                (tr ? ' &middot; 期間: ' + escapeHtml(tr) : '') +
+                unrespHtml;
             }
 
             // Direct answers box
@@ -8098,7 +8296,7 @@ footer.ws-footer {
               e.status === 'suspended' ? 'dot-suspended' : (e.enabled ? 'dot-online' : 'dot-disabled')
             );
             if (e.status === 'suspended') {
-              dot.title = '一時停止 / レート制限中 (' + (e.suspend_remaining_sec || 0) + 's 残り)';
+              dot.title = '一時停止 / レート制限中 (' + (e.suspend_remaining_sec || 0) + 's 残り)' + (e.suspend_reason ? ' — ' + e.suspend_reason : '');
             } else if (e.enabled) {
               dot.title = '稼働中';
             } else {
@@ -8954,6 +9152,8 @@ AI_WORKSPACE_HTML = _load_ai_workspace_html()
 # --- Tier 0: Per-client rate limiting state (module level for testability) ---
 _RATE_CAPACITY: float = 15.0  # burst size
 _RATE_REFILL_PER_SEC: float = 0.5  # sustained: 30 requests / minute
+_AUTOCOMPLETE_RATE_CAPACITY: float = 30.0
+_AUTOCOMPLETE_RATE_REFILL_PER_SEC: float = 2.0
 _RATE_MAX_BUCKETS: int = 1024  # bound memory against IP spoof floods
 _RATELOCK = threading.Lock()
 _RATE_BUCKETS: OrderedDict[str, _TokenBucket] = OrderedDict()
@@ -9055,29 +9255,34 @@ def _is_rate_limiting_enabled() -> bool:
     return limiter_val not in ("0", "false", "off", "no", "disable", "disabled")
 
 
-def _rate_limit_check(client_id: str) -> bool:
+def _rate_limit_check(
+    client_id: str,
+    *,
+    capacity: float | None = None,
+    refill: float | None = None,
+) -> bool:
     """Take one token for ``client_id``; return True when allowed."""
     if not _is_rate_limiting_enabled():
         return True
-    capacity = _get_rate_capacity()
-    refill = _get_rate_refill()
+    eff_cap = _get_rate_capacity() if capacity is None else max(1.0, capacity)
+    eff_refill = _get_rate_refill() if refill is None else max(_MIN_RATE_REFILL_PER_SEC, refill)
     with _RATELOCK:
         now = time.monotonic()
         bucket = _RATE_BUCKETS.get(client_id)
         if bucket is None:
             if len(_RATE_BUCKETS) >= _RATE_MAX_BUCKETS:
-                stale_cutoff = now - (capacity / refill) if refill > 0 else now - 60.0
+                stale_cutoff = now - (eff_cap / eff_refill) if eff_refill > 0 else now - 60.0
                 for stale_key in [k for k, v in _RATE_BUCKETS.items() if v.updated < stale_cutoff]:
                     del _RATE_BUCKETS[stale_key]
                 # O(1) LRU eviction via OrderedDict instead of sorting under _RATELOCK.
                 while len(_RATE_BUCKETS) >= _RATE_MAX_BUCKETS:
                     _RATE_BUCKETS.popitem(last=False)
-            bucket = _TokenBucket(capacity, now)
+            bucket = _TokenBucket(eff_cap, now)
             _RATE_BUCKETS[client_id] = bucket
         else:
             _RATE_BUCKETS.move_to_end(client_id)
         elapsed = max(0.0, now - bucket.updated)
-        bucket.tokens = min(capacity, bucket.tokens + elapsed * refill)
+        bucket.tokens = min(eff_cap, bucket.tokens + elapsed * eff_refill)
         bucket.updated = now
         if bucket.tokens >= 1.0:
             bucket.tokens -= 1.0
@@ -9468,9 +9673,16 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             or (request.method == "POST" and norm_path in _POST_RATE_LIMITED_PATHS)
         ):
             client_id = _rate_limit_client_id()
-            if not _rate_limit_check(client_id):
-                refill_rate = _get_rate_refill()
-                raw_retry = (1.0 / refill_rate) if (math.isfinite(refill_rate) and refill_rate > 0) else 2.0
+            if norm_path == "/autocompleter":
+                bucket_key = f"ac:{client_id}"
+                eff_cap = _AUTOCOMPLETE_RATE_CAPACITY
+                eff_refill = _AUTOCOMPLETE_RATE_REFILL_PER_SEC
+            else:
+                bucket_key = client_id
+                eff_cap = _get_rate_capacity()
+                eff_refill = _get_rate_refill()
+            if not _rate_limit_check(bucket_key, capacity=eff_cap, refill=eff_refill):
+                raw_retry = (1.0 / eff_refill) if (math.isfinite(eff_refill) and eff_refill > 0) else 2.0
                 retry_after = max(1, min(3600, round(raw_retry))) if math.isfinite(raw_retry) else 3600
                 resp = jsonify({"error": "Rate limit exceeded", "retry_after": retry_after})
                 resp.status_code = 429

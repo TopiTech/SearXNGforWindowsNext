@@ -221,6 +221,14 @@ _ACADEMIC_ASCII_RE = re.compile(
 _FINANCE_ASCII_RE = re.compile(r"\b(?:10-[kq]|earnings|sec\s+filing)\b", re.IGNORECASE)
 
 
+_RESEARCH_CUE_RE = re.compile(
+    r"\b(?:architecture|deep\s+dive|survey|benchmark|internals|comparison|overview|evaluation|"
+    r"cve-\d{4}-\d+|cve|advisory|vulnerability|owasp|rfc\s*\d+|protocol|spec(?:ification)?)\b|"
+    r"設計|仕組み|内部構造|アーキテクチャ|脆弱性|仕様|ベンチマーク|評価",
+    re.IGNORECASE,
+)
+
+
 def resolve_vertical_route(
     *,
     intent: str = "",
@@ -243,6 +251,8 @@ def resolve_vertical_route(
         vertical = "academic"
     elif any(k in q_low for k in ("決算", "有価証券報告書")) or bool(_FINANCE_ASCII_RE.search(q_low)):
         vertical = "finance"
+    elif intent_norm == "research":
+        vertical = "research" if _RESEARCH_CUE_RE.search(q_low) else "general"
     else:
         vertical = _INTENT_MAP.get(intent_norm, "general")
 

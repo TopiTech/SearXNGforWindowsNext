@@ -1427,6 +1427,54 @@ class TestComprehensiveReviewAgenticRegressions(unittest.TestCase):
         sc_out = agentic_search._coerce_scrape_result({"error": "x-api-key: myApiKey999 denied"})
         self.assertNotIn("myApiKey999", sc_out["error"])
 
+    def test_domain_scorer_merges_www_duplicates_and_propagates_unresponsive(self) -> None:
+        scorer = agentic_search.DomainScorer()
+        raw = [
+            {
+                "title": "ラーメン山岡家 公式サイト",
+                "url": "https://www.yamaokaya.com/",
+                "content": "公式",
+                "score": 6.0,
+                "engine": "bing",
+                "engines": ["bing", "yahoo"],
+            },
+            {
+                "title": "ラーメン山岡家",
+                "url": "https://yamaokaya.com",
+                "content": "ラーメン山岡家の公式サイトです。店舗情報やメニューを掲載しています。",
+                "score": 5.0,
+                "engine": "keenable",
+                "engines": ["keenable"],
+            },
+            {
+                "title": "山岡家 - Wikipedia",
+                "url": "https://ja.wikipedia.org/wiki/%E5%B1%B1%E5%B2%A1%E5%AE%B6",
+                "content": "丸千代山岡家が運営するラーメンチェーン。",
+                "score": 7.5,
+                "engine": "wikipedia",
+                "engines": ["wikipedia"],
+            },
+        ]
+        items = scorer.score_results(raw, intent="general")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].domain, "yamaokaya.com")
+        self.assertEqual(items[0].source, "bing, keenable, yahoo")
+        self.assertIn("店舗情報", items[0].content)
+
+        res = agentic_search.execute_unified_search(
+            query="山岡家",
+            search_func=lambda **_kw: {
+                "results": raw,
+                "unresponsive_engines": [["mojeek", "Access denied"]],
+            },
+            scrape_func=lambda *_a, **_k: {},
+            mode="classic",
+            max_results=10,
+        )
+        self.assertTrue(res.get("partial"))
+        self.assertEqual(res.get("unresponsive_engines"), [["mojeek", "Access denied"]])
+        self.assertEqual(res.get("engines_used"), ["bing", "keenable", "wikipedia", "yahoo"])
+
 
 if __name__ == "__main__":
     unittest.main()

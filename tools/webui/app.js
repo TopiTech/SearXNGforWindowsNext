@@ -1841,7 +1841,7 @@
             var badgeGroup = document.createElement('div');
             badgeGroup.className = 'card-badge-group';
 
-            var engName = item.engine || item.source;
+            var engName = item.source || item.engine;
             if (engName) {
               var engPill = document.createElement('span');
               engPill.className = 'pill pill-accent';
@@ -1929,7 +1929,7 @@
           var badgeGroup = document.createElement('div');
           badgeGroup.className = 'card-badge-group';
 
-          var engName = item.engine || item.source;
+          var engName = item.source || item.engine;
           if (engName) {
             var engPill = document.createElement('span');
             engPill.className = 'pill pill-accent';
@@ -2089,9 +2089,17 @@
             }
             if (telPill) {
               telPill.hidden = false;
+              var unrespHtml = '';
+              if (res.unresponsive_engines && res.unresponsive_engines.length) {
+                var unrespText = res.unresponsive_engines.map(function (u) {
+                  return Array.isArray(u) ? (u[0] + (u[1] ? ' (' + u[1] + ')' : '')) : String(u);
+                }).join(', ');
+                unrespHtml = ' <span class="pill pill-amber" title="' + escapeHtml(unrespText) + '">一部エンジン停止: ' + escapeHtml(res.unresponsive_engines.length) + '件</span>';
+              }
               telPill.innerHTML = '取得: ' + escapeHtml(res.results_count || 0) + '件 (' + escapeHtml(res.elapsed_ms || 0) + ' ms)' +
                 (cat ? ' &middot; カテゴリー: ' + escapeHtml(cat) : '') +
-                (tr ? ' &middot; 期間: ' + escapeHtml(tr) : '');
+                (tr ? ' &middot; 期間: ' + escapeHtml(tr) : '') +
+                unrespHtml;
             }
 
             // Direct answers box
@@ -2425,7 +2433,7 @@
               e.status === 'suspended' ? 'dot-suspended' : (e.enabled ? 'dot-online' : 'dot-disabled')
             );
             if (e.status === 'suspended') {
-              dot.title = '一時停止 / レート制限中 (' + (e.suspend_remaining_sec || 0) + 's 残り)';
+              dot.title = '一時停止 / レート制限中 (' + (e.suspend_remaining_sec || 0) + 's 残り)' + (e.suspend_reason ? ' — ' + e.suspend_reason : '');
             } else if (e.enabled) {
               dot.title = '稼働中';
             } else {

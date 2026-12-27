@@ -3279,6 +3279,16 @@ class TestLayerBCFixes(unittest.TestCase):
             svc.search("python asyncio", mode="balanced")
         self.assertTrue(real_fut.cancelled())
 
+    def test_vertical_routing_keeps_generic_entities_general(self) -> None:
+        from engine_router import resolve_vertical_route
+        from query_pipeline import QueryProcessor
+
+        # Preserve classify_intent fallback contract while keeping generic entity routing in general vertical.
+        self.assertEqual(QueryProcessor.classify_intent("a" * 20000), "research")
+        self.assertEqual(resolve_vertical_route(intent="research", query_text="山岡家").vertical, "general")
+        self.assertEqual(resolve_vertical_route(intent="research", query_text="CVE-2024-1234").vertical, "research")
+        self.assertEqual(resolve_vertical_route(intent="research", query_text="Python asyncio internals").vertical, "research")
+
 
 if __name__ == "__main__":
     unittest.main()

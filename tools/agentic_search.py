@@ -556,13 +556,57 @@ class DomainScorer:
         raw_results: list[dict[str, Any]],
         include_domains: list[str] | None = None,
         exclude_domains: list[str] | None = None,
+        intent: str = "general",
     ) -> list[SearchResultItem]:
         """Filter and score raw search results, returning ordered items."""
         inc_set = set(parse_domain_list(include_domains))
         exc_set = set(parse_domain_list(exclude_domains))
 
+        def _extract_engines(row: dict[str, Any]) -> list[str]:
+            names: list[str] = []
+            raw_engs = row.get("engines")
+            if isinstance(raw_engs, (list, tuple, set)):
+                for e in raw_engs:
+                    es = str(e or "").strip()
+                    if es and es not in names:
+                        names.append(es)
+            for key in ("engine", "source"):
+                val = str(row.get(key) or "").strip()
+                if val:
+                    for part in val.split(","):
+                        ps = part.strip()
+                        if ps and ps not in names:
+                            names.append(ps)
+            return names
+
+        def _parse_raw_score(raw_score: Any) -> float | None:
+            score_val = None
+            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                try:
+                    score_val = float(raw_score)
+                except OverflowError:
+                    pass
+            elif isinstance(raw_score, str):
+                try:
+                    score_val = float(raw_score)
+                except ValueError, OverflowError:
+                    pass
+            if score_val is not None and math.isfinite(score_val) and score_val > 0:
+                return score_val
+            return None
+
+        max_raw_score = 0.0
+        for row in raw_results:
+            if isinstance(row, dict):
+                sv = _parse_raw_score(row.get("score"))
+                if sv is not None and sv > max_raw_score:
+                    max_raw_score = sv
+
+        is_general_intent = (intent or "general").strip().lower() in ("general", "factual", "local", "navigation", "")
+        has_custom_boost = self.boost_domains != DEFAULT_BOOST_DOMAINS
+
         items: list[SearchResultItem] = []
-        seen_keys: set[str] = set()
+        seen_by_key: dict[str, tuple[SearchResultItem, set[str], float, float]] = {}
         total = len(raw_results)
 
         for rank, r in enumerate(raw_results):
@@ -578,9 +622,20 @@ class DomainScorer:
             if parsed_u.scheme.lower() not in ("http", "https") or not parsed_u.netloc:
                 continue
             dedup_k = get_dedup_key(url) or url
-            if dedup_k in seen_keys:
+            row_engines = _extract_engines(r)
+
+            if dedup_k in seen_by_key:
+                existing_item, existing_engs, existing_base, existing_dw = seen_by_key[dedup_k]
+                new_engs = [e for e in row_engines if e not in existing_engs]
+                if new_engs:
+                    existing_engs.update(new_engs)
+                    existing_item.source = ", ".join(sorted(existing_engs))
+                    consensus_mult = min(1.30, 1.0 + 0.08 * max(0, len(existing_engs) - 1))
+                    existing_item.score = existing_base * existing_dw * consensus_mult
+                cand_content = str(r.get("content") or "").strip()
+                if len(cand_content) > len(existing_item.content):
+                    existing_item.content = cand_content
                 continue
-            seen_keys.add(dedup_k)
 
             dom = extract_domain(url)
 
@@ -592,27 +647,28 @@ class DomainScorer:
             if exc_set and any(dom == target or dom.endswith("." + target) for target in exc_set):
                 continue
 
-            # Base score inversely proportional to original rank: 1.0 down to 0.1
+            # Base score inversely proportional to original rank: 1.0 down to 0.3
             base_score = 1.0 - (rank / max(total, 1)) * 0.7
 
-            # Engine score if provided by SearXNG
-            raw_score = r.get("score")
-            score_val = None
-            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
-                try:
-                    score_val = float(raw_score)
-                except OverflowError:
-                    pass
-            elif isinstance(raw_score, str):
-                try:
-                    score_val = float(raw_score)
-                except ValueError, OverflowError:
-                    pass
-            if score_val is not None and not math.isnan(score_val) and not math.isinf(score_val) and score_val > 0:
-                base_score = (base_score + min(score_val, 5.0) / 5.0) / 2.0
+            # Engine score if provided by SearXNG (normalized relative to top hit when > 5.0
+            # so rank separation between official #1 and lower results is preserved).
+            score_val = _parse_raw_score(r.get("score"))
+            if score_val is not None:
+                norm_raw = (score_val / max_raw_score) if max_raw_score > 5.0 else (min(score_val, 5.0) / 5.0)
+                base_score = (base_score + norm_raw) / 2.0
 
             dom_weight = self.get_domain_weight(dom)
-            final_score = base_score * dom_weight
+            if is_general_intent and not has_custom_boost and dom_weight > 1.0:
+                # For general/entity queries, keep domain authority gentle so Wikipedia
+                # or generic portals don't leapfrog the consensus #1 official website.
+                if dom == "wikipedia.org" or dom.endswith(".wikipedia.org"):
+                    dom_weight = 1.05
+                else:
+                    dom_weight = 1.0 + (dom_weight - 1.0) * 0.25
+
+            eng_set = set(row_engines)
+            consensus_mult = min(1.30, 1.0 + 0.08 * max(0, len(eng_set) - 1))
+            final_score = base_score * dom_weight * consensus_mult
 
             # Auto-detect youtube thumbnail if missing
             thumb = str(r.get("thumbnail") or "").strip()
@@ -623,12 +679,13 @@ class DomainScorer:
                 if yt_match:
                     thumb = f"https://i.ytimg.com/vi/{yt_match.group(1)}/hqdefault.jpg"
 
+            source_label = ", ".join(sorted(eng_set)) if eng_set else str(r.get("source") or r.get("engine") or "").strip()
             item = SearchResultItem(
                 title=str(r.get("title") or "").strip() or "Untitled",
                 url=url,
                 domain=dom,
                 content=str(r.get("content") or "").strip(),
-                source=str(r.get("source") or r.get("engine") or "").strip(),
+                source=source_label,
                 score=final_score,
                 published_date=str(r.get("published_date") or r.get("publishedDate") or "").strip(),
                 img_src=img_src,
@@ -641,6 +698,7 @@ class DomainScorer:
                 category=str(r.get("category") or "").strip(),
                 engine=str(r.get("engine") or r.get("source") or "").strip(),
             )
+            seen_by_key[dedup_k] = (item, eng_set, base_score, dom_weight)
             items.append(item)
 
         # Sort by final score descending
@@ -1727,9 +1785,27 @@ def execute_unified_search(
         else ("Fast Search Results" if norm_mode == "fast" else "Deep Search Results")
     )
 
+    unresponsive_raw = search_res.get("unresponsive_engines")
+    unresponsive_engines = unresponsive_raw if isinstance(unresponsive_raw, list) else []
+    res_warnings: list[str] = [str(w).strip() for w in (search_res.get("warnings") or []) if str(w).strip()]
+    if unresponsive_engines:
+        unresp_labels: list[str] = []
+        for entry in unresponsive_engines:
+            if isinstance(entry, (list, tuple)) and entry:
+                e_name = str(entry[0] or "").strip()
+                e_reason = str(entry[1] if len(entry) > 1 else "error").strip()
+                if e_name:
+                    unresp_labels.append(f"{e_name} ({e_reason})")
+            elif isinstance(entry, str) and entry.strip():
+                unresp_labels.append(entry.strip())
+        if unresp_labels:
+            warn_msg = "Unresponsive/limited engines: " + ", ".join(unresp_labels)
+            if warn_msg not in res_warnings:
+                res_warnings.append(warn_msg)
+
     if not raw_results:
         empty_md = f"## {header_label}: `{clean_q}`\n\n該当する検索結果が見つかりませんでした。"
-        return {
+        empty_out: dict[str, Any] = {
             "mode": norm_mode,
             "search_depth": norm_depth,
             "query": clean_q,
@@ -1746,6 +1822,12 @@ def execute_unified_search(
             "markdown": empty_md,
             "rag_prompt": TokenBudgeter.build_rag_prompt(clean_q, empty_md),
         }
+        if unresponsive_engines:
+            empty_out["unresponsive_engines"] = unresponsive_engines
+            empty_out["partial"] = True
+        if res_warnings:
+            empty_out["warnings"] = res_warnings
+        return empty_out
 
     # Domain authority & spam filtering
     scorer = DomainScorer()
@@ -1753,6 +1835,7 @@ def execute_unified_search(
         raw_results,
         include_domains=final_inc,
         exclude_domains=final_exc,
+        intent=intent,
     )
     top_candidates = scored_items[:max_res]
 
@@ -1817,7 +1900,7 @@ def execute_unified_search(
     est_tokens = TokenBudgeter.estimate_tokens(packed_markdown)
     scraped_count = sum(1 for it in top_candidates if it.is_scraped)
 
-    return {
+    out_payload: dict[str, Any] = {
         "mode": norm_mode,
         "search_depth": norm_depth,
         "query": clean_q,
@@ -1834,6 +1917,22 @@ def execute_unified_search(
         "markdown": packed_markdown,
         "rag_prompt": TokenBudgeter.build_rag_prompt(clean_q, packed_markdown),
     }
+    engines_used_set: set[str] = set()
+    for it in top_candidates:
+        for part in (it.source or it.engine or "").split(","):
+            ps = part.strip()
+            if ps:
+                engines_used_set.add(ps)
+    if engines_used_set:
+        out_payload["engines_used"] = sorted(engines_used_set)
+    if unresponsive_engines:
+        out_payload["unresponsive_engines"] = unresponsive_engines
+        out_payload["partial"] = True
+    if search_res.get("partial"):
+        out_payload["partial"] = True
+    if res_warnings:
+        out_payload["warnings"] = res_warnings
+    return out_payload
 
 
 def execute_deep_search(

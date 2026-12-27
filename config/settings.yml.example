@@ -271,7 +271,7 @@ engines:
     paging: true
     categories: [general, web]
     brave_category: search
-    disabled: false
+    disabled: true
 
   - name: brave.images
     engine: brave
@@ -308,6 +308,13 @@ engines:
     engine: mojeek
     weight: 0.85
     categories: [general, web]
+    disabled: true
+
+  - name: keenable
+    engine: keenable
+    shortcut: kn
+    weight: 1.1
+    categories: [general, web]
     disabled: false
 
   - name: qwant
@@ -321,13 +328,14 @@ engines:
   - name: yahoo
     engine: yahoo
     shortcut: yh
+    weight: 0.85
     categories: [general, web]
-    disabled: true
+    disabled: false
 
   - name: wikipedia
     engine: wikipedia
     shortcut: wp
-    weight: 1.2
+    weight: 0.85
     display_type: ["infobox", "list"]
     categories: [general]
     disabled: false
@@ -398,7 +406,7 @@ engines:
     engine: duckduckgo
     shortcut: ddg
     weight: 1.0
-    disabled: false
+    disabled: true
 
   # Engines marked inactive due to persistent CAPTCHA / anti-bot blocking (saves startup RAM)
   - name: baidu

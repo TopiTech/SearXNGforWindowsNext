@@ -36,7 +36,7 @@ from external_engines import fetch_official_api_results, has_official_apis_confi
 from lexical_rerank import LexicalReranker, MultilingualTokenizer
 from passage_chunker import EvidencePassage, HeadingPassageChunker, HTMLMetadataExtractor, SecurityScanner
 from query_pipeline import QueryProcessor
-from rank_fusion import ReciprocalRankFusion, ScoreComponents
+from rank_fusion import FusionConfig, ReciprocalRankFusion, ScoreComponents
 from retrieval_cache import RetrievalCache
 from retrieval_models import (
     BUDGETS,
@@ -61,13 +61,16 @@ _DEFAULT_WEIGHTS: dict[str, float] = {
 }
 
 _INTENT_WEIGHTS: dict[str, dict[str, float]] = {
+    "general": {"fusion": 0.48, "lexical": 0.24, "semantic": 0.14, "source_quality": 0.06, "freshness": 0.08},
+    "factual": {"fusion": 0.48, "lexical": 0.24, "semantic": 0.14, "source_quality": 0.06, "freshness": 0.08},
+    "local": {"fusion": 0.48, "lexical": 0.24, "semantic": 0.14, "source_quality": 0.06, "freshness": 0.08},
     "fresh": {"fusion": 0.28, "lexical": 0.24, "semantic": 0.14, "source_quality": 0.12, "freshness": 0.22},
     "news": {"fusion": 0.28, "lexical": 0.24, "semantic": 0.14, "source_quality": 0.12, "freshness": 0.22},
     "code": {"fusion": 0.30, "lexical": 0.34, "semantic": 0.15, "source_quality": 0.15, "freshness": 0.06},
     "howto": {"fusion": 0.30, "lexical": 0.34, "semantic": 0.15, "source_quality": 0.15, "freshness": 0.06},
     "academic": {"fusion": 0.30, "lexical": 0.26, "semantic": 0.20, "source_quality": 0.18, "freshness": 0.06},
     "research": {"fusion": 0.30, "lexical": 0.26, "semantic": 0.20, "source_quality": 0.18, "freshness": 0.06},
-    "navigation": {"fusion": 0.40, "lexical": 0.32, "semantic": 0.12, "source_quality": 0.12, "freshness": 0.04},
+    "navigation": {"fusion": 0.46, "lexical": 0.28, "semantic": 0.12, "source_quality": 0.08, "freshness": 0.06},
 }
 
 
@@ -122,7 +125,7 @@ class RetrievalService:
             if RetrievalService._shared_query_processor is None:
                 RetrievalService._shared_query_processor = QueryProcessor()
                 RetrievalService._shared_deduplicator = ResultDeduplicator()
-                RetrievalService._shared_rank_fusion = ReciprocalRankFusion()
+                RetrievalService._shared_rank_fusion = ReciprocalRankFusion(config=FusionConfig(rrf_k=20))
                 RetrievalService._shared_lexical_reranker = LexicalReranker()
                 RetrievalService._shared_passage_chunker = HeadingPassageChunker()
 
@@ -1412,6 +1415,8 @@ class RetrievalService:
             eff_freshness_q = processed_q.freshness or ("month" if route.vertical == "news" else None)
             if self._has_explicit_weights:
                 w = self.score_weights
+            elif route.vertical == "general" and processed_q.intent == "research":
+                w = _INTENT_WEIGHTS["general"]
             else:
                 w = _INTENT_WEIGHTS.get(route.vertical) or _INTENT_WEIGHTS.get(processed_q.intent) or self.score_weights
             for item in candidate_items:

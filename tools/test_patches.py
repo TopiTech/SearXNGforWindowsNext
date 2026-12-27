@@ -4260,7 +4260,7 @@ class TestUnit4RegressionFixes(unittest.TestCase):
             "            self.logger.debug(e.message)\n"
         )
         patched = apply_patches.patch_online_captcha(raw_online, "online.py")
-        self.assertIn("retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)", patched)
+        self.assertIn("retry_after if e.suspended_time is None else max(e.suspended_time, retry_after)", patched)
         self.assertEqual(apply_patches.patch_online_captcha("unrelated content", "online.py"), "unrelated content")
 
         raise_src = 'def f(resp):\n    raise SearxEngineCaptchaException(message="oops ) paren")  # ) comment\n'
@@ -4960,8 +4960,10 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
             "                    return self.patch_response(response, do_raise_for_httperror)\n"
         )
         v3 = apply_patches.patch_network_resilience(v2, "network.py")
-        self.assertIn("# --- SXNG Network 429 Resilience v5 ---", v3)
+        self.assertIn("# --- SXNG Network 429 Resilience v6 ---", v3)
         self.assertIn("response.status_code in (403, 405)", v3)
+        self.assertIn("return self.patch_response(response, do_raise_for_httperror)", v3)
+        self.assertNotIn("kwargs_clients['impersonate'] =", v3)
         self.assertIn("captcha-delivery.com", v3)
         self.assertIn('self._logger.debug("HTTP Request denied:', v3)
         self.assertEqual(apply_patches.patch_network_resilience(v3, "network.py"), "ALREADY_APPLIED")
@@ -5040,26 +5042,26 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
     def test_network_resilience_v4_proxy_pool_and_challenge_detection(self) -> None:
         src = self._full_v4_network_source()
         v4 = apply_patches.patch_network_resilience(src, "network.py")
-        self.assertIn("# --- SXNG Network 429 Resilience v5 ---", v4)
+        self.assertIn("# --- SXNG Network 429 Resilience v6 ---", v4)
         self.assertIn("_CHALLENGE_MARKERS", v4)
         self.assertIn("Our systems have detected unusual traffic", v4)
         self.assertIn("cf-turnstile", v4)
         self.assertIn("px-captcha", v4)
+        self.assertIn("id=\"challenge-form\"", v4)
         self.assertIn("def _get_proxy_pool", v4)
         self.assertIn("def _pick_pool_proxy", v4)
         self.assertIn("def _penalize_proxy", v4)
         self.assertIn("def _reward_proxy", v4)
         self.assertIn("_pool_proxy = _pick_pool_proxy()", v4)
         self.assertIn("proxies = (('all://', _pool_proxy),)", v4)
-        self.assertIn("_did_proxy_switch = False", v4)
-        self.assertIn("_switched_proxy", v4)
-        self.assertIn("Rotated egress proxy", v4)
+        self.assertIn("return self.patch_response(response, do_raise_for_httperror)", v4)
+        self.assertNotIn("kwargs_clients['impersonate'] =", v4)
         self.assertEqual(apply_patches.patch_network_resilience(v4, "network.py"), "ALREADY_APPLIED")
 
     def test_network_resilience_v3_to_v4_upgrade_path(self) -> None:
         v3 = self._v3_network_source()
         v4 = apply_patches.patch_network_resilience(v3, "network.py")
-        self.assertIn("# --- SXNG Network 429 Resilience v5 ---", v4)
+        self.assertIn("# --- SXNG Network 429 Resilience v6 ---", v4)
         self.assertIn("_CHALLENGE_MARKERS", v4)
         self.assertIn("_pick_pool_proxy", v4)
         self.assertIn("_penalize_proxy(getattr(client, '_sxng_proxy_url', None), base=15.0, cap=120.0)", v4)
@@ -5924,9 +5926,10 @@ class TestLayer2AndF101Regressions(unittest.TestCase):
         self.assertLess(rf_slice.index('"..", "..", "..", "..", ".."'), rf_slice.index("getcwd()"))
         self.assertIn("utf-8-sig", rf_slice)
         self.assertIn("UnicodeDecodeError", rf_slice)
-        # 403/405 branch checks _to_ok
+        # v6 403/405 branch fails fast without retrying or rotating TLS impersonation profile
         b403 = v5[v5.index("if response.status_code in (403, 405):") : v5.index("if self.is_valid_response")]
-        self.assertIn("if _to_ok and (_ra is None or _ra <= 2.5):", b403)
+        self.assertIn("return self.patch_response(response, do_raise_for_httperror)", b403)
+        self.assertNotIn("impersonate", b403)
         # Execute _is_proxy_error and verify invalid UTF-8 file is handled without crash
         start = v5.index("# --- SXNG Proxy Pool Rotation (v4) ---")
         end = v5.index("def _parse_short_retry_after")
@@ -6337,6 +6340,152 @@ class TestLayer2AndF101Regressions(unittest.TestCase):
         self.assertIn("            _cl = _hit_cl\n", upgraded_v5)
         self.assertNotIn("        _cl = self._clients[key]\n", upgraded_v5)
         self.assertEqual(apply_patches.patch_network_resilience(upgraded_v5, "network.py"), "ALREADY_APPLIED")
+
+
+class TestSearchQualityAndAntiBotHardening(unittest.TestCase):
+    """Regressions for merged source attribution, Brave URL filter, DDG CAPTCHA backoff, and anti-bot v2/v6."""
+
+    def test_webutils_format_source_prefers_merged_engines(self) -> None:
+        patched = apply_patches.patch_webutils("def get_themes(p):\n    return []\n", "webutils.py")
+        mod = _load_snippet(
+            patched,
+            "def get_json_lite_response",
+            "\ndef get_themes",
+            preamble="import json\nimport logging\nlogger = logging.getLogger('test')\nJSONEncoder = json.JSONEncoder\n",
+        )
+        fn = mod.get_json_lite_response
+        sq = types.SimpleNamespace(query="山岡家")
+        rc = types.SimpleNamespace(
+            results=[
+                {"title": "Official", "url": "https://www.yamaokaya.com/", "engine": "bing", "engines": {"bing", "keenable", "yahoo"}},
+                {"title": "Single", "url": "https://example.org/", "engine": "bing"},
+            ],
+            suggestions=[],
+            corrections=[],
+            answers=[],
+            infoboxes=[],
+        )
+        payload = json.loads(fn(sq, rc))
+        self.assertEqual(payload["results"][0]["source"], "bing, keenable, yahoo")
+        self.assertEqual(payload["results"][0]["engines"], ["bing", "keenable", "yahoo"])
+        self.assertEqual(payload["results"][1]["source"], "bing")
+
+    def test_brave_engine_drops_relative_and_empty_host_urls(self) -> None:
+        src = (
+            "enable_http3 = True\n"
+            "def _parse_results(parse_func, resp):\n"
+            "    results = EngineResults()\n"
+            '    json_resp = {"results": [{"url": "/go/v1/abc"}, {"url": "http:///go/v1/def"}, {"url": "https://ok.example/page"}]}\n'
+            '    json_results: list[dict[str, t.Any]] = json_resp["results"]\n'
+            "    for result in json_results:\n"
+            "        results.add(parse_func(result))\n"
+            "    return results\n"
+        )
+        patched = apply_patches.patch_brave_engine(src, "brave.py")
+        self.assertIn("enable_http3 = False", patched)
+        self.assertIn("# --- SXNG Brave invalid URL filter ---", patched)
+        self.assertEqual(apply_patches.patch_brave_engine(patched, "brave.py"), "ALREADY_APPLIED")
+
+        class _ER:
+            def __init__(self) -> None:
+                self.items: list[t.Any] = []
+
+            def add(self, item: t.Any) -> None:
+                self.items.append(item)
+
+        import typing as t
+
+        mod = _load_code_module(
+            patched,
+            "_brave_filter_test",
+            {"t": t, "EngineResults": _ER},
+        )
+        res = mod._parse_results(lambda r: types.SimpleNamespace(url=r["url"]), None)
+        self.assertEqual([x.url for x in res.items], ["https://ok.example/page"])
+
+    def test_duckduckgo_captcha_backoff_and_idempotency(self) -> None:
+        src = (
+            "def is_ddg_captcha(dom):\n    return True\n"
+            "def response(resp):\n"
+            "    if is_ddg_captcha(doc):\n"
+            "        # set suspend time to zero is OK --> ddg does not block the IP\n"
+            "        raise SearxEngineCaptchaException(suspended_time=0, message=f\"CAPTCHA ({params['data'].get('kl')})\")\n"
+        )
+        patched = apply_patches.patch_duckduckgo_captcha(src, "duckduckgo.py")
+        self.assertNotIn("suspended_time=0", patched)
+        self.assertIn("suspended_time=None", patched)
+        self.assertIn("_exc.response = resp", patched)
+        self.assertEqual(apply_patches.patch_duckduckgo_captcha(patched, "duckduckgo.py"), "ALREADY_APPLIED")
+
+    def test_raise_for_httperror_v2_recaptcha_and_large_error_body(self) -> None:
+        src = (
+            'def raise_for_recaptcha(resp: "SXNG_Response"):\n'
+            '    if resp.status_code == 503 and \'"https://www.google.com/recaptcha/\' in resp.text:\n'
+            "        raise SearxEngineCaptchaException(message='ReCAPTCHA')\n"
+            'def raise_for_httperror(resp: "SXNG_Response") -> None:\n'
+            "    if resp.status_code and resp.status_code >= 400:\n"
+            "        raise_for_captcha(resp)\n"
+        )
+        patched = apply_patches.patch_raise_for_httperror(src, "raise_for_httperror.py")
+        self.assertIn("SXNG Anti-Bot Block Page Detection v2", patched)
+        self.assertIn("resp.status_code in (403, 429, 503)", patched)
+        self.assertIn("text = text[:65536]", patched)
+        self.assertEqual(apply_patches.patch_raise_for_httperror(patched, "raise_for_httperror.py"), "ALREADY_APPLIED")
+
+        class _CaptchaExc(Exception):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args)
+                self.kwargs = kwargs
+
+        mod = _load_code_module(
+            patched,
+            "_rfh_v2_test",
+            {
+                "SXNG_Response": object,
+                "SearxEngineCaptchaException": _CaptchaExc,
+                "get_setting": lambda _k: 3600,
+                "raise_for_captcha": lambda r: None,
+            },
+        )
+        large_403 = types.SimpleNamespace(
+            status_code=403,
+            headers={"content-type": "text/html"},
+            text='<script src="https://www.google.com/recaptcha/api.js"></script>' + ("x" * 70000),
+        )
+        self.assertIsNotNone(mod.is_anti_bot_block_page(large_403))
+        with self.assertRaises(_CaptchaExc):
+            mod.raise_for_recaptcha(large_403)
+        normal_200 = types.SimpleNamespace(
+            status_code=200,
+            headers={"content-type": "text/html"},
+            text="<html><body>How recaptcha/api.js works " + ("<a href='#'>link</a>" * 6) + "</body></html>",
+        )
+        self.assertIsNone(mod.is_anti_bot_block_page(normal_200))
+
+    def test_online_captcha_upgrades_legacy_min_cap_to_max(self) -> None:
+        legacy = (
+            "def _parse_retry_after_header(resp):\n    return 5\n"
+            "class OnlineProcessor:\n"
+            "    def search(self):\n"
+            "        try:\n"
+            "            pass\n"
+            "        except SearxEngineCaptchaException as e:\n"
+            "            retry_after = _parse_retry_after_header(getattr(e, 'response', None))\n"
+            "            if retry_after is not None:\n"
+            "                e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)\n"
+            "        except SearxEngineTooManyRequestsException as e:\n"
+            "            if retry_after is not None:\n"
+            "                e.suspended_time = _jit if e.suspended_time is None else min(e.suspended_time, _jit)\n"
+            "        except SearxEngineAccessDeniedException as e:\n"
+            "            if retry_after is not None:\n"
+            "                e.suspended_time = _jit if e.suspended_time is None else min(e.suspended_time, _jit)\n"
+        )
+        upgraded = apply_patches.patch_online_captcha(legacy, "online.py")
+        self.assertNotEqual(upgraded, "ALREADY_APPLIED")
+        self.assertNotIn("min(e.suspended_time, retry_after)", upgraded)
+        self.assertNotIn("min(e.suspended_time, _jit)", upgraded)
+        self.assertIn("max(e.suspended_time, retry_after)", upgraded)
+        self.assertIn("max(e.suspended_time, _jit)", upgraded)
 
 
 if __name__ == "__main__":
