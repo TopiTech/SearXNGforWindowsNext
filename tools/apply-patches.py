@@ -970,7 +970,8 @@ def patch_webutils(content, path):
         and ("ensure_ascii=False" in fn_body or "def get_themes" not in content)
         and "d.get('title') or ''" in fn_body
         and ("unresponsive_engines" in fn_body or "def get_themes" not in content)
-        and "eng = d.get('engine', '')\n        if eng:\n            return str(eng)\n        engs = d.get('engines')" not in fn_body
+        and "eng = d.get('engine', '')\n        if eng:\n            return str(eng)\n        engs = d.get('engines')"
+        not in fn_body
     ):
         return "ALREADY_APPLIED"
 
@@ -3123,7 +3124,8 @@ def patch_online_captcha(content, path):
         and ("datetime.timezone.utc" in content or "return max(5, min(v, 900))" not in content)
         and ("hdr.isascii()" in content or "return max(5, min(v, 900))" not in content)
         and "e.suspended_time = min(e.suspended_time, retry_after)" not in content
-        and "e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)" not in content
+        and "e.suspended_time = retry_after if e.suspended_time is None else min(e.suspended_time, retry_after)"
+        not in content
         and "min(e.suspended_time, _jit)" not in content
         and "min(e.suspended_time, 900)" not in content
         and "utcnow" not in content
@@ -3957,11 +3959,11 @@ def patch_raise_for_httperror(content, path):
             1,
         )
         old_recaptcha = (
-            "def raise_for_recaptcha(resp: \"SXNG_Response\"):\n"
+            'def raise_for_recaptcha(resp: "SXNG_Response"):\n'
             "    if resp.status_code == 503 and '\"https://www.google.com/recaptcha/' in resp.text:\n"
         )
         new_recaptcha = (
-            "def raise_for_recaptcha(resp: \"SXNG_Response\"):\n"
+            'def raise_for_recaptcha(resp: "SXNG_Response"):\n'
             "    _rtxt = resp.text or ''\n"
             "    if resp.status_code in (403, 429, 503) and (\n"
             "        '\"https://www.google.com/recaptcha/' in _rtxt\n"
@@ -5949,18 +5951,18 @@ def patch_brave_engine(content: str, path: str) -> str:
         )
     if has_parse_fn and marker not in updated:
         old_loop = (
-            "    json_results: list[dict[str, t.Any]] = json_resp[\"results\"]\n"
+            '    json_results: list[dict[str, t.Any]] = json_resp["results"]\n'
             "    for result in json_results:\n"
             "        results.add(parse_func(result))\n"
         )
         new_loop = (
             "    " + marker + "\n"
             "    from urllib.parse import urlsplit as _sxng_urlsplit\n"
-            "    json_results: list[dict[str, t.Any]] = json_resp[\"results\"]\n"
+            '    json_results: list[dict[str, t.Any]] = json_resp["results"]\n'
             "    for result in json_results:\n"
             "        _item = parse_func(result)\n"
-            "        _u = _sxng_urlsplit(str(getattr(_item, \"url\", \"\") or \"\").strip())\n"
-            "        if _u.scheme.lower() in (\"http\", \"https\") and _u.hostname:\n"
+            '        _u = _sxng_urlsplit(str(getattr(_item, "url", "") or "").strip())\n'
+            '        if _u.scheme.lower() in ("http", "https") and _u.hostname:\n'
             "            results.add(_item)\n"
         )
         if old_loop in updated:

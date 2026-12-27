@@ -1401,7 +1401,12 @@ def _search_in_process(
 
         if not is_leader and event is not None and holder is not None:
             wait_s = 15.0
-            if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0:
+            if (
+                isinstance(timeout, (int, float))
+                and not isinstance(timeout, bool)
+                and math.isfinite(timeout)
+                and timeout > 0
+            ):
                 wait_s = max(0.5, min(30.0, float(timeout)))
             if event.wait(timeout=wait_s) and "result" in holder:
                 return copy.deepcopy(holder["result"])
@@ -1410,7 +1415,12 @@ def _search_in_process(
         try:
             res = _execute_uncached()
             if active_cache is not None:
-                if res.get("results") and not res.get("error") and not res.get("partial") and not res.get("unresponsive_engines"):
+                if (
+                    res.get("results")
+                    and not res.get("error")
+                    and not res.get("partial")
+                    and not res.get("unresponsive_engines")
+                ):
                     active_cache.put_search(cache_key, clean_query, res)
                 elif not res.get("results"):
                     stale = active_cache.get_search(cache_key, allow_stale=True)
@@ -2130,9 +2140,7 @@ def get_engines_settings_data(
                             p, "suspend_reason", ""
                         )
                         if raw_sr:
-                            suspend_reason = re.sub(r"[A-Za-z]:\\[^\s]+", "<path>", " ".join(str(raw_sr).split()))[
-                                :160
-                            ]
+                            suspend_reason = re.sub(r"[A-Za-z]:\\[^\s]+", "<path>", " ".join(str(raw_sr).split()))[:160]
 
         status = "suspended" if suspend_sec > 0 else ("online" if is_enabled else "disabled")
 

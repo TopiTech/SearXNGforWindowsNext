@@ -4863,8 +4863,12 @@ class TestLayer6And7Fixes(unittest.TestCase):
             calls.clear()
             gate.clear()
             out_list: list[dict[str, Any]] = []
-            t1 = threading.Thread(target=lambda: out_list.append(webui_next._search_in_process(fake_webapp, "coalesce q", count=5)))
-            t2 = threading.Thread(target=lambda: out_list.append(webui_next._search_in_process(fake_webapp, "coalesce q", count=5)))
+            t1 = threading.Thread(
+                target=lambda: out_list.append(webui_next._search_in_process(fake_webapp, "coalesce q", count=5))
+            )
+            t2 = threading.Thread(
+                target=lambda: out_list.append(webui_next._search_in_process(fake_webapp, "coalesce q", count=5))
+            )
             t1.start()
             time.sleep(0.05)
             t2.start()
@@ -4878,6 +4882,7 @@ class TestLayer6And7Fixes(unittest.TestCase):
     def test_autocompleter_uses_separate_rate_bucket_and_settings_exposes_suspend_reason(self) -> None:
         import time
         import types
+
         from flask import Flask
 
         app = Flask("test_ac_bucket")

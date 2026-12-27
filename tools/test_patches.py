@@ -5047,7 +5047,7 @@ class TestAutonomousFixCycleRegressions(unittest.TestCase):
         self.assertIn("Our systems have detected unusual traffic", v4)
         self.assertIn("cf-turnstile", v4)
         self.assertIn("px-captcha", v4)
-        self.assertIn("id=\"challenge-form\"", v4)
+        self.assertIn('id="challenge-form"', v4)
         self.assertIn("def _get_proxy_pool", v4)
         self.assertIn("def _pick_pool_proxy", v4)
         self.assertIn("def _penalize_proxy", v4)
@@ -6357,7 +6357,12 @@ class TestSearchQualityAndAntiBotHardening(unittest.TestCase):
         sq = types.SimpleNamespace(query="山岡家")
         rc = types.SimpleNamespace(
             results=[
-                {"title": "Official", "url": "https://www.yamaokaya.com/", "engine": "bing", "engines": {"bing", "keenable", "yahoo"}},
+                {
+                    "title": "Official",
+                    "url": "https://www.yamaokaya.com/",
+                    "engine": "bing",
+                    "engines": {"bing", "keenable", "yahoo"},
+                },
                 {"title": "Single", "url": "https://example.org/", "engine": "bing"},
             ],
             suggestions=[],
@@ -6420,7 +6425,7 @@ class TestSearchQualityAndAntiBotHardening(unittest.TestCase):
     def test_raise_for_httperror_v2_recaptcha_and_large_error_body(self) -> None:
         src = (
             'def raise_for_recaptcha(resp: "SXNG_Response"):\n'
-            '    if resp.status_code == 503 and \'"https://www.google.com/recaptcha/\' in resp.text:\n'
+            "    if resp.status_code == 503 and '\"https://www.google.com/recaptcha/' in resp.text:\n"
             "        raise SearxEngineCaptchaException(message='ReCAPTCHA')\n"
             'def raise_for_httperror(resp: "SXNG_Response") -> None:\n'
             "    if resp.status_code and resp.status_code >= 400:\n"

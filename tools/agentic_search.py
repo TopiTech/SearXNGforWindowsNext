@@ -679,7 +679,9 @@ class DomainScorer:
                 if yt_match:
                     thumb = f"https://i.ytimg.com/vi/{yt_match.group(1)}/hqdefault.jpg"
 
-            source_label = ", ".join(sorted(eng_set)) if eng_set else str(r.get("source") or r.get("engine") or "").strip()
+            source_label = (
+                ", ".join(sorted(eng_set)) if eng_set else str(r.get("source") or r.get("engine") or "").strip()
+            )
             item = SearchResultItem(
                 title=str(r.get("title") or "").strip() or "Untitled",
                 url=url,
