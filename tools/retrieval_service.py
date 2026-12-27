@@ -1053,7 +1053,7 @@ class RetrievalService:
         hint_domains: list[str] = (
             list(route.include_domains_hint) if not explicit_inc_domains and not all_exc_domains else []
         )
-        all_inc_domains: list[str] = sorted((explicit_inc_domains | set(hint_domains)) - set(all_exc_domains))
+        all_inc_domains: list[str] = sorted(explicit_inc_domains | set(hint_domains))
 
         # 2. Deterministic Query Expansion (budget-limited)
         expanded_q_list = self.query_processor.expand_query(processed_q, mode=norm_mode)

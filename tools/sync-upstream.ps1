@@ -65,7 +65,14 @@ function Assert-UpstreamRef {
         throw "Upstream ref contains control characters."
     }
 
-    & git check-ref-format --branch $Value 2>$null | Out-Null
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & git check-ref-format --branch $Value 2>$null | Out-Null
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Invalid upstream ref: $Value"
     }
@@ -180,14 +187,17 @@ function Invoke-GitAction {
     param([string[]]$GitArgs, [string]$WorkingDirectory)
     $displayArgs = $GitArgs | ForEach-Object { Remove-UrlCredentials $_ }
     Write-Host ("→ git " + ($displayArgs -join " ")) -ForegroundColor Cyan
-    Push-Location $WorkingDirectory
+    Push-Location -LiteralPath $WorkingDirectory
+    $prevEap = $ErrorActionPreference
     try {
+        $ErrorActionPreference = "Continue"
         & git @GitArgs
         if ($LASTEXITCODE -ne 0) {
             throw "git failed with exit code $LASTEXITCODE"
         }
     }
     finally {
+        $ErrorActionPreference = $prevEap
         Pop-Location
     }
 }
@@ -255,7 +265,7 @@ function Restore-SyncBackups {
     return (-not $hadError)
 }
 
-Push-Location $repoRoot
+Push-Location -LiteralPath $repoRoot
 
 try {
     Write-Host "Workspace configuration:" -ForegroundColor Cyan
@@ -482,8 +492,15 @@ synced_at=$(Get-Date -Format o)
     Write-Host ""
     Write-Host "Verifying AI-First UI and critical patch integrity..." -ForegroundColor Green
     try {
-        $depsReady = & $pythonExe -c "import idna, flask; print('OK')" 2>$null
-        $depsExit = $LASTEXITCODE
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $depsReady = & $pythonExe -c "import idna, flask; print('OK')" 2>$null
+            $depsExit = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+        }
         if ($depsExit -ne 0 -or $depsReady -ne "OK") {
             Write-Host "  Installing dependencies required for integrity verification..." -ForegroundColor Yellow
             $installArgs = @{}

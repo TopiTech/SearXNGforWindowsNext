@@ -135,7 +135,9 @@ class TestTier1ScrapeEndpoint(unittest.TestCase):
         import searxng_client
 
         payload = searxng_client.scrape("https://example.com", max_length=60, base_url=self.client.base_url)
+        self.assertNotIn("error", payload)
         self.assertIn("content", payload)
+        self.assertGreater(len(payload["content"]), 0)
         self.assertLessEqual(len(payload["content"]), 60)
         if payload.get("original_length", 0) > 60:
             self.assertTrue(payload.get("is_truncated"))

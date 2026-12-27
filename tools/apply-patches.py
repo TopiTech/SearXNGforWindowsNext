@@ -703,6 +703,7 @@ def patch_valkeydb(content, path):
     if (
         "def _windows_safe_current_user():" in content
         and "_user_name, _user_uid = _windows_safe_current_user()" in content
+        and 'if pwd is not None and hasattr(os, "getuid"):' not in content
     ):
         return "ALREADY_APPLIED"
 
@@ -767,9 +768,11 @@ def patch_valkeydb(content, path):
 
 def _windows_safe_current_user():
     """Get current user safely on Windows (where pwd module is unavailable)."""
-    if pwd is not None and hasattr(os, "getuid"):
+    _pwd = globals().get("pwd")
+    _getpwuid = getattr(_pwd, "getpwuid", None) if _pwd is not None else globals().get("getpwuid")
+    if _getpwuid is not None and hasattr(os, "getuid"):
         try:
-            _pw = pwd.getpwuid(os.getuid())
+            _pw = _getpwuid(os.getuid())
             return _pw.pw_name, _pw.pw_uid
         except (KeyError, OSError):
             pass
@@ -4105,7 +4108,10 @@ def patch_config_settings_yml_json_lite_format(content, path):
             not lines[insert_at - 1].strip() or lines[insert_at - 1].lstrip(" \t").startswith("#")
         ):
             insert_at -= 1
-        return "".join(lines[:insert_at]) + f"{item_indent}- json_lite{nl}" + "".join(lines[insert_at:])
+        prefix = "".join(lines[:insert_at])
+        if prefix and not prefix.endswith(("\n", "\r")):
+            prefix += nl
+        return prefix + f"{item_indent}- json_lite{nl}" + "".join(lines[insert_at:])
     if not found_formats:
         logger.debug("search.formats not configured in %s; inherits defaults including json_lite.", path)
     return "ALREADY_APPLIED"
@@ -5486,9 +5492,104 @@ def patch_network_resilience(content: str, path: str) -> str:
         if _old_h200_tail in out and "('<form id=\"challenge-form\"', 'anomaly')" not in out:
             out = out.replace(_old_h200_tail, _new_h200_tail, 1)
 
-        # 2) Remove TLS-profile rotation on 403/405/429/503 and fail fast on 403/405/challenges.
+        # 2) Remove TLS-profile rotation on 403/405/429/503 and fail fast on 403/405/challenges
+        #    while preserving proxy pool penalization and single-retry egress rotation.
+        #    Do NOT call await client.aclose() here: pooled AsyncClients may be shared concurrently.
         #    On 429/503 without a challenge page, retry at most once ONLY when the server sends Retry-After <= 2.5s.
         _v6_retry_block = (
+            "                _hard_ch = _is_hard_challenge_response(response)\n"
+            "                if response.status_code < 400 and not _hard_ch:\n"
+            "                    _reward_proxy(getattr(client, '_sxng_proxy_url', None))\n"
+            "                if response.status_code in (429, 503) or _hard_ch:\n"
+            "                    _pool_on = len(_get_proxy_pool()) > 1\n"
+            "                    self._cooldown_until = _sxng_net_time.monotonic() + (2.0 if _pool_on else 30.0)\n"
+            "                    _cur_proxy = getattr(client, '_sxng_proxy_url', None)\n"
+            "                    _switched_proxy = False\n"
+            "                    if _cur_proxy and _pool_on and not _did_proxy_switch:\n"
+            "                        _did_proxy_switch = True\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                        _switched_proxy = True\n"
+            "                    elif _cur_proxy:\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                    if _hard_ch:\n"
+            "                        if _switched_proxy:\n"
+            "                            self._logger.debug('Rotated egress proxy after challenge for %s', url)\n"
+            "                            await asyncio.sleep(_sxng_net_random.uniform(0.2, 0.5))\n"
+            "                            continue\n"
+            "                        return self.patch_response(response, do_raise_for_httperror)\n"
+            "                    if not _did_429_retry:\n"
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        _req_to = kwargs.get('timeout')\n"
+            "                        _to_ok = True\n"
+            "                        if isinstance(_req_to, (int, float)) and not isinstance(_req_to, bool) and _req_to > 0:\n"
+            "                            _to_ok = (_req_to - (response.elapsed.total_seconds() if getattr(response, 'elapsed', None) is not None else 0.0)) > (float(_ra if _ra is not None else 0.4) + 0.8)\n"
+            "                        if _to_ok and _ra is not None and _ra <= 2.5:\n"
+            "                            _wait_s = min(_ra, 2.0) + _sxng_net_random.uniform(0.1, 0.35)\n"
+            "                            _did_429_retry = True\n"
+            "                            self._logger.debug('Retrying %s after %s honoring Retry-After (wait %.2fs)', url, response.status_code, _wait_s)\n"
+            "                            if _switched_proxy:\n"
+            "                                continue\n"
+            "                            await asyncio.sleep(_wait_s)\n"
+            "                            continue\n"
+            "                    if _switched_proxy:\n"
+            "                        self._logger.debug('Rotated egress proxy after %s for %s', response.status_code, url)\n"
+            "                        await asyncio.sleep(_sxng_net_random.uniform(0.2, 0.5))\n"
+            "                        continue\n"
+            "                if response.status_code in (403, 405):\n"
+            "                    _cur_proxy = getattr(client, '_sxng_proxy_url', None)\n"
+            "                    if _cur_proxy and len(_get_proxy_pool()) > 1 and not _did_proxy_switch:\n"
+            "                        _did_proxy_switch = True\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                        self._logger.debug('Rotated egress proxy after %s for %s', response.status_code, url)\n"
+            "                        await asyncio.sleep(_sxng_net_random.uniform(0.15, 0.45))\n"
+            "                        continue\n"
+            "                    if _cur_proxy:\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                    return self.patch_response(response, do_raise_for_httperror)\n"
+        )
+        _start_anchor = "                _hard_ch = _is_hard_challenge_response(response)\n"
+        _end_anchor = "                if self.is_valid_response(response) or retries <= 0:\n"
+        _legacy_403_anchor = "                if response.status_code in (403, 405) and not _did_429_retry:\n"
+        if _start_anchor in out and _end_anchor in out:
+            _si = out.index(_start_anchor)
+            _ei = out.index(_end_anchor, _si)
+            out = out[:_si] + _v6_retry_block + out[_ei:]
+        elif _legacy_403_anchor in out and _end_anchor in out:
+            _si = out.index(_legacy_403_anchor)
+            _ei = out.index(_end_anchor, _si)
+            out = (
+                out[:_si]
+                + "                if response.status_code in (403, 405):\n"
+                + "                    _cur_proxy = getattr(client, '_sxng_proxy_url', None)\n"
+                + "                    if _cur_proxy and len(_get_proxy_pool()) > 1 and not _did_proxy_switch:\n"
+                + "                        _did_proxy_switch = True\n"
+                + "                        _penalize_proxy(_cur_proxy)\n"
+                + "                        self._logger.debug('Rotated egress proxy after %s for %s', response.status_code, url)\n"
+                + "                        await asyncio.sleep(_sxng_net_random.uniform(0.15, 0.45))\n"
+                + "                        continue\n"
+                + "                    if _cur_proxy:\n"
+                + "                        _penalize_proxy(_cur_proxy)\n"
+                + "                    return self.patch_response(response, do_raise_for_httperror)\n"
+                + out[_ei:]
+            )
+        return out
+
+    def _ensure_v6_proxy_pool(text: str) -> str:
+        if marker_v6 not in text:
+            return text
+        if "_penalize_proxy(_cur_proxy)" in text:
+            # Strip any legacy await client.aclose() inside the retry branch (F8-01).
+            _start = "                _hard_ch = _is_hard_challenge_response(response)\n"
+            _end = "                if self.is_valid_response(response) or retries <= 0:\n"
+            if _start in text and _end in text:
+                _si = text.index(_start)
+                _ei = text.index(_end, _si)
+                _branch = text[_si:_ei]
+                _cleaned = _branch.replace("                        await client.aclose()\n", "")
+                if _cleaned != _branch:
+                    return text[:_si] + _cleaned + text[_ei:]
+            return text
+        _old_v6_block = (
             "                _hard_ch = _is_hard_challenge_response(response)\n"
             "                if response.status_code < 400 and not _hard_ch:\n"
             "                    _reward_proxy(getattr(client, '_sxng_proxy_url', None))\n"
@@ -5511,26 +5612,61 @@ def patch_network_resilience(content: str, path: str) -> str:
             "                if response.status_code in (403, 405):\n"
             "                    return self.patch_response(response, do_raise_for_httperror)\n"
         )
-        _start_anchor = "                _hard_ch = _is_hard_challenge_response(response)\n"
-        _end_anchor = "                if self.is_valid_response(response) or retries <= 0:\n"
-        _legacy_403_anchor = "                if response.status_code in (403, 405) and not _did_429_retry:\n"
-        if _start_anchor in out and _end_anchor in out:
-            _si = out.index(_start_anchor)
-            _ei = out.index(_end_anchor, _si)
-            out = out[:_si] + _v6_retry_block + out[_ei:]
-        elif _legacy_403_anchor in out and _end_anchor in out:
-            _si = out.index(_legacy_403_anchor)
-            _ei = out.index(_end_anchor, _si)
-            out = (
-                out[:_si]
-                + "                if response.status_code in (403, 405):\n"
-                + "                    return self.patch_response(response, do_raise_for_httperror)\n"
-                + out[_ei:]
-            )
-        return out
+        _new_v6_block = (
+            "                _hard_ch = _is_hard_challenge_response(response)\n"
+            "                if response.status_code < 400 and not _hard_ch:\n"
+            "                    _reward_proxy(getattr(client, '_sxng_proxy_url', None))\n"
+            "                if response.status_code in (429, 503) or _hard_ch:\n"
+            "                    _pool_on = len(_get_proxy_pool()) > 1\n"
+            "                    self._cooldown_until = _sxng_net_time.monotonic() + (2.0 if _pool_on else 30.0)\n"
+            "                    _cur_proxy = getattr(client, '_sxng_proxy_url', None)\n"
+            "                    _switched_proxy = False\n"
+            "                    if _cur_proxy and _pool_on and not _did_proxy_switch:\n"
+            "                        _did_proxy_switch = True\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                        _switched_proxy = True\n"
+            "                    elif _cur_proxy:\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                    if _hard_ch:\n"
+            "                        if _switched_proxy:\n"
+            "                            self._logger.debug('Rotated egress proxy after challenge for %s', url)\n"
+            "                            await asyncio.sleep(_sxng_net_random.uniform(0.2, 0.5))\n"
+            "                            continue\n"
+            "                        return self.patch_response(response, do_raise_for_httperror)\n"
+            "                    if not _did_429_retry:\n"
+            "                        _ra = _parse_short_retry_after(response)\n"
+            "                        _req_to = kwargs.get('timeout')\n"
+            "                        _to_ok = True\n"
+            "                        if isinstance(_req_to, (int, float)) and not isinstance(_req_to, bool) and _req_to > 0:\n"
+            "                            _to_ok = (_req_to - (response.elapsed.total_seconds() if getattr(response, 'elapsed', None) is not None else 0.0)) > (float(_ra if _ra is not None else 0.4) + 0.8)\n"
+            "                        if _to_ok and _ra is not None and _ra <= 2.5:\n"
+            "                            _wait_s = min(_ra, 2.0) + _sxng_net_random.uniform(0.1, 0.35)\n"
+            "                            _did_429_retry = True\n"
+            "                            self._logger.debug('Retrying %s after %s honoring Retry-After (wait %.2fs)', url, response.status_code, _wait_s)\n"
+            "                            if _switched_proxy:\n"
+            "                                continue\n"
+            "                            await asyncio.sleep(_wait_s)\n"
+            "                            continue\n"
+            "                    if _switched_proxy:\n"
+            "                        self._logger.debug('Rotated egress proxy after %s for %s', response.status_code, url)\n"
+            "                        await asyncio.sleep(_sxng_net_random.uniform(0.2, 0.5))\n"
+            "                        continue\n"
+            "                if response.status_code in (403, 405):\n"
+            "                    _cur_proxy = getattr(client, '_sxng_proxy_url', None)\n"
+            "                    if _cur_proxy and len(_get_proxy_pool()) > 1 and not _did_proxy_switch:\n"
+            "                        _did_proxy_switch = True\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                        self._logger.debug('Rotated egress proxy after %s for %s', response.status_code, url)\n"
+            "                        await asyncio.sleep(_sxng_net_random.uniform(0.15, 0.45))\n"
+            "                        continue\n"
+            "                    if _cur_proxy:\n"
+            "                        _penalize_proxy(_cur_proxy)\n"
+            "                    return self.patch_response(response, do_raise_for_httperror)\n"
+        )
+        return text.replace(_old_v6_block, _new_v6_block, 1) if _old_v6_block in text else text
 
     if marker_v6 in content:
-        upgraded = _ensure_v5_hardening(content)
+        upgraded = _ensure_v6_proxy_pool(_ensure_v5_hardening(content))
         return "ALREADY_APPLIED" if upgraded == content else upgraded
     if marker_v5 in content:
         upgraded = _upgrade_v6(_ensure_v5_hardening(content))

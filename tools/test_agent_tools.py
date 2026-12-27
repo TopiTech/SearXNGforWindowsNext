@@ -2799,6 +2799,20 @@ class TestLayer5SecurityAndCorrectnessRegressions(unittest.TestCase):
         self.assertGreaterEqual(len(sock_timeouts), 2)
         self.assertEqual(sock_timeouts[-1], fake_handler.timeout)
 
+    def test_validate_host_and_origin_rejects_https_to_http_downgrade(self) -> None:
+        with patch.dict(os.environ, {"SEARXNG_BASE_URL": "https://search.example.com"}, clear=False):
+            err = searxng_client.validate_host_and_origin(
+                {"Host": "search.example.com", "Origin": "http://search.example.com:443"}
+            )
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertEqual(err[0], 403)
+            self.assertIsNone(
+                searxng_client.validate_host_and_origin(
+                    {"Host": "search.example.com", "Origin": "https://search.example.com"}
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

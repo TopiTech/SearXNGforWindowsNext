@@ -1166,12 +1166,20 @@ class TestCompatAPIsAndMCPHttp(unittest.TestCase):
     """Test Tavily/Exa Flask endpoints, API key auth, /metrics, /mcp HTTP, and CLI subcommands."""
 
     def setUp(self) -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
+        self.addCleanup(self._clear_rate_buckets)
         self._telemetry_patch = patch.object(telemetry, "_TELEMETRY_SINGLETON", telemetry.TelemetryRegistry())
         self._telemetry_patch.start()
         self.addCleanup(self._telemetry_patch.stop)
         self.app = Flask(__name__)
         webui_next.register_next_webui(self.app, None)
         self.client = self.app.test_client()
+
+    @staticmethod
+    def _clear_rate_buckets() -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
 
     def test_tavily_and_exa_routes(self) -> None:
         mock_search_res = {
@@ -2841,6 +2849,78 @@ class TestUnit2And3GenaiRegressions(unittest.TestCase):
             r_nan = svc_nan.search("alpha", mode="balanced")
         self.assertTrue(all(math.isfinite(item.score) for item in r_nan.results))
         self.assertTrue(all(math.isfinite(p.score) for item in r_nan.results for p in item.evidence))
+
+    def test_run_research_executes_round_one_when_timeout_is_one_second(self) -> None:
+        from retrieval_models import ProcessedQuery
+
+        calls: list[dict[str, Any]] = []
+
+        class _FakeSvc:
+            def search(self, **kwargs: Any) -> Any:
+                calls.append(kwargs)
+                return RetrievalResponse(
+                    query=ProcessedQuery(
+                        original=kwargs["query"],
+                        normalized=kwargs["query"],
+                        clean_text=kwargs["query"],
+                        intent="general",
+                        language="en",
+                    ),
+                    mode="balanced",
+                    results=[
+                        RetrievalResultItem(
+                            id="src_01",
+                            title="Python Docs",
+                            url="https://docs.python.org/3/",
+                            domain="docs.python.org",
+                            snippet="Python documentation.",
+                            score=1.0,
+                        )
+                    ],
+                )
+
+        res = llm_layer.OptionalLLMLayer().run_research(
+            "python docs",
+            retrieval_service=_FakeSvc(),
+            timeout=1.0,
+            max_rounds=2,
+        )
+        self.assertGreaterEqual(res["rounds_executed"], 1)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(res["sources"])
+
+    def test_find_similar_standardizes_evidence_passage_ids(self) -> None:
+        from retrieval_models import EvidencePassage, ProcessedQuery
+
+        fake_resp = RetrievalResponse(
+            query=ProcessedQuery(
+                original="seed", normalized="seed", clean_text="seed", intent="general", language="en"
+            ),
+            mode="balanced",
+            results=[
+                RetrievalResultItem(
+                    id="src_99",
+                    title="Similar Doc",
+                    url="https://docs.example.org/sim",
+                    domain="docs.example.org",
+                    snippet="Similar content",
+                    score=0.9,
+                    evidence=[EvidencePassage(id="old_id", text="Evidence quote", score=0.8)],
+                )
+            ],
+        )
+        with (
+            patch.object(crawler, "is_safe_retrieval_url", return_value=True),
+            patch.object(crawler.RetrievalService, "search", return_value=fake_resp),
+        ):
+            resp = crawler.find_similar(
+                url="https://seed.example.org/page",
+                search_func=lambda **_kw: {"results": []},
+                scrape_func=lambda *_a, **_kw: {"title": "Seed", "content": "Seed body about docs"},
+            )
+        self.assertEqual(len(resp.results), 1)
+        self.assertEqual(resp.results[0].id, "src_01")
+        self.assertEqual(resp.results[0].evidence[0].id, "src_01_p01")
 
 
 if __name__ == "__main__":

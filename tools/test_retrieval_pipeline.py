@@ -3376,6 +3376,43 @@ class TestLayerBCFixes(unittest.TestCase):
             finally:
                 cache.close()
 
+    def test_overlapping_include_and_exclude_domains_returns_empty(self) -> None:
+        calls: list[str] = []
+
+        def _fake_search(query: str, **_kw: Any) -> dict[str, Any]:
+            calls.append(query)
+            return {
+                "results": [
+                    {"title": "Allowed", "url": "https://example.com/a", "content": "python guide", "engine": "bing"},
+                    {"title": "Other", "url": "https://other.org/b", "content": "python guide", "engine": "bing"},
+                ]
+            }
+
+        svc = RetrievalService(
+            search_func=_fake_search,
+            scrape_func=lambda *_a, **_kw: {"content": ""},
+        )
+        resp = svc.search("python", mode="fast", include_domains=["example.com"], exclude_domains=["example.com"])
+        self.assertEqual(resp.results, [])
+        self.assertFalse(resp.warnings, f"Unexpected warnings: {resp.warnings}")
+        self.assertTrue(calls)
+        calls.clear()
+        resp_op = svc.search("python site:example.com -site:example.com", mode="fast")
+        self.assertEqual(resp_op.results, [])
+        self.assertFalse(resp_op.warnings, f"Unexpected warnings: {resp_op.warnings}")
+        self.assertTrue(calls)
+
+    def test_extract_html_title_prefers_title_over_preceding_og_title(self) -> None:
+        from content_extractor import extract_html_title
+
+        html_doc = (
+            '<html><head><meta property="og:title" content="Social Card Title">'
+            "<title>Real Document Title</title></head><body>Hi</body></html>"
+        )
+        self.assertEqual(extract_html_title(html_doc), "Real Document Title")
+        fallback_doc = '<html><head><meta property="og:title" content="Only Social Title"></head><body>Hi</body></html>'
+        self.assertEqual(extract_html_title(fallback_doc), "Only Social Title")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -466,6 +466,7 @@ def validate_host_and_origin(
     """Validate Host, Sec-Fetch-Site, and Origin headers consistently across HTTP/MCP servers."""
     configured_base = (os.environ.get("SEARXNG_BASE_URL") or "").strip()
     base_host = ""
+    base_scheme = ""
     base_port: int | None = None
     if configured_base:
         with contextlib.suppress(ValueError):
@@ -542,6 +543,8 @@ def validate_host_and_origin(
             allowed_origin_hosts.add(base_host)
         if o_host not in allowed_origin_hosts:
             return 403, "Forbidden: Cross-origin request rejected"
+        if base_host and o_host == base_host and base_scheme in ("http", "https") and o_scheme != base_scheme:
+            return 403, "Forbidden: Cross-origin scheme downgrade rejected"
         target_port = host_port if host_port is not None else (bind_port if bind_port is not None else base_port)
         if target_port is not None and o_port != target_port:
             return 403, "Forbidden: Cross-origin port rejected"

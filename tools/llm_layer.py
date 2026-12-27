@@ -710,7 +710,8 @@ class OptionalLLMLayer:
 
         for r_idx in range(eff_rounds):
             rem = deadline - time.monotonic()
-            if rem <= 1.0:
+            min_rem = 0.1 if r_idx == 0 else 1.0
+            if rem <= min_rem:
                 is_partial = True
                 warnings_list.append("Research deadline reached before completing all rounds.")
                 break

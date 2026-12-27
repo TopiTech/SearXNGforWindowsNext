@@ -77,6 +77,8 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         results = data.get("results", [])
+        if not results:
+            self.skipTest("Upstream search returned 0 results for multi-engine deduplication check.")
 
         # Check for URL deduplication across the results list
         seen_urls = set()

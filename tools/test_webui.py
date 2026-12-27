@@ -734,6 +734,14 @@ class TestWebUIAutocompleter(unittest.TestCase):
         self.assertIn("sxng_pref_autocomplete", html)
 
     def test_autocompleter_endpoint_with_app(self) -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
+
+        def _clear_buckets() -> None:
+            with webui_next._RATELOCK:
+                webui_next._RATE_BUCKETS.clear()
+
+        self.addCleanup(_clear_buckets)
         app = Flask("test_autocompleter_app")
         webui_next.register_next_webui(app, None)
         client = app.test_client()
@@ -824,9 +832,15 @@ class TestWebUIRouteParameterForwarding(unittest.TestCase):
     def setUp(self) -> None:
         with webui_next._RATELOCK:
             webui_next._RATE_BUCKETS.clear()
+        self.addCleanup(self._clear_rate_buckets)
         self.app = Flask(__name__)
         webui_next.register_next_webui(self.app, None)
         self.client = self.app.test_client()
+
+    @staticmethod
+    def _clear_rate_buckets() -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
 
     def test_deep_search_forwards_base_url_and_timeout(self) -> None:
         recorded_args: dict[str, Any] = {}
@@ -3577,6 +3591,12 @@ class TestAutonomousFixCyclePhase56Regressions(unittest.TestCase):
     def setUp(self) -> None:
         with webui_next._RATELOCK:
             webui_next._RATE_BUCKETS.clear()
+        self.addCleanup(self._clear_rate_buckets)
+
+    @staticmethod
+    def _clear_rate_buckets() -> None:
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
 
     def test_security_headers_and_metrics_api_key_guard(self) -> None:
         app = Flask(__name__)
@@ -4762,7 +4782,6 @@ class TestLayer6And7Fixes(unittest.TestCase):
     def test_search_in_process_cache_coalescing_kana_hint_and_unresponsive(self) -> None:
         import json
         import threading
-        import time
         import types
 
         import retrieval_cache
@@ -4770,6 +4789,7 @@ class TestLayer6And7Fixes(unittest.TestCase):
         calls: list[dict[str, Any]] = []
         call_lock = threading.Lock()
         gate = threading.Event()
+        t1_entered = threading.Event()
         unresp_mode = {"on": False}
 
         class _FakeRC:
@@ -4784,6 +4804,7 @@ class TestLayer6And7Fixes(unittest.TestCase):
                 with call_lock:
                     calls.append({"q": self.sq.query, "lang": self.sq.lang})
                 if len(calls) == 1:
+                    t1_entered.set()
                     gate.wait(timeout=2.0)
                 return _FakeRC([["mojeek", "Access denied"]] if unresp_mode["on"] else [])
 
@@ -4863,6 +4884,8 @@ class TestLayer6And7Fixes(unittest.TestCase):
             unresp_mode["on"] = False
             calls.clear()
             gate.clear()
+            t1_entered.clear()
+            t2_waiting = threading.Event()
             out_list: list[dict[str, Any]] = []
             t1 = threading.Thread(
                 target=lambda: out_list.append(webui_next._search_in_process(fake_webapp, "coalesce q", count=5))
@@ -4871,12 +4894,23 @@ class TestLayer6And7Fixes(unittest.TestCase):
                 target=lambda: out_list.append(webui_next._search_in_process(fake_webapp, "coalesce q", count=5))
             )
             t1.start()
-            time.sleep(0.05)
-            t2.start()
-            time.sleep(0.05)
-            gate.set()
-            t1.join(timeout=2.0)
-            t2.join(timeout=2.0)
+            self.assertTrue(t1_entered.wait(timeout=2.0), "t1 did not enter backend search in time")
+            with webui_next._INFLIGHT_SEARCH_LOCK:
+                inflight_entries = list(webui_next._INFLIGHT_SEARCHES.values())
+            self.assertEqual(len(inflight_entries), 1)
+            inflight_evt = inflight_entries[0][0]
+            orig_wait = inflight_evt.wait
+
+            def _notify_wait(timeout: float | None = None) -> bool:
+                t2_waiting.set()
+                return orig_wait(timeout=timeout)
+
+            with patch.object(inflight_evt, "wait", side_effect=_notify_wait):
+                t2.start()
+                self.assertTrue(t2_waiting.wait(timeout=2.0), "t2 did not join inflight wait in time")
+                gate.set()
+                t1.join(timeout=2.0)
+                t2.join(timeout=2.0)
             self.assertEqual(len(calls), 1)
             self.assertEqual(len(out_list), 2)
 
@@ -5036,28 +5070,29 @@ class TestLayer6And7Fixes(unittest.TestCase):
 
         # 2) Node behavioral check for renderSimpleMarkdown cross-paragraph link safety & updateClassicPagination bounds
         node_bin = shutil.which("node")
-        if node_bin:
-            escape_fn = re.search(r"(^      function escapeHtml\(.*?^      \})", app_js, re.MULTILINE | re.DOTALL)
-            safe_fn = re.search(r"(^      function safeHttpUrl\(.*?^      \})", app_js, re.MULTILINE | re.DOTALL)
-            md_fn = re.search(
-                r"(^      function renderSimpleMarkdown\(md\) \{.*?^      \})", app_js, re.MULTILINE | re.DOTALL
-            )
-            pag_fn = re.search(
-                r"(^      function updateClassicPagination\(page, items\) \{.*?^      \})",
-                app_js,
-                re.MULTILINE | re.DOTALL,
-            )
-            assert escape_fn and safe_fn and md_fn and pag_fn
-            script = (
-                escape_fn.group(1)
-                + "\n"
-                + safe_fn.group(1)
-                + "\n"
-                + md_fn.group(1)
-                + "\n"
-                + pag_fn.group(1)
-                + "\n"
-                + """
+        self.assertIsNotNone(node_bin, "node runtime is required for frontend behavioral checks")
+        assert node_bin is not None
+        escape_fn = re.search(r"(^      function escapeHtml\(.*?^      \})", app_js, re.MULTILINE | re.DOTALL)
+        safe_fn = re.search(r"(^      function safeHttpUrl\(.*?^      \})", app_js, re.MULTILINE | re.DOTALL)
+        md_fn = re.search(
+            r"(^      function renderSimpleMarkdown\(md\) \{.*?^      \})", app_js, re.MULTILINE | re.DOTALL
+        )
+        pag_fn = re.search(
+            r"(^      function updateClassicPagination\(page, items\) \{.*?^      \})",
+            app_js,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert escape_fn and safe_fn and md_fn and pag_fn
+        script = (
+            escape_fn.group(1)
+            + "\n"
+            + safe_fn.group(1)
+            + "\n"
+            + md_fn.group(1)
+            + "\n"
+            + pag_fn.group(1)
+            + "\n"
+            + """
 const out = renderSimpleMarkdown('[unclosed\\n\\nnext](https://example.com)');
 if (out.includes('<a ')) { throw new Error('Link crossed paragraph boundary: ' + out); }
 const els = {
@@ -5073,9 +5108,9 @@ updateClassicPagination(100, [{ title: 'cap' }]);
 if (els['classic-next-btn'].disabled !== true) { throw new Error('Next enabled at page 100 cap'); }
 console.log('OK');
 """
-            )
-            proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, timeout=15, check=False)
-            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        )
+        proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
         # 3) bundle.py wraps subprocess.TimeoutExpired as ValueError
         bundle_spec = importlib.util.spec_from_file_location("webui_bundle_test", webui_dir / "bundle.py")
@@ -5092,6 +5127,125 @@ console.log('OK');
             self.assertRaises(ValueError),
         ):
             bundle_mod._check_js_syntax(webui_dir / "app.js")
+
+    def test_batch3_host_origin_accept_timeout_and_scrape_conflict(self) -> None:
+        from pathlib import Path
+
+        from flask import Flask
+
+        app = Flask("test_batch3_guards")
+        webui_next.register_next_webui(app, webapp_mod=None)
+        client = app.test_client()
+        with webui_next._RATELOCK:
+            webui_next._RATE_BUCKETS.clear()
+
+        def _clear_buckets() -> None:
+            with webui_next._RATELOCK:
+                webui_next._RATE_BUCKETS.clear()
+
+        self.addCleanup(_clear_buckets)
+
+        # 1) Loopback Host spoof from non-loopback peer when bound to 0.0.0.0 is rejected
+        with patch.dict(os.environ, {"SEARXNG_BIND_ADDRESS": "0.0.0.0", "SEARXNG_RATE_LIMIT": "false"}):
+            r_spoof = client.get(
+                "/api/retrieval?q=hello",
+                headers={"Host": "127.0.0.1:8888"},
+                environ_base={"REMOTE_ADDR": "203.0.113.10"},
+            )
+            self.assertEqual(r_spoof.status_code, 403)
+            r_local = client.get(
+                "/api/retrieval?q=",
+                headers={"Host": "127.0.0.1:8888"},
+                environ_base={"REMOTE_ADDR": "127.0.0.1"},
+            )
+            self.assertEqual(r_local.status_code, 400)
+
+        # 2) Origin port 0, userinfo, and duplicate Origin/Sec-Fetch-Site headers are rejected
+        with patch.dict(os.environ, {"SEARXNG_RATE_LIMIT": "false"}):
+            for hdrs in (
+                {"Host": "127.0.0.1:80", "Origin": "http://127.0.0.1:0"},
+                {"Host": "127.0.0.1:8888", "Origin": "http://evil@127.0.0.1:8888"},
+                [("Host", "127.0.0.1:8888"), ("Origin", "http://127.0.0.1:8888"), ("Origin", "http://evil.example")],
+                [("Host", "127.0.0.1:8888"), ("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")],
+            ):
+                r_bad = client.get("/api/retrieval?q=hello", headers=hdrs)
+                self.assertEqual(r_bad.status_code, 403, f"Expected 403 for headers={hdrs!r}, got {r_bad.status_code}")
+
+            # 2b) Duplicate Sec-Fetch-Dest and duplicate Referer headers on /clear_cookies are rejected
+            r_dup_sfd = client.get(
+                "/clear_cookies",
+                headers=[
+                    ("Host", "127.0.0.1:8888"),
+                    ("Sec-Fetch-Dest", "document"),
+                    ("Sec-Fetch-Dest", "image"),
+                ],
+            )
+            self.assertEqual(r_dup_sfd.status_code, 403)
+            with patch(
+                "werkzeug.datastructures.EnvironHeaders.getlist",
+                side_effect=lambda name: (
+                    ["http://127.0.0.1:8888/", "https://evil.example/"] if name.lower() == "referer" else []
+                ),
+            ):
+                r_dup_ref = client.get("/clear_cookies", headers={"Host": "127.0.0.1:8888"})
+                self.assertEqual(r_dup_ref.status_code, 403)
+
+            # 3) mode=scrape + format=json_ai / depth=balanced returns 400
+            r_conf1 = client.get("/deep_search?q=https://example.com&mode=scrape&format=json_ai")
+            self.assertEqual(r_conf1.status_code, 400)
+            r_conf2 = client.get("/deep_search?q=https://example.com&mode=scrape&depth=balanced")
+            self.assertEqual(r_conf2.status_code, 400)
+
+            # 4) Uppercase Accept: APPLICATION/JSON on /search is NOT redirected to /
+            r_acc = client.get("/search?q=test", headers={"Accept": "APPLICATION/JSON"})
+            self.assertNotEqual(r_acc.status_code, 302)
+
+        # 5) execute_server_retrieval_search forwards timeout to synthesize_answer
+        from retrieval_models import ProcessedQuery, RetrievalResponse, RetrievalResultItem
+
+        seen_synth_timeouts: list[float | None] = []
+        fake_resp = RetrievalResponse(
+            query=ProcessedQuery(original="q", normalized="q", clean_text="q", intent="general", language="en"),
+            mode="balanced",
+            results=[
+                RetrievalResultItem(
+                    id="src_01",
+                    title="Doc",
+                    url="https://example.com",
+                    domain="example.com",
+                    snippet="Snippet",
+                    score=1.0,
+                )
+            ],
+        )
+
+        def _fake_synth(_q: str, _res: Any, depth: str = "basic", timeout: float | None = None) -> dict[str, Any]:
+            seen_synth_timeouts.append(timeout)
+            return {"answer": "ok", "answer_mode": "extractive", "citations": []}
+
+        with (
+            patch.object(webui_next.retrieval_service.RetrievalService, "search", return_value=fake_resp),
+            patch.object(webui_next.llm_layer.OptionalLLMLayer, "synthesize_answer", side_effect=_fake_synth),
+        ):
+            data = webui_next.execute_server_retrieval_search(
+                "q", webapp_mod=None, include_answer=True, timeout=2.0, use_cache=False
+            )
+        self.assertEqual(data.get("answer"), "ok")
+        self.assertEqual(len(seen_synth_timeouts), 1)
+        assert seen_synth_timeouts[0] is not None
+        self.assertLessEqual(seen_synth_timeouts[0], 2.0)
+
+        # 6) Frontend pagination clamp & engine ping latency persistence
+        app_js = (Path(__file__).resolve().parent / "webui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn(
+            "var initPage = Math.min(100, Math.max(1, parseInt(urlParams.get('page') || urlParams.get('pageno'), 10) || 1));",
+            app_js,
+        )
+        self.assertIn(
+            "var pg = Math.min(100, Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1));",
+            app_js,
+        )
+        self.assertIn("e.latency_ms = elapsed;", app_js)
 
 
 if __name__ == "__main__":

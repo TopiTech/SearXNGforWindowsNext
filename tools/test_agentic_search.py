@@ -1507,6 +1507,18 @@ class TestComprehensiveReviewAgenticRegressions(unittest.TestCase):
         self.assertEqual(ext_neg.k1, 0.0)
         self.assertEqual(ext_neg.b, 0.75)
 
+    def test_pack_markdown_omits_non_finite_relevance_score(self) -> None:
+        inf_item = agentic_search.SearchResultItem(
+            title="Inf Doc",
+            url="https://example.com/inf",
+            domain="example.com",
+            content="content body",
+            score=float("inf"),
+        )
+        md = agentic_search.TokenBudgeter.pack_markdown("inf query", [inf_item], max_tokens=500)
+        self.assertNotIn("relevance: inf", md)
+        self.assertIn("Inf Doc", md)
+
 
 if __name__ == "__main__":
     unittest.main()

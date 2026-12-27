@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import ipaddress
 import json
 import math
@@ -607,6 +608,10 @@ def _live_compare(
             if len(raw_bytes) > max_response_bytes:
                 raise ValueError(f"Response exceeded {max_response_bytes} bytes truncation limit")
             data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            raise TypeError(
+                f"Expected JSON object response from {parsed.hostname or 'endpoint'}, got {type(data).__name__}"
+            )
         return data, round((time.perf_counter() - t0) * 1000.0, 2)
 
     local_api_key = (os.environ.get("SEARXNG_API_KEY") or "").strip()
@@ -633,8 +638,13 @@ def _live_compare(
                 {"query": q, "mode": "balanced", "count": 5},
                 local_headers,
             )
+            loc_results = loc_data.get("results")
             report["local"].append(
-                {"id": q_entry["id"], "latency_ms": loc_ms, "count": len(loc_data.get("results") or [])}
+                {
+                    "id": q_entry["id"],
+                    "latency_ms": loc_ms,
+                    "count": len(loc_results) if isinstance(loc_results, list) else 0,
+                }
             )
         except urllib.error.HTTPError as exc:
             with contextlib.closing(exc):
@@ -645,7 +655,15 @@ def _live_compare(
                         "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}",
                     }
                 )
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            json.JSONDecodeError,
+            ValueError,
+            TypeError,
+        ) as exc:
             report["errors"].append(
                 {"target": "local", "id": q_entry["id"], "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}"}
             )
@@ -657,8 +675,13 @@ def _live_compare(
                     {"query": q, "search_depth": "basic", "max_results": 5},
                     {"Content-Type": "application/json", "Authorization": f"Bearer {tavily_key}"},
                 )
+                tav_results = tav_data.get("results")
                 report["tavily"].append(
-                    {"id": q_entry["id"], "latency_ms": tav_ms, "count": len(tav_data.get("results") or [])}
+                    {
+                        "id": q_entry["id"],
+                        "latency_ms": tav_ms,
+                        "count": len(tav_results) if isinstance(tav_results, list) else 0,
+                    }
                 )
             except urllib.error.HTTPError as exc:
                 with contextlib.closing(exc):
@@ -669,7 +692,15 @@ def _live_compare(
                             "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}",
                         }
                     )
-            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                TimeoutError,
+                OSError,
+                json.JSONDecodeError,
+                ValueError,
+                TypeError,
+            ) as exc:
                 report["errors"].append(
                     {
                         "target": "tavily",
@@ -685,8 +716,13 @@ def _live_compare(
                     {"query": q, "numResults": 5, "contents": {"highlights": True}},
                     {"Content-Type": "application/json", "x-api-key": exa_key},
                 )
+                exa_results = exa_data.get("results")
                 report["exa"].append(
-                    {"id": q_entry["id"], "latency_ms": exa_ms, "count": len(exa_data.get("results") or [])}
+                    {
+                        "id": q_entry["id"],
+                        "latency_ms": exa_ms,
+                        "count": len(exa_results) if isinstance(exa_results, list) else 0,
+                    }
                 )
             except urllib.error.HTTPError as exc:
                 with contextlib.closing(exc):
@@ -697,7 +733,15 @@ def _live_compare(
                             "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}",
                         }
                     )
-            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                TimeoutError,
+                OSError,
+                json.JSONDecodeError,
+                ValueError,
+                TypeError,
+            ) as exc:
                 report["errors"].append(
                     {"target": "exa", "id": q_entry["id"], "error": f"{type(exc).__name__}: {sanitize_error_text(exc)}"}
                 )

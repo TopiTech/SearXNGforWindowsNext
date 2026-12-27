@@ -1231,7 +1231,16 @@ class TokenBudgeter:
             url = item.url
             link = cls._format_md_link(title, url)
             source_tag = f" `[{item.source}]`" if item.source else ""
-            score_str = f" `[relevance: {item.score:.2f}]`" if item.score > 0 else ""
+            score_str = (
+                f" `[relevance: {item.score:.2f}]`"
+                if (
+                    isinstance(item.score, (int, float))
+                    and not isinstance(item.score, bool)
+                    and math.isfinite(item.score)
+                    and item.score > 0
+                )
+                else ""
+            )
 
             item_header = f"### [{i}] {link}{source_tag}{score_str}\n"
 

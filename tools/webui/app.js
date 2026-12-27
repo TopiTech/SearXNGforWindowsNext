@@ -472,7 +472,7 @@
         if (['deep', 'classic', 'agent', 'settings'].indexOf(m) === -1) m = 'deep';
         var cat = p.get('category') || p.get('categories') || '';
         var tr = p.get('time_range') || '';
-        var pg = Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1);
+        var pg = Math.min(100, Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1));
         var site = p.get('site') || '';
         var popCount = p.get('count') || p.get('max_results') || safeGetStorage('sxng_pref_count', null);
         var popTok = p.get('tokens') || p.get('max_tokens') || safeGetStorage('sxng_pref_tokens', null);
@@ -2567,6 +2567,7 @@
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
                 var elapsed = Math.round(performance.now() - t0);
                 if (res.results && res.results.length) {
+                  e.latency_ms = elapsed;
                   latPill.textContent = elapsed + ' ms';
                   latPill.className = 'pill pill-emerald';
                   showToast(engName + ': 疎通成功 (' + elapsed + 'ms)');
@@ -3265,7 +3266,7 @@
       var initDepth = ['advanced', 'code', 'basic', 'fast', 'balanced'].indexOf(rawInitDepth) !== -1 ? rawInitDepth : '';
       var initCat = urlParams.get('category') || urlParams.get('categories');
       var initTimeRange = urlParams.get('time_range');
-      var initPage = parseInt(urlParams.get('page') || urlParams.get('pageno'), 10) || 1;
+      var initPage = Math.min(100, Math.max(1, parseInt(urlParams.get('page') || urlParams.get('pageno'), 10) || 1));
       var initQ = urlParams.get('q') || urlParams.get('url');
       var initSite = urlParams.get('site');
       var initCount = urlParams.get('count') || urlParams.get('max_results');

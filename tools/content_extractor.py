@@ -582,6 +582,7 @@ class _AssetAndLinkParser(HTMLParser):
         self.images: list[str] = []
         self.favicon: str = ""
         self.title: str = ""
+        self._social_title: str = ""
         self._seen_links: set[str] = set()
         self._seen_images: set[str] = set()
         self._in_title = False
@@ -607,6 +608,8 @@ class _AssetAndLinkParser(HTMLParser):
         if self._in_title:
             self._in_title = False
             self._finish_title()
+        if not self.title and self._social_title:
+            self.title = self._social_title
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
@@ -660,15 +663,13 @@ class _AssetAndLinkParser(HTMLParser):
                 if resolved and resolved not in self._seen_images and len(self.images) < 50:
                     self._seen_images.add(resolved)
                     self.images.append(resolved)
-            elif (
-                not self.title
-                and not self._in_title
-                and (prop in ("og:title", "twitter:title") or meta_name in ("twitter:title", "og:title"))
+            elif not self._social_title and (
+                prop in ("og:title", "twitter:title") or meta_name in ("twitter:title", "og:title")
             ):
                 # Social-card titles are used only when no <title> was present.
                 social_title = " ".join(attr_map.get("content", "").split())
                 if social_title:
-                    self.title = social_title[: self._MAX_TITLE_CHARS]
+                    self._social_title = social_title[: self._MAX_TITLE_CHARS]
 
     def handle_endtag(self, tag: str) -> None:
         tag_l = tag.lower()

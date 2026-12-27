@@ -1685,6 +1685,7 @@ def execute_server_retrieval_search(
     no_fallback: bool = False,
 ) -> dict[str, Any]:
     """Execute high-quality retrieval pipeline in-process, returning GenAI Structured Schema dict."""
+    t0 = time.monotonic()
     count_int = _parse_int(count, default=5, minimum=1, maximum=50)
     page_num = _parse_int(pageno, default=1, minimum=1, maximum=100)
     safe_base_url = _sanitize_local_base_url(base_url)
@@ -1774,29 +1775,36 @@ def execute_server_retrieval_search(
     data["page"] = page_num
     data["cache_hit"] = resp.cache_hit
     if include_answer and resp.results:
-        ans_timeout = _parse_float(timeout, 10.0, 0.5, 10.0) if timeout is not None else 10.0
-        try:
-            completed, ans_errors, ans_timed_out = callable_compat.run_daemon_tasks(
-                [
-                    (
-                        "answer",
-                        lambda: llm_layer.OptionalLLMLayer().synthesize_answer(query, resp.results, depth="basic"),
-                    )
-                ],
-                timeout=ans_timeout,
-                max_workers=1,
-            )
-            if ans_errors:
-                logger.debug("include_answer synthesis failed: %s", ans_errors[0][1])
-            elif ans_timed_out:
-                logger.debug("include_answer synthesis timed out after %.1fs", ans_timeout)
-            synth = completed[0][1] if completed else None
-            if isinstance(synth, dict) and synth.get("answer"):
-                data["answer"] = synth["answer"]
-                data["answer_mode"] = synth.get("answer_mode", "extractive")
-                data["citations"] = synth.get("citations", [])
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("include_answer synthesis skipped due to error: %s", exc)
+        if timeout is not None:
+            rem_timeout = _parse_float(timeout, 10.0, 0.5, 120.0) - (time.monotonic() - t0)
+            ans_timeout = 0.0 if rem_timeout <= 0.05 else min(10.0, max(0.1, rem_timeout))
+        else:
+            ans_timeout = 10.0
+        if ans_timeout > 0.0:
+            try:
+                completed, ans_errors, ans_timed_out = callable_compat.run_daemon_tasks(
+                    [
+                        (
+                            "answer",
+                            lambda: llm_layer.OptionalLLMLayer().synthesize_answer(
+                                query, resp.results, depth="basic", timeout=ans_timeout
+                            ),
+                        )
+                    ],
+                    timeout=ans_timeout,
+                    max_workers=1,
+                )
+                if ans_errors:
+                    logger.debug("include_answer synthesis failed: %s", ans_errors[0][1])
+                elif ans_timed_out:
+                    logger.debug("include_answer synthesis timed out after %.1fs", ans_timeout)
+                synth = completed[0][1] if completed else None
+                if isinstance(synth, dict) and synth.get("answer"):
+                    data["answer"] = synth["answer"]
+                    data["answer_mode"] = synth.get("answer_mode", "extractive")
+                    data["citations"] = synth.get("citations", [])
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("include_answer synthesis skipped due to error: %s", exc)
     return data
 
 
@@ -2842,7 +2850,7 @@ def apply_settings_cookies(response: Any, payload: dict[str, Any]) -> None:
         with contextlib.suppress(RuntimeError, ImportError):
             from flask import has_request_context, request
 
-            is_secure = has_request_context() and bool(getattr(request, "is_secure", False))
+            is_secure = has_request_context() and request.is_secure
     cookie_kwargs = {
         "max_age": cookie_max_age,
         "path": "/",
@@ -6416,7 +6424,7 @@ footer.ws-footer {
         if (['deep', 'classic', 'agent', 'settings'].indexOf(m) === -1) m = 'deep';
         var cat = p.get('category') || p.get('categories') || '';
         var tr = p.get('time_range') || '';
-        var pg = Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1);
+        var pg = Math.min(100, Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1));
         var site = p.get('site') || '';
         var popCount = p.get('count') || p.get('max_results') || safeGetStorage('sxng_pref_count', null);
         var popTok = p.get('tokens') || p.get('max_tokens') || safeGetStorage('sxng_pref_tokens', null);
@@ -8511,6 +8519,7 @@ footer.ws-footer {
                 if (pingCtrl.signal.aborted || !testBtn.isConnected) return;
                 var elapsed = Math.round(performance.now() - t0);
                 if (res.results && res.results.length) {
+                  e.latency_ms = elapsed;
                   latPill.textContent = elapsed + ' ms';
                   latPill.className = 'pill pill-emerald';
                   showToast(engName + ': 疎通成功 (' + elapsed + 'ms)');
@@ -9209,7 +9218,7 @@ footer.ws-footer {
       var initDepth = ['advanced', 'code', 'basic', 'fast', 'balanced'].indexOf(rawInitDepth) !== -1 ? rawInitDepth : '';
       var initCat = urlParams.get('category') || urlParams.get('categories');
       var initTimeRange = urlParams.get('time_range');
-      var initPage = parseInt(urlParams.get('page') || urlParams.get('pageno'), 10) || 1;
+      var initPage = Math.min(100, Math.max(1, parseInt(urlParams.get('page') || urlParams.get('pageno'), 10) || 1));
       var initQ = urlParams.get('q') || urlParams.get('url');
       var initSite = urlParams.get('site');
       var initCount = urlParams.get('count') || urlParams.get('max_results');
@@ -9552,7 +9561,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
         is_ajax = (
             request.headers.get("X-Requested-With") == "XMLHttpRequest"
-            or "application/json" in (request.headers.get("Accept") or "")
+            or "application/json" in (request.headers.get("Accept") or "").lower()
             or request.args.get("format") == "json"
         )
         if is_ajax:
@@ -9686,6 +9695,9 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         if not req_name:
             return False
         if req_name in _LOOPBACK_HOST_NAMES:
+            bind_addr = (os.environ.get("SEARXNG_BIND_ADDRESS") or "").strip().lower().strip("[]")
+            if bind_addr and bind_addr not in _LOOPBACK_HOST_NAMES:
+                return searxng_client._is_loopback_host(request.remote_addr or "")
             return True
         # Honor the configured public base URL (reverse-proxy TLS termination allowed)
         base_host, base_port, _base_scheme = _configured_base_origin()
@@ -9708,13 +9720,18 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         o_name = (parsed.hostname or "").lower()
         if not o_name:
             return False
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+            return False
         try:
-            o_port = parsed.port or (443 if scheme == "https" else 80)
+            raw_o_port = parsed.port
         except ValueError:
             # urlsplit() accepts a malformed port lazily and .port raises on
             # access. An untrusted Origin/Referer header must be rejected, not
             # turned into an unhandled 500 in the CSRF guard.
             return False
+        if raw_o_port == 0:
+            return False
+        o_port = raw_o_port if raw_o_port is not None else (443 if scheme == "https" else 80)
 
         req_name, req_port = _split_host_port(request.host or "")
         if req_name in _LOOPBACK_HOST_NAMES:
@@ -9769,20 +9786,44 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         is_clear_cookies_get = request.method in ("GET", "HEAD") and norm_path == "/clear_cookies"
         is_protected_get = request.method in ("GET", "HEAD") and (norm_path in _PROTECTED_GET_PATHS or is_search_api)
         if is_mutating or is_protected_get:
-            sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            sfs_vals = [
+                part.strip().lower()
+                for raw in request.headers.getlist("Sec-Fetch-Site")
+                for part in raw.split(",")
+                if part.strip()
+            ]
+            if len(sfs_vals) > 1:
+                return jsonify({"error": "Duplicate Sec-Fetch-Site header"}), 403
+            sec_fetch_site = sfs_vals[0] if sfs_vals else ""
             if sec_fetch_site == "cross-site":
                 return jsonify({"error": "Cross-site request rejected"}), 403
             if is_clear_cookies_get:
-                sec_fetch_dest = (request.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+                sfd_vals = [
+                    part.strip().lower()
+                    for raw in request.headers.getlist("Sec-Fetch-Dest")
+                    for part in raw.split(",")
+                    if part.strip()
+                ]
+                if len(sfd_vals) > 1:
+                    return jsonify({"error": "Duplicate Sec-Fetch-Dest header"}), 403
+                sec_fetch_dest = sfd_vals[0] if sfd_vals else ""
                 if sec_fetch_dest in _BLOCKED_FETCH_DESTS:
                     return jsonify({"error": "Cross-context subresource request rejected"}), 403
 
-            origin = (request.headers.get("Origin") or "").strip()
+            origin_vals = [
+                part.strip() for raw in request.headers.getlist("Origin") for part in raw.split(",") if part.strip()
+            ]
+            if len(origin_vals) > 1:
+                return jsonify({"error": "Duplicate Origin header"}), 403
+            origin = origin_vals[0] if origin_vals else ""
             if origin:
                 if not _is_allowed_origin(origin):
                     return jsonify({"error": "Cross-origin request rejected"}), 403
             elif is_mutating or is_clear_cookies_get:
-                referer = (request.headers.get("Referer") or "").strip()
+                referer_vals = [raw.strip() for raw in request.headers.getlist("Referer") if raw.strip()]
+                if len(referer_vals) > 1:
+                    return jsonify({"error": "Duplicate Referer header"}), 403
+                referer = referer_vals[0] if referer_vals else ""
                 if referer and not _is_allowed_origin(referer):
                     return jsonify({"error": "Cross-origin request rejected"}), 403
             if not _request_host_trusted():
@@ -9841,7 +9882,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             # 2. Browser /search -> 302 redirect to /?q=... unless data format requested
             if path == "/search":
                 out_fmt = (request.args.get("format") or "").strip().lower()
-                accept = request.headers.get("Accept") or ""
+                accept = (request.headers.get("Accept") or "").lower()
                 if (
                     (not out_fmt or out_fmt == "html")
                     and "application/json" not in accept
@@ -9853,7 +9894,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
             # 3. Browser /preferences -> redirect to Settings tab
             if path == "/preferences":
                 out_fmt = (request.args.get("format") or "").strip().lower()
-                accept = request.headers.get("Accept") or ""
+                accept = (request.headers.get("Accept") or "").lower()
                 if not out_fmt and "application/json" not in accept:
                     return redirect("/?mode=settings", code=302)
             # 4. Browser /about -> redirect to Agent Hub
@@ -9920,7 +9961,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
     def unified_search_view() -> Any:
         out_fmt = (request.values.get("format") or "").strip().lower()
-        accept = request.headers.get("Accept") or ""
+        accept = (request.headers.get("Accept") or "").lower()
         if ((out_fmt and out_fmt != "html") or "application/json" in accept or "text/json" in accept) and orig_search:
             return orig_search()
         params = request.values.to_dict(flat=False)
@@ -9929,7 +9970,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
 
     def unified_preferences_view() -> Any:
         out_fmt = (request.values.get("format") or "").strip().lower()
-        accept = request.headers.get("Accept") or ""
+        accept = (request.headers.get("Accept") or "").lower()
         if (request.method == "POST" or out_fmt or "application/json" in accept) and orig_preferences:
             return orig_preferences()
         return redirect("/?mode=settings", code=302)
@@ -10142,7 +10183,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         out_fmt = _first_present(
             request.values.get("format"),
             payload.get("format"),
-            "markdown" if "text/markdown" in (request.headers.get("Accept") or "") else "json",
+            "markdown" if "text/markdown" in (request.headers.get("Accept") or "").lower() else "json",
         )
         out_fmt = str(out_fmt).strip().lower()
 
@@ -10268,6 +10309,10 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
         if mode == "classic" and (is_retrieval_fmt or (has_explicit_depth and depth == "balanced")):
             return jsonify(
                 {"error": "Conflicting parameters: mode='classic' cannot be combined with retrieval format/depth"}
+            ), 400
+        if mode == "scrape" and (is_retrieval_fmt or (has_explicit_depth and depth == "balanced")):
+            return jsonify(
+                {"error": "Conflicting parameters: mode='scrape' cannot be combined with retrieval format/depth"}
             ), 400
 
         if is_retrieval_fmt or mode in ("balanced", "retrieval") or depth == "balanced":
@@ -10404,7 +10449,7 @@ def register_next_webui(app: Any, webapp_mod: Any = None) -> None:
                 _first_present(
                     request.values.get("format"),
                     payload.get("format"),
-                    "markdown" if "text/markdown" in (request.headers.get("Accept") or "") else "json",
+                    "markdown" if "text/markdown" in (request.headers.get("Accept") or "").lower() else "json",
                 )
             )
             .strip()

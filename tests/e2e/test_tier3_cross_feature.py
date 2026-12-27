@@ -115,6 +115,8 @@ class TestTier3CrossFeatureInteractions(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"CLI site filter failed: {proc.stderr}")
         data = json.loads(proc.stdout)
         self.assertIn("results", data)
+        if not data["results"]:
+            self.skipTest("Upstream search returned 0 results for CLI site-filter check.")
         import urllib.parse
 
         for item in data["results"]:

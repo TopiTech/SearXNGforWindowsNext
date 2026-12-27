@@ -845,7 +845,7 @@ def find_similar(
         item.id = new_id
         for ev_idx, ev in enumerate(item.evidence, start=1):
             ev.source_id = new_id
-            ev.id = f"{new_id}_ev_{ev_idx:02d}"
+            ev.id = f"{new_id}_p{ev_idx:02d}"
     resp.results = capped
     if seed_scrape_error and seed_scrape_error not in resp.warnings:
         resp.warnings.append(f"Seed page extraction failed: {seed_scrape_error[:200]}")

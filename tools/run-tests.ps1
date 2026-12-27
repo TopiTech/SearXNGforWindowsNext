@@ -221,12 +221,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Pyrefly type checker failed with exit code $LASTEXITCODE"
     }
-    $ruffCmd = Get-Command "ruff" -ErrorAction SilentlyContinue
-    if (-not $ruffCmd) {
-        $fallbackRuff = Join-Path $repoRoot "python\Scripts\ruff.exe"
-        if (Test-Path -LiteralPath $fallbackRuff) {
-            $ruffCmd = [PSCustomObject]@{ Source = $fallbackRuff }
-        }
+    $ruffCmd = $null
+    $fallbackRuff = Join-Path $repoRoot "python\Scripts\ruff.exe"
+    if (Test-Path -LiteralPath $fallbackRuff) {
+        $ruffCmd = [PSCustomObject]@{ Source = $fallbackRuff }
+    }
+    else {
+        $ruffCmd = Get-Command "ruff" -ErrorAction SilentlyContinue
     }
     if ($ruffCmd) {
         Write-Host "  -> Running linter & code format check (Ruff)..." -ForegroundColor Green

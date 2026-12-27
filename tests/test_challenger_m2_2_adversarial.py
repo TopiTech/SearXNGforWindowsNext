@@ -73,11 +73,25 @@ class TestSecretKeyAdversarial(unittest.TestCase):
         self.assertTrue(ok, "set_file_permissions should return True on success")
 
         if sys.platform == "win32":
-            res = subprocess.run(["icacls", test_file], capture_output=True, text=True, timeout=30, check=True)
+            res = subprocess.run(
+                ["icacls", test_file],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=30,
+                check=True,
+            )
             output = res.stdout
-            username = os.environ.get("USERNAME", "")
-            self.assertTrue(username, "USERNAME env var should be present on Windows")
-            self.assertIn(username, output)
+            account_name, sid = self.esk._resolve_windows_user_identity()
+            expected_principal = account_name or os.environ.get("USERNAME", "")
+            self.assertTrue(expected_principal or sid, "Windows user identity should be resolvable")
+            matched = (expected_principal and expected_principal.lower() in output.lower()) or (
+                sid and sid.lower() in output.lower()
+            )
+            self.assertTrue(
+                matched,
+                f"Expected principal {expected_principal!r} or SID {sid!r} in icacls output:\n{output}",
+            )
             self.assertIn("(R,W,D)", output)
 
             # Ensure inheritance is stripped on ALL ACE lines and no broad principals remain.

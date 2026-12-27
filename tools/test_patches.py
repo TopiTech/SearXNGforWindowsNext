@@ -5491,7 +5491,11 @@ class TestLayerAFoundationFixes(unittest.TestCase):
                 tx_unknown = apply_patches.PatchTransaction(backup_dir=bak_dir)
                 tx_unknown.record_original(target, "x = 2\n")
                 tx_unknown.persist_backups()
-            tx.rollback()
+            with mock.patch.object(apply_patches, "REPO_ROOT", tmpdir):
+                tx_verify = apply_patches.PatchTransaction(backup_dir=bak_dir)
+                restored = tx_verify.rollback()
+            self.assertEqual(tx_verify.rollback_errors, 0)
+            self.assertEqual(len(restored), 1)
             with open(target, "rb") as f:
                 self.assertEqual(f.read(), original.encode("utf-8"))
             # Different non-empty commits DO refresh/wipe prior backups
@@ -5653,8 +5657,13 @@ class TestLayer2AndF101Regressions(unittest.TestCase):
             tx.rollback()
             with open(target, "rb") as f:
                 self.assertEqual(f.read(), orig_bytes)
-            tx_disk = apply_patches.PatchTransaction(backup_dir=os.path.join(tmpdir, "bak"))
-            tx_disk.rollback()
+            with open(target, "wb") as f:
+                f.write(b"mutated = True\n")
+            with mock.patch.object(apply_patches, "REPO_ROOT", tmpdir):
+                tx_disk = apply_patches.PatchTransaction(backup_dir=os.path.join(tmpdir, "bak"))
+                restored_disk = tx_disk.rollback()
+            self.assertEqual(tx_disk.rollback_errors, 0)
+            self.assertEqual(len(restored_disk), 1)
             with open(target, "rb") as f:
                 self.assertEqual(f.read(), orig_bytes)
 
@@ -6599,6 +6608,62 @@ class TestSearchQualityAndAntiBotHardening(unittest.TestCase):
                     self.assertEqual(apply_patches.main(), 0)
                 with mock.patch("sys.argv", ["apply-patches.py", "--strict"]):
                     self.assertEqual(apply_patches.main(), 1)
+
+    def test_network_resilience_v6_restores_proxy_pool_penalize_and_rotate(self) -> None:
+        src = TestAutonomousFixCycleRegressions("_full_v4_network_source")._full_v4_network_source()
+        patched = apply_patches.patch_network_resilience(src, "network.py")
+        self.assertIn("# --- SXNG Network 429 Resilience v6 ---", patched)
+        self.assertIn("_penalize_proxy(_cur_proxy)", patched)
+        self.assertIn("if _cur_proxy and _pool_on and not _did_proxy_switch:", patched)
+        self.assertIn("if _cur_proxy and len(_get_proxy_pool()) > 1 and not _did_proxy_switch:", patched)
+        b403 = patched[
+            patched.index("if response.status_code in (403, 405):") : patched.index("if self.is_valid_response")
+        ]
+        self.assertNotIn("impersonate", b403)
+        self.assertNotIn(
+            "await client.aclose()",
+            patched[
+                patched.index("_hard_ch = _is_hard_challenge_response(response)") : patched.index(
+                    "if self.is_valid_response"
+                )
+            ],
+        )
+        self.assertIn("_penalize_proxy(_cur_proxy)", b403)
+        self.assertIn("return self.patch_response(response, do_raise_for_httperror)", b403)
+        self.assertEqual(apply_patches.patch_network_resilience(patched, "network.py"), "ALREADY_APPLIED")
+        import ast
+
+        ast.parse(patched)
+
+    def test_patch_config_settings_yml_json_lite_eof_no_trailing_newline(self) -> None:
+        yml = "search:\n  formats:\n    - html\n    - json"
+        out = apply_patches.patch_config_settings_yml_json_lite_format(yml, "settings.yml")
+        self.assertNotEqual(out, "ALREADY_APPLIED")
+        self.assertIn("    - json\n    - json_lite\n", out)
+        self.assertEqual(
+            apply_patches.patch_config_settings_yml_json_lite_format(out, "settings.yml"), "ALREADY_APPLIED"
+        )
+
+    def test_patch_valkeydb_from_pwd_import_no_name_error(self) -> None:
+        src = (
+            "from pwd import getpwuid\n"
+            "import os\n"
+            "import logging\n"
+            "logger = logging.getLogger(__name__)\n"
+            "def connect():\n"
+            "    try:\n"
+            "        pass\n"
+            "    except Exception:\n"
+            "        _pw = pwd.getpwuid(os.getuid())\n"
+            '        logger.exception("[%s] can\'t connect valkey DB ...", _pw.pw_name)\n'
+        )
+        out = apply_patches.patch_valkeydb(src, "valkeydb.py")
+        self.assertNotEqual(out, "ALREADY_APPLIED")
+        mod = _load_code_module(out, "_valkeydb_from_pwd_test", {"os": os, "logging": __import__("logging")})
+        fn = mod._windows_safe_current_user
+        with mock.patch.dict(os.environ, {"USERNAME": "win_tester"}, clear=True):
+            self.assertEqual(fn(), ("win_tester", -1))
+        self.assertEqual(apply_patches.patch_valkeydb(out, "valkeydb.py"), "ALREADY_APPLIED")
 
 
 if __name__ == "__main__":
