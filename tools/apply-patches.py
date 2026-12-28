@@ -4087,22 +4087,26 @@ def patch_config_settings_yml_json_lite_format(content, path):
             return content
         fmt_col = len(fmt_indent.expandtabs(8))
         item_indent = fmt_indent + "  "
+        item_col: int | None = None
         insert_at = idx + 1
         while insert_at < len(lines):
             cand = lines[insert_at]
             if not cand.strip() or cand.lstrip(" \t").startswith("#"):
                 insert_at += 1
                 continue
-            cand_m = re.match(r"^([ \t]+)-(?:[ \t]+|$)(.*)$", cand)
-            if cand_m and len(cand_m.group(1).expandtabs(8)) > fmt_col:
-                item_indent = cand_m.group(1)
-                c_rest = cand_m.group(2)
-                c_hash = _find_unquoted_hash(c_rest, is_yaml=True)
-                c_code = c_rest[:c_hash] if c_hash != -1 else c_rest
-                if re.search(r"\bjson_lite\b", c_code):
-                    return "ALREADY_APPLIED"
-                insert_at += 1
-                continue
+            cand_m = re.match(r"^([ \t]*)-(?:[ \t]+|$)(.*)$", cand)
+            if cand_m:
+                cand_col = len(cand_m.group(1).expandtabs(8))
+                if (item_col is None and cand_col >= fmt_col) or (item_col is not None and cand_col == item_col):
+                    item_col = cand_col
+                    item_indent = cand_m.group(1)
+                    c_rest = cand_m.group(2)
+                    c_hash = _find_unquoted_hash(c_rest, is_yaml=True)
+                    c_code = c_rest[:c_hash] if c_hash != -1 else c_rest
+                    if re.search(r"\bjson_lite\b", c_code):
+                        return "ALREADY_APPLIED"
+                    insert_at += 1
+                    continue
             break
         while insert_at > idx + 1 and (
             not lines[insert_at - 1].strip() or lines[insert_at - 1].lstrip(" \t").startswith("#")
@@ -5459,6 +5463,61 @@ def patch_network_resilience(content: str, path: str) -> str:
         if _old_403_ra in out:
             out = out.replace(_old_403_ra, _new_403_ra, 1)
 
+        # G) Percent-encode '#' inside proxy userinfo before urlsplit and reject non-empty fragments
+        if "def _normalize_proxy_url(" not in out:
+            _norm_fn = (
+                "def _normalize_proxy_url(raw_url: str) -> str:\n"
+                '    """Percent-encode `#` inside URL userinfo so urlsplit does not treat it as a fragment."""\n'
+                '    _sep = raw_url.find("://")\n'
+                "    if _sep == -1:\n"
+                "        return raw_url\n"
+                "    _auth_start = _sep + 3\n"
+                "    _auth_end = len(raw_url)\n"
+                "    for _delim in ('/', '?'):\n"
+                "        _pos = raw_url.find(_delim, _auth_start)\n"
+                "        if _pos != -1 and _pos < _auth_end:\n"
+                "            _auth_end = _pos\n"
+                "    _auth = raw_url[_auth_start:_auth_end]\n"
+                '    _at = _auth.rfind("@")\n'
+                '    if _at != -1 and "#" in _auth[:_at]:\n'
+                '        _userinfo = _auth[:_at].replace("#", "%23")\n'
+                "        return raw_url[:_auth_start] + _userinfo + _auth[_at:] + raw_url[_auth_end:]\n"
+                "    return raw_url\n\n\n"
+            )
+            _pool_anchor_g = "def _get_proxy_pool() -> tuple[str, ...]:\n"
+            if _pool_anchor_g in out:
+                out = out.replace(_pool_anchor_g, _norm_fn + _pool_anchor_g, 1)
+        _old_parse_g = (
+            '            if "://" not in _item:\n'
+            '                _item = "http://" + _item\n'
+            "            try:\n"
+            "                _parsed = _sxng_urlp.urlsplit(_item)\n"
+            "                _ok_scheme = _parsed.scheme.lower() in _valid_schemes\n"
+            "                _ok_host = bool(_parsed.hostname)\n"
+            "                _ = _parsed.port\n"
+            "            except ValueError:\n"
+            "                continue\n"
+            "            if not (_ok_scheme and _ok_host):\n"
+            "                continue\n"
+        )
+        _new_parse_g = (
+            '            if "://" not in _item:\n'
+            '                _item = "http://" + _item\n'
+            "            _item = _normalize_proxy_url(_item)\n"
+            "            try:\n"
+            "                _parsed = _sxng_urlp.urlsplit(_item)\n"
+            "                _ok_scheme = _parsed.scheme.lower() in _valid_schemes\n"
+            "                _ok_host = bool(_parsed.hostname)\n"
+            "                _ok_frag = not _parsed.fragment\n"
+            "                _ = _parsed.port\n"
+            "            except ValueError:\n"
+            "                continue\n"
+            "            if not (_ok_scheme and _ok_host and _ok_frag):\n"
+            "                continue\n"
+        )
+        if _old_parse_g in out:
+            out = out.replace(_old_parse_g, _new_parse_g, 1)
+
         return out
 
     def _upgrade_v6(text: str) -> str:
@@ -6074,9 +6133,23 @@ def _compute_result_relevance_multiplier(query: str, result: t.Any) -> float:
 def patch_brave_engine(content: str, path: str) -> str:
     """Force HTTP/2 for Brave and drop broken relative/empty-host URLs (e.g. /go/v1/...)."""
     marker = "# --- SXNG Brave invalid URL filter ---"
+    old_unguarded_split = (
+        '        _u = _sxng_urlsplit(str(getattr(_item, "url", "") or "").strip())\n'
+        '        if _u.scheme.lower() in ("http", "https") and _u.hostname:\n'
+        "            results.add(_item)\n"
+    )
+    new_guarded_split = (
+        "        try:\n"
+        '            _u = _sxng_urlsplit(str(getattr(_item, "url", "") or "").strip())\n'
+        "        except ValueError:\n"
+        "            continue\n"
+        '        if _u.scheme.lower() in ("http", "https") and _u.hostname:\n'
+        "            results.add(_item)\n"
+    )
     has_h2 = "enable_http3 = False" in content
     has_parse_fn = "def _parse_results(" in content
-    if has_h2 and (marker in content or not has_parse_fn):
+    has_guarded_split = "except ValueError:\n            continue\n" in content
+    if has_h2 and (not has_parse_fn or (marker in content and has_guarded_split)):
         return "ALREADY_APPLIED"
     updated = content
     if "enable_http3 = True" in updated:
@@ -6096,13 +6169,12 @@ def patch_brave_engine(content: str, path: str) -> str:
             "    from urllib.parse import urlsplit as _sxng_urlsplit\n"
             '    json_results: list[dict[str, t.Any]] = json_resp["results"]\n'
             "    for result in json_results:\n"
-            "        _item = parse_func(result)\n"
-            '        _u = _sxng_urlsplit(str(getattr(_item, "url", "") or "").strip())\n'
-            '        if _u.scheme.lower() in ("http", "https") and _u.hostname:\n'
-            "            results.add(_item)\n"
+            "        _item = parse_func(result)\n" + new_guarded_split
         )
         if old_loop in updated:
             updated = updated.replace(old_loop, new_loop, 1)
+    elif has_parse_fn and marker in updated and old_unguarded_split in updated:
+        updated = updated.replace(old_unguarded_split, new_guarded_split, 1)
     return "ALREADY_APPLIED" if updated == content else updated
 
 

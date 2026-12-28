@@ -1700,6 +1700,8 @@ def research_query(
     # The server's run_research() default budget is 25s, so the default client
     # timeout must exceed it; a valid explicit caller timeout is still honoured.
     explicit_timeout = _coerce_timeout(timeout)
+    if explicit_timeout is not None:
+        payload["timeout"] = max(1.0, min(explicit_timeout, 120.0))
     eff_timeout = explicit_timeout if explicit_timeout is not None else max(_resolve_timeout(None), 30.0)
     return _post_local_json(
         "/api/research",

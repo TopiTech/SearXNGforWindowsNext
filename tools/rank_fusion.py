@@ -188,6 +188,17 @@ class ReciprocalRankFusion:
 
             dict_results = [r for r in raw_results if isinstance(r, dict)]
 
+            # Record each item's earliest original 1-based position within the run so
+            # distinct multi-engine combinations keep their relative ordering after grouping.
+            orig_pos_by_key: dict[str, int] = {}
+            for orig_idx, item in enumerate(dict_results, start=1):
+                u_raw = str(item.get("url") or "").strip()
+                if not u_raw:
+                    continue
+                u_k = get_dedup_key(u_raw)
+                if u_k and u_k not in orig_pos_by_key:
+                    orig_pos_by_key[u_k] = orig_idx
+
             # Deduplicate per engine within the query run so spam from the same engine
             # collapses without prematurely discarding distinct engines' ranks before RRF.
             engine_groups: dict[str, list[dict[str, Any]]] = {}
@@ -206,24 +217,30 @@ class ReciprocalRankFusion:
                     eng_key = ""
                 engine_groups.setdefault(eng_key, []).append(item)
 
-            deduped_entries: list[tuple[int, dict[str, Any]]] = []
+            deduped_entries: list[tuple[int, int, dict[str, Any]]] = []
             for group_items in engine_groups.values():
                 deduped_group = deduplicate_results(group_items, query=q_text)
                 for pos_idx, item in enumerate(deduped_group, start=1):
-                    deduped_entries.append((pos_idx, item))
+                    u_raw = str(item.get("url") or "").strip()
+                    u_k = get_dedup_key(u_raw) if u_raw else ""
+                    orig_idx = orig_pos_by_key.get(u_k, pos_idx)
+                    deduped_entries.append((orig_idx, pos_idx, item))
 
-            for pos_idx, item in deduped_entries:
+            deduped_entries.sort(key=lambda entry: entry[0])
+            eng_next_rank: dict[str, int] = {}
+
+            for _orig_idx, pos_idx, item in deduped_entries:
                 url = str(item.get("url") or "").strip()
                 if not url:
                     continue
 
                 raw_rank = item.get("rank")
+                explicit_rank: int | None = None
                 try:
-                    rank_idx = (
-                        max(1, int(raw_rank)) if raw_rank is not None and not isinstance(raw_rank, bool) else pos_idx
-                    )
+                    if raw_rank is not None and not isinstance(raw_rank, bool):
+                        explicit_rank = max(1, int(raw_rank))
                 except ValueError, TypeError, OverflowError:
-                    rank_idx = pos_idx
+                    explicit_rank = None
 
                 canonical_url = str(item.get("canonical_url") or "").strip()
                 url_key = get_dedup_key(url)
@@ -261,16 +278,22 @@ class ReciprocalRankFusion:
                     return max(0.3, min(1.5, norm_weights.get(eng_name, 1.0)))
 
                 contrib_engines = item_engines if item_engines else [""]
+                per_engine_rank: dict[str, int] = {}
+                for e in contrib_engines:
+                    next_r = eng_next_rank.get(e, 0) + 1
+                    eng_next_rank[e] = next_r
+                    per_engine_rank[e] = explicit_rank if explicit_rank is not None else next_r
+                rank_idx = min(per_engine_rank.values()) if per_engine_rank else pos_idx
 
                 if primary_key not in doc_states:
                     qe_ranks: dict[tuple[str, str], tuple[int, float]] = {
-                        (q_text, e): (rank_idx, _eng_weight(e)) for e in contrib_engines
+                        (q_text, e): (per_engine_rank[e], _eng_weight(e)) for e in contrib_engines
                     }
                     doc_states[primary_key] = {
                         "item": dict(item),
                         "qe_ranks": qe_ranks,
                         "rrf_score": 0.0,
-                        "engine_ranks": {e: rank_idx for e in item_engines},
+                        "engine_ranks": {e: per_engine_rank[e] for e in item_engines},
                         "query_ranks": {q_text: rank_idx} if q_text else {},
                         "matched_queries": set(item_matched_queries),
                         "engines": set(item_engines),
@@ -291,14 +314,16 @@ class ReciprocalRankFusion:
 
                     qe_ranks = state["qe_ranks"]
                     for e in contrib_engines:
+                        e_rank = per_engine_rank[e]
                         qe_key = (q_text, e)
                         prev_qe = qe_ranks.get(qe_key)
-                        if prev_qe is None or rank_idx < prev_qe[0]:
-                            qe_ranks[qe_key] = (rank_idx, _eng_weight(e))
+                        if prev_qe is None or e_rank < prev_qe[0]:
+                            qe_ranks[qe_key] = (e_rank, _eng_weight(e))
                     for e in item_engines:
                         state["engines"].add(e)
-                        if e not in state["engine_ranks"] or rank_idx < state["engine_ranks"][e]:
-                            state["engine_ranks"][e] = rank_idx
+                        e_rank = per_engine_rank[e]
+                        if e not in state["engine_ranks"] or e_rank < state["engine_ranks"][e]:
+                            state["engine_ranks"][e] = e_rank
 
                     # Merge duplicate URLs and content
                     curr_item = state["item"]

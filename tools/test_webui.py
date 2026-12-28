@@ -1234,7 +1234,7 @@ class TestWebUIImageGrid(unittest.TestCase):
         html = webui_next.AI_WORKSPACE_HTML
         self.assertIn(".image-results-grid {", html)
         self.assertIn(".image-card-thumb", html)
-        self.assertIn("state.classicCategory === 'images'", html)
+        self.assertIn("activeCat === 'images'", html)
 
 
 class TestWebUIVideoCards(unittest.TestCase):
@@ -1245,7 +1245,7 @@ class TestWebUIVideoCards(unittest.TestCase):
         self.assertIn(".video-results-list {", html)
         self.assertIn(".video-card {", html)
         self.assertIn(".video-thumb-wrap", html)
-        self.assertIn("state.classicCategory === 'videos'", html)
+        self.assertIn("activeCat === 'videos'", html)
 
 
 class TestWebUIAccessibilityAndResponsiveHygiene(unittest.TestCase):
@@ -2283,7 +2283,9 @@ class TestSyncEnginesSettingsFile(unittest.TestCase):
         self.assertNotEqual(start, -1)
         self.assertNotEqual(end, -1)
         handler = html[start:end]
-        self.assertIn(".then(parseJsonResponse)", handler)
+        self.assertIn("postSettingsJsonWithTimeout(", handler)
+        self.assertIn("fetch('/api/settings/engines'", html)
+        self.assertIn(".then(parseJsonResponse)", html)
         self.assertIn("if (unsavedSaveBtn) unsavedSaveBtn.disabled = true;", handler)
         self.assertIn("if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = true;", handler)
         self.assertIn("保存に失敗しました", handler)
@@ -2314,7 +2316,11 @@ class TestSyncEnginesSettingsFile(unittest.TestCase):
         self.assertNotEqual(start, -1)
         self.assertNotEqual(end, -1)
         btn_handler = html[start:end]
-        self.assertIn("fetch('/api/settings/engines'", btn_handler)
+        self.assertIn("postSettingsJsonWithTimeout(", btn_handler)
+        helper_start = html.find("function postSettingsJsonWithTimeout(")
+        helper_end = html.find("function loadGeneralPreferences(", helper_start)
+        self.assertNotEqual(helper_start, -1)
+        self.assertIn("fetch('/api/settings/engines'", html[helper_start:helper_end])
         then_idx = btn_handler.find(".then(function () {")
         self.assertNotEqual(then_idx, -1)
         then_block = btn_handler[then_idx:]
@@ -2632,7 +2638,7 @@ class TestUnit5RegressionFixes(unittest.TestCase):
         self.assertNotEqual(reset_start, -1)
         self.assertNotEqual(reset_end, -1)
         reset_js = html[reset_start:reset_end]
-        self.assertIn("fetch('/api/settings/engines'", reset_js)
+        self.assertIn("postSettingsJsonWithTimeout({ reset_preferences: true })", reset_js)
         then_idx = reset_js.find(".then(function (res)")
         toast_idx = reset_js.find("showToast('初期設定を復元しました'")
         self.assertNotEqual(then_idx, -1)
@@ -4758,7 +4764,7 @@ class TestLayer6And7Fixes(unittest.TestCase):
         with app.test_request_context("/api/settings/engines", headers={"Cookie": "disabled_engines=google"}):
             webui_next._set_cookie_bounded(fake_resp_stale, "disabled_engines", oversized, cookie_opts)
         fake_resp_stale.delete_cookie.assert_called_once_with(
-            "disabled_engines", path="/", samesite="Lax", httponly=True
+            "disabled_engines", path="/", samesite="Lax", httponly=True, secure=False
         )
         fake_resp_stale.set_cookie.assert_not_called()
 
@@ -5246,6 +5252,100 @@ console.log('OK');
             app_js,
         )
         self.assertIn("e.latency_ms = elapsed;", app_js)
+
+    def test_autonomous_audit_webui_and_compat_regressions(self) -> None:
+        from unittest import mock
+
+        from flask import Flask
+
+        # 1) _set_cookie_bounded preserves secure=True when deleting oversized stale cookie
+        app = Flask(__name__)
+        secure_opts = {"max_age": 100, "path": "/", "samesite": "Lax", "httponly": True, "secure": True}
+        oversized = "x" * (webui_next._MAX_COOKIE_VALUE_BYTES + 10)
+        fake_resp_secure = mock.MagicMock()
+        with app.test_request_context("/api/settings/engines", headers={"Cookie": "disabled_engines=google"}):
+            webui_next._set_cookie_bounded(fake_resp_secure, "disabled_engines", oversized, secure_opts)
+        fake_resp_secure.delete_cookie.assert_called_once_with(
+            "disabled_engines", path="/", samesite="Lax", httponly=True, secure=True
+        )
+        # Lone surrogate does not raise UnicodeEncodeError in _set_cookie_bounded
+        fake_resp_surr = mock.MagicMock()
+        webui_next._set_cookie_bounded(fake_resp_surr, "disabled_engines", "ok\ud800val", secure_opts)
+        fake_resp_surr.set_cookie.assert_called_once()
+
+        # 2) get_engines_settings_data honors prefs.engines.get_enabled() when cookies are absent
+        fake_eng = types.SimpleNamespace(name="multi_eng", categories=["general", "it"], disabled=False, timeout=5.0)
+        fake_prefs = types.SimpleNamespace(
+            engines=types.SimpleNamespace(
+                get_disabled=lambda: [("multi_eng", "it")],
+                get_enabled=lambda: [("multi_eng", "general")],
+            )
+        )
+        fake_webapp = types.SimpleNamespace(
+            searx=types.SimpleNamespace(
+                engines=types.SimpleNamespace(engines={"multi_eng": fake_eng}, categories={}),
+                search=types.SimpleNamespace(processors=types.SimpleNamespace(PROCESSORS={})),
+            ),
+            sxng_request=types.SimpleNamespace(preferences=fake_prefs),
+        )
+        with app.test_request_context("/api/settings/engines"):
+            settings_data = webui_next.get_engines_settings_data(fake_webapp)
+        eng_entry = next(e for e in settings_data["engines"] if e["name"] == "multi_eng")
+        self.assertTrue(eng_entry["enabled"])
+
+        # 3) compat/MCP adapters filter kwargs and default use_cache=False
+        captured_search_calls: list[dict[str, Any]] = []
+        captured_scrape_calls: list[dict[str, Any]] = []
+        fake_compat_app = Flask(__name__)
+        fake_compat_webapp = types.SimpleNamespace(app=fake_compat_app, engines={})
+        with (
+            mock.patch.object(
+                webui_next,
+                "_search_in_process",
+                autospec=True,
+                side_effect=lambda *a, **kw: captured_search_calls.append(kw) or {"results": []},
+            ),
+            mock.patch.object(
+                webui_next,
+                "_scrape_url_direct",
+                autospec=True,
+                side_effect=lambda webapp_mod, url, *a, **kw: (
+                    captured_scrape_calls.append({"url": url, **kw}) or {"content": "ok"}
+                ),
+            ),
+        ):
+            webui_next.register_next_webui(fake_compat_app, fake_compat_webapp)
+            client = fake_compat_app.test_client()
+            with (
+                mock.patch.object(
+                    webui_next.compat_api,
+                    "handle_tavily_search",
+                    side_effect=lambda payload, search_func, scrape_func, cache: (
+                        (
+                            search_func(query="python", count=2, unexpected_kwarg="ignored"),
+                            scrape_func("https://example.com", base_url="http://127.0.0.1:8888", max_length=500),
+                        )
+                        and ({"results": []}, 200)
+                    ),
+                ),
+            ):
+                resp = client.post("/tavily/search", json={"query": "python"})
+                self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(captured_search_calls), 1)
+        self.assertIs(captured_search_calls[0].get("use_cache"), False)
+        self.assertNotIn("unexpected_kwarg", captured_search_calls[0])
+        self.assertEqual(len(captured_scrape_calls), 1)
+        self.assertNotIn("base_url", captured_scrape_calls[0])
+
+        # 4) Frontend app.js guards for all 6 UI findings
+        app_js = (Path(__file__).resolve().parent / "webui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function ensureAutocompleteOption(", app_js)
+        self.assertIn("function postSettingsJsonWithTimeout(", app_js)
+        self.assertIn("function renderClassicSearchResults(items, query, page, category)", app_js)
+        self.assertIn("if (loadSignal.aborted) return 'aborted';", app_js)
+        self.assertIn("if (imgHref !== '#')", app_js)
+        self.assertIn("if (scrapeHref !== '#')", app_js)
+        self.assertIn("rawInitCat.toLowerCase() === 'general' ? '' : rawInitCat", app_js)
 
 
 if __name__ == "__main__":

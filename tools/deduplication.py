@@ -517,51 +517,53 @@ class ResultDeduplicator:
                         )
                         sim = text_similarity(norm_tit, c_norm_tit, max_chars=fuzzy_cap, min_threshold=threshold)
                         if sim >= threshold:
+                            title_match_ok = True
                             # If domains differ, never merge short/generic titles across different sites
                             if not same_domain and not is_cross_domain_title_eligible:
-                                continue
+                                title_match_ok = False
                             # Cross-domain fuzzy merges need stronger evidence
-                            if not same_domain and (
+                            elif not same_domain and (
                                 sim < self.config.cross_domain_title_threshold
                                 or _min_word_coverage_ratio(norm_tit, c_norm_tit, max_chars=fuzzy_cap)
                                 < self.config.cross_domain_title_min_word_coverage
                             ):
                                 if not (norm_snip and len(norm_snip) >= 20 and c_snip and len(c_snip) >= 20):
-                                    continue
-                                snip_chk_sim = snip_sim_cache.get(c_idx)
-                                if snip_chk_sim is None:
-                                    snip_chk_sim = text_similarity(
-                                        norm_snip_300,
-                                        c_snip[:300],
-                                        max_chars=fuzzy_cap,
-                                        min_threshold=self.config.snippet_similarity_threshold,
-                                    )
-                                    snip_sim_cache[c_idx] = snip_chk_sim
-                                if snip_chk_sim < self.config.snippet_similarity_threshold:
-                                    continue
-                                if (
-                                    _min_coverage_ratio(norm_snip_300, c_snip[:300], max_chars=fuzzy_cap)
-                                    < self.config.snippet_min_jaccard
-                                ):
-                                    continue
+                                    title_match_ok = False
+                                else:
+                                    snip_chk_sim = snip_sim_cache.get(c_idx)
+                                    if snip_chk_sim is None:
+                                        snip_chk_sim = text_similarity(
+                                            norm_snip_300,
+                                            c_snip[:300],
+                                            max_chars=fuzzy_cap,
+                                            min_threshold=self.config.snippet_similarity_threshold,
+                                        )
+                                        snip_sim_cache[c_idx] = snip_chk_sim
+                                    if (
+                                        snip_chk_sim < self.config.snippet_similarity_threshold
+                                        or _min_coverage_ratio(norm_snip_300, c_snip[:300], max_chars=fuzzy_cap)
+                                        < self.config.snippet_min_jaccard
+                                    ):
+                                        title_match_ok = False
 
                             # Extra validation: check if snippets are also somewhat aligned
-                            if norm_snip and len(norm_snip) >= 20 and c_snip and len(c_snip) >= 20:
-                                snip_sim = (
-                                    0.0
-                                    if same_domain
-                                    else text_similarity(
-                                        norm_snip[:150], c_snip[:150], max_chars=fuzzy_cap, min_threshold=0.40
+                            if title_match_ok:
+                                if norm_snip and len(norm_snip) >= 20 and c_snip and len(c_snip) >= 20:
+                                    snip_sim = (
+                                        0.0
+                                        if same_domain
+                                        else text_similarity(
+                                            norm_snip[:150], c_snip[:150], max_chars=fuzzy_cap, min_threshold=0.40
+                                        )
                                     )
-                                )
-                                if same_domain or snip_sim >= 0.40:
+                                    if same_domain or snip_sim >= 0.40:
+                                        matched_cluster = cluster
+                                        match_reason = f"fuzzy_title(sim={sim:.2f})"
+                                        break
+                                else:
                                     matched_cluster = cluster
                                     match_reason = f"fuzzy_title(sim={sim:.2f})"
                                     break
-                            else:
-                                matched_cluster = cluster
-                                match_reason = f"fuzzy_title(sim={sim:.2f})"
-                                break
 
                     # 5. Near-duplicate snippet / mirror match
                     if (

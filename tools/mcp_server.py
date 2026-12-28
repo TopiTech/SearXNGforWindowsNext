@@ -1697,7 +1697,7 @@ def _create_mcp_http_handler(
                 _sanitize_json_value(make_jsonrpc_error(None, rpc_code, message)),
                 ensure_ascii=False,
                 allow_nan=False,
-            ).encode("utf-8")
+            ).encode("utf-8", errors="replace")
             with contextlib.suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 self.send_response(status_code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1746,7 +1746,7 @@ def _create_mcp_http_handler(
                         "toolset": "consolidated" if effective_consolidated else "full",
                     },
                     ensure_ascii=False,
-                ).encode("utf-8")
+                ).encode("utf-8", errors="replace")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(out_bytes)))
@@ -1855,7 +1855,9 @@ def _create_mcp_http_handler(
                     self.send_response(202)
                     self.end_headers()
                     return
-                out_bytes = json.dumps(_sanitize_json_value(resp), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                out_bytes = json.dumps(_sanitize_json_value(resp), ensure_ascii=False, allow_nan=False).encode(
+                    "utf-8", errors="replace"
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(out_bytes)))

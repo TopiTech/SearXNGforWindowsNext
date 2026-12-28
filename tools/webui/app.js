@@ -470,7 +470,8 @@
         var depth = ['advanced', 'code', 'basic', 'fast', 'balanced'].indexOf(rawDepth) !== -1 ? rawDepth : (m === 'balanced' ? 'balanced' : 'advanced');
         if (m === 'balanced') m = 'deep';
         if (['deep', 'classic', 'agent', 'settings'].indexOf(m) === -1) m = 'deep';
-        var cat = p.get('category') || p.get('categories') || '';
+        var rawCat = (p.get('category') || p.get('categories') || '').trim().toLowerCase();
+        var cat = rawCat === 'general' ? '' : (p.get('category') || p.get('categories') || '').trim();
         var tr = p.get('time_range') || '';
         var pg = Math.min(100, Math.max(1, parseInt(p.get('page') || p.get('pageno') || '1', 10) || 1));
         var site = p.get('site') || '';
@@ -967,6 +968,8 @@
           var qVal = document.getElementById('q').value.trim();
           if (qVal) {
             runClassicSearch(qVal, 1);
+          } else {
+            cancelPendingRequest();
           }
         });
       });
@@ -1645,7 +1648,8 @@
         if (nextBtn) nextBtn.disabled = isLastPage;
       }
 
-      function renderClassicSearchResults(items, query, page) {
+      function renderClassicSearchResults(items, query, page, category) {
+        var activeCat = (category !== undefined && category !== null) ? category : (state.classicCategory || '');
         var container = document.getElementById('classic-results-container');
         container.innerHTML = '';
         state.selectedCardIndex = -1;
@@ -1663,7 +1667,7 @@
         }
 
         // Image grid mode
-        if (state.classicCategory === 'images') {
+        if (activeCat === 'images') {
           var grid = document.createElement('div');
           grid.className = 'image-results-grid';
           items.forEach(function (item) {
@@ -1672,9 +1676,12 @@
 
             var thumbWrap = document.createElement('a');
             thumbWrap.className = 'image-card-thumb-wrap';
-            thumbWrap.href = safeHttpUrl(item.url);
-            thumbWrap.target = '_blank';
-            thumbWrap.rel = 'noopener noreferrer';
+            var imgHref = safeHttpUrl(item.url);
+            thumbWrap.href = imgHref;
+            if (imgHref !== '#') {
+              thumbWrap.target = '_blank';
+              thumbWrap.rel = 'noopener noreferrer';
+            }
             thumbWrap.title = item.title || '';
 
             var thumbSrc = item.thumbnail_src || item.thumbnail;
@@ -1772,7 +1779,7 @@
         }
 
         // Dedicated Video list mode
-        if (state.classicCategory === 'videos') {
+        if (activeCat === 'videos') {
           var vList = document.createElement('div');
           vList.className = 'video-results-list';
           items.forEach(function (item, idx) {
@@ -2159,7 +2166,7 @@
               }
             }
 
-            renderClassicSearchResults(res.results || [], query, page);
+            renderClassicSearchResults(res.results || [], query, page, cat);
             announceStatus('Classic 検索完了: ' + (res.results_count || 0) + '件');
             if (state.mode === 'classic') updateUrlState(urlSyncReplace);
           })
@@ -2290,9 +2297,12 @@
             var title = document.createElement('div');
             title.className = 'card-title';
             var a = document.createElement('a');
-            a.href = safeHttpUrl(res.url);
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
+            var scrapeHref = safeHttpUrl(res.url);
+            a.href = scrapeHref;
+            if (scrapeHref !== '#') {
+              a.target = '_blank';
+              a.rel = 'noopener noreferrer';
+            }
             a.textContent = res.url;
             title.appendChild(a);
             card.appendChild(title);
@@ -2404,7 +2414,7 @@
         setEngineMutationControlsDisabled(true);
         Promise.resolve(loadSettingsDashboard(true, capturedGen))
           .then(function (ok) {
-            if (engineSettingsGeneration !== capturedGen) return;
+            if (engineSettingsGeneration !== capturedGen || ok === 'aborted') return;
             if (ok !== false) {
               setUnsavedChanges(false);
               showToast('変更を破棄しました');
@@ -2619,7 +2629,8 @@
 
         return fetchJson('/api/settings/engines', { signal: loadSignal })
           .then(function (res) {
-            if (loadSignal.aborted || (expectedGen !== undefined && engineSettingsGeneration !== expectedGen)) return false;
+            if (loadSignal.aborted) return 'aborted';
+            if (expectedGen !== undefined && engineSettingsGeneration !== expectedGen) return false;
             if (!res || res.success === false) throw new Error((res && res.error) || 'Failed to load engines');
             state.settingsEngines = (Array.isArray(res.engines) ? res.engines : [])
               .filter(function (eng) { return eng && typeof eng === 'object'; })
@@ -2635,15 +2646,7 @@
               var rawAc = String(res.autocomplete).trim().toLowerCase();
               var normAc = rawAc === '' ? 'off' : rawAc;
               var acSel = document.getElementById('pref-autocomplete');
-              if (normAc !== 'off' && /^[a-z0-9_-]{1,32}$/.test(normAc)) {
-                var hasAcOpt = Array.prototype.some.call(acSel.options, function (opt) { return opt.value === normAc; });
-                if (!hasAcOpt) {
-                  var dynOpt = document.createElement('option');
-                  dynOpt.value = normAc;
-                  dynOpt.textContent = normAc;
-                  acSel.appendChild(dynOpt);
-                }
-              }
+              ensureAutocompleteOption(acSel, normAc);
               setSelectValue('pref-autocomplete', normAc, 'duckduckgo');
             }
 
@@ -2715,7 +2718,8 @@
             return true;
           })
           .catch(function (err) {
-            if (loadSignal.aborted || (expectedGen !== undefined && engineSettingsGeneration !== expectedGen)) return false;
+            if (loadSignal.aborted) return 'aborted';
+            if (expectedGen !== undefined && engineSettingsGeneration !== expectedGen) return false;
             var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
             grid.innerHTML = '<div class="grid-msg text-danger">' + icon('alert') + ' エンジン設定の取得に失敗しました: ' + escapeHtml(msg) + '</div>';
             return false;
@@ -2860,12 +2864,7 @@
         if (saveBtn) saveBtn.disabled = true;
         if (unsavedSaveBtn) unsavedSaveBtn.disabled = true;
         if (unsavedDiscardBtn) unsavedDiscardBtn.disabled = true;
-        fetch('/api/settings/engines', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ disabled_engines: disabled, enabled_engines: enabled })
-        })
-          .then(parseJsonResponse)
+        postSettingsJsonWithTimeout({ disabled_engines: disabled, enabled_engines: enabled })
           .then(function (res) {
             if (!res || res.success === false || res.synced_settings_yml === false) {
               throw new Error((res && res.error) || 'Failed to persist settings.yml');
@@ -2908,6 +2907,45 @@
         }
       }
 
+      function ensureAutocompleteOption(selectEl, value) {
+        if (!selectEl || !value) return;
+        var normVal = String(value).trim().toLowerCase();
+        if (normVal === 'off' || !/^[a-z0-9_-]{1,32}$/.test(normVal)) return;
+        var hasOpt = Array.prototype.some.call(selectEl.options, function (opt) { return opt.value === normVal; });
+        if (!hasOpt) {
+          var dynOpt = document.createElement('option');
+          dynOpt.value = normVal;
+          dynOpt.textContent = normVal;
+          selectEl.appendChild(dynOpt);
+        }
+      }
+
+      function postSettingsJsonWithTimeout(payload, timeoutMs) {
+        var ms = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : 20000;
+        var ctrl = new AbortController();
+        var timedOut = false;
+        var timer = setTimeout(function () {
+          timedOut = true;
+          try { ctrl.abort(); } catch (e) {}
+        }, ms);
+        return fetch('/api/settings/engines', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: ctrl.signal
+        })
+          .then(parseJsonResponse)
+          .catch(function (err) {
+            if (timedOut) {
+              throw new Error('リクエストがタイムアウトしました');
+            }
+            throw err;
+          })
+          .finally(function () {
+            clearTimeout(timer);
+          });
+      }
+
       function loadGeneralPreferences() {
         var mode = safeGetStorage('sxng_pref_mode', null);
         var ss = safeGetStorage('sxng_pref_safesearch', null);
@@ -2918,7 +2956,11 @@
         if (mode) setSelectValue('pref-default-mode', mode);
         if (ss) setSelectValue('pref-safesearch', ss);
         applySearchPreferenceControls(count, tok);
-        if (ac) setSelectValue('pref-autocomplete', ac);
+        if (ac) {
+          var normSavedAc = String(ac).trim().toLowerCase() || 'off';
+          ensureAutocompleteOption(document.getElementById('pref-autocomplete'), normSavedAc);
+          setSelectValue('pref-autocomplete', normSavedAc);
+        }
       }
       loadGeneralPreferences();
 
@@ -2933,12 +2975,7 @@
 
         var capturedPrefsGen = ++generalPrefsGen;
         setGeneralPrefsControlsDisabled(true);
-        fetch('/api/settings/engines', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ safesearch: ss, default_mode: mode, autocomplete: ac })
-        })
-          .then(parseJsonResponse)
+        postSettingsJsonWithTimeout({ safesearch: ss, default_mode: mode, autocomplete: ac })
           .then(function (res) {
             if (!res || res.success === false || res.synced_settings_yml === false) {
               throw new Error((res && res.error) || 'Failed to persist preferences');
@@ -2976,12 +3013,7 @@
         if (resetPrefsBtn && resetPrefsBtn.disabled) return;
         var capturedPrefsGen = ++generalPrefsGen;
         setGeneralPrefsControlsDisabled(true);
-        fetch('/api/settings/engines', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reset_preferences: true })
-        })
-          .then(parseJsonResponse)
+        postSettingsJsonWithTimeout({ reset_preferences: true })
           .then(function (res) {
             if (!res || res.success === false || res.synced_settings_yml === false) {
               throw new Error((res && res.error) || 'Failed to reset preferences');
@@ -2994,6 +3026,7 @@
             if (document.getElementById('pref-safesearch')) setSelectValue('pref-safesearch', defSs, '1');
             applySearchPreferenceControls('10', '3000');
             if (document.getElementById('pref-autocomplete')) {
+              ensureAutocompleteOption(document.getElementById('pref-autocomplete'), defAc);
               setSelectValue('pref-autocomplete', defAc, 'duckduckgo');
             }
             safeRemoveStorage('sxng_pref_mode');
@@ -3264,7 +3297,8 @@
       applySearchPreferenceControls(savedCount, savedTok);
 
       var initDepth = ['advanced', 'code', 'basic', 'fast', 'balanced'].indexOf(rawInitDepth) !== -1 ? rawInitDepth : '';
-      var initCat = urlParams.get('category') || urlParams.get('categories');
+      var rawInitCat = (urlParams.get('category') || urlParams.get('categories') || '').trim();
+      var initCat = rawInitCat.toLowerCase() === 'general' ? '' : rawInitCat;
       var initTimeRange = urlParams.get('time_range');
       var initPage = Math.min(100, Math.max(1, parseInt(urlParams.get('page') || urlParams.get('pageno'), 10) || 1));
       var initQ = urlParams.get('q') || urlParams.get('url');

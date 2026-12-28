@@ -64,6 +64,9 @@ function Assert-UpstreamRef {
     if ($Value -match '[\x00-\x1F\x7F]') {
         throw "Upstream ref contains control characters."
     }
+    if ($Value -ceq "HEAD") {
+        return
+    }
 
     $prevEap = $ErrorActionPreference
     try {

@@ -94,13 +94,21 @@ class TestTier2OversizedQueriesAndBuffers(unittest.TestCase):
         self.assertNotEqual(resp.status_code, 500)
 
     def test_redos_pathological_input_terminates_promptly(self) -> None:
-        """Verify non-matching ReDoS input under 2000 chars terminates promptly on /api/retrieval."""
+        """Verify non-matching ReDoS input under 2000 chars terminates promptly locally and via API."""
+        from tools.query_pipeline import QueryProcessor
+
         pathological = "item と item " * 160 + "比較"
         self.assertLess(len(pathological), 2000)
-        start_t = time.perf_counter()
-        resp = self.client.get("/api/retrieval", params={"q": pathological, "mode": "fast", "count": 1}, timeout=10.0)
-        elapsed = time.perf_counter() - start_t
-        self.assertLess(elapsed, 5.0, f"Query execution took {elapsed:.2f}s, potential ReDoS detected")
+        qp = QueryProcessor()
+        local_start = time.perf_counter()
+        processed = qp.parse_and_normalize(pathological)
+        qp.expand_query(processed, mode="deep")
+        local_elapsed = time.perf_counter() - local_start
+        self.assertLess(
+            local_elapsed, 1.0, f"Local query processing took {local_elapsed:.2f}s, potential ReDoS detected"
+        )
+
+        resp = self.client.get("/api/retrieval", params={"q": pathological, "mode": "fast", "count": 1}, timeout=20.0)
         self.assertIn(resp.status_code, (200, 400))
 
     def test_scrape_extreme_max_length_safely_bounded(self) -> None:

@@ -99,8 +99,16 @@ def compute_citation_support(
     """Measure fraction of cited claims whose content is lexically grounded in valid cited sources."""
     if not answer_text or not cited_ids:
         return 0.0
-    cite_re = re.compile(r"\[((?:[A-Za-z]+_\d+|[1-9]\d{0,2})(?:\s*,\s*(?:[A-Za-z]+_\d+|[1-9]\d{0,2}))*)\]")
-    segments = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+|\n+", answer_text) if s.strip()]
+    cite_re = re.compile(r"\[([A-Za-z]+_\d+(?:\s*,\s*[A-Za-z]+_\d+)*)\]")
+    raw_segments = [
+        s.strip() for s in re.split(r"(?<=[.!?。！？])\s+(?!\[[A-Za-z]+_\d+)|\n+", answer_text) if s.strip()
+    ]
+    segments: list[str] = []
+    for raw_seg in raw_segments:
+        if segments and not cite_re.sub("", raw_seg).strip() and cite_re.search(raw_seg):
+            segments[-1] = f"{segments[-1]} {raw_seg}"
+        else:
+            segments.append(raw_seg)
     claim_scores: list[float] = []
     for seg in segments:
         ids_in_seg: list[str] = []
@@ -122,7 +130,7 @@ def compute_citation_support(
             claim_scores.append(0.0)
             continue
         if not claim_tokens:
-            claim_scores.append(1.0 if len(valid_texts) == len(ids_in_seg) else 0.0)
+            claim_scores.append(0.0)
             continue
         src_tokens = {t.lower() for t in MultilingualTokenizer.tokenize(" ".join(valid_texts)) if len(t) >= 2}
         id_ratio = len(valid_texts) / len(ids_in_seg)
@@ -381,7 +389,7 @@ class OfflineRetrievalEvaluator:
                     relevance_list.append(2.0)
                     official_found = True
                     # Count only the longest matching domain to avoid double-counting parent/subdomain pairs
-                    best_dom = max(matched_rel or matched_off, key=len)
+                    best_dom = max(matched_rel + matched_off, key=len)
                     matched_rel_domains.add(best_dom)
                     if mrr_rank == 0:
                         mrr_rank = idx

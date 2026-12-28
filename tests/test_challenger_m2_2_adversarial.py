@@ -419,6 +419,7 @@ class TestScrapeKeepaliveAdversarial(unittest.TestCase):
         client_reuse = httpx.Client(
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
             timeout=5.0,
+            trust_env=False,
         )
         try:
             r1 = client_reuse.get(url)
@@ -437,6 +438,7 @@ class TestScrapeKeepaliveAdversarial(unittest.TestCase):
         client_no_reuse = httpx.Client(
             limits=httpx.Limits(max_keepalive_connections=0, max_connections=50),
             timeout=5.0,
+            trust_env=False,
         )
         try:
             r1 = client_no_reuse.get(url)

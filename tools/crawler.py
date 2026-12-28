@@ -32,6 +32,7 @@ from content_extractor import (
     extract_html_title,
     extract_links_and_assets,
     hamming_distance,
+    markdown_to_plain_text,
 )
 from lexical_rerank import MultilingualTokenizer
 from passage_chunker import HeadingPassageChunker, SecurityScanner
@@ -616,6 +617,7 @@ def crawl_site(
                     target_u,
                     max_length=eff_max_length,
                     timeout=min(8.0, task_rem),
+                    output_format=output_format,
                 )
                 return res if isinstance(res, dict) else {"error": "invalid scrape response"}
 
@@ -656,7 +658,7 @@ def crawl_site(
             extract_html_content(raw_html, url=u, output_format=output_format, include_links=True, include_images=True)
             if raw_html
             else {
-                "content": raw_content,
+                "content": markdown_to_plain_text(raw_content) if output_format == "text" else raw_content,
                 "markdown": str(raw_p.get("markdown") or raw_content),
                 "images": list(raw_p.get("images") or []),
                 "favicon": str(raw_p.get("favicon") or ""),

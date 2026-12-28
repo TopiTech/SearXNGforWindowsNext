@@ -457,11 +457,21 @@ class _LinearMarkdownHTMLParser(HTMLParser):
         self._flush_link()
         self._flush_cell()
         self._flush_row()
+        if self._pre_depth > 0:
+            self._pre_depth = 0
+            self._code_lang = ""
+            self._pre_open_idx = -1
+            self._out.append("\n```\n\n")
 
     def get_markdown(self) -> str:
         self._flush_link()
         self._flush_cell()
         self._flush_row()
+        if self._pre_depth > 0:
+            self._pre_depth = 0
+            self._code_lang = ""
+            self._pre_open_idx = -1
+            self._out.append("\n```\n\n")
         raw = "".join(self._out)
         # Preserve blank lines inside fenced code blocks; collapse excessive blanks outside.
         lines = raw.split("\n")
@@ -485,6 +495,8 @@ class _LinearMarkdownHTMLParser(HTMLParser):
             else:
                 blank_run = 0
                 cleaned.append(line)
+        if in_fence:
+            cleaned.append("```")
         return "\n".join(cleaned).strip()
 
 
@@ -934,13 +946,43 @@ def _iter_pdf_streams(bounded_data: bytes) -> Generator[tuple[bytes, bytes]]:
             stream_end -= 2
         elif stream_end >= data_start + 1 and bounded_data[stream_end - 1 : stream_end] in (b"\n", b"\r"):
             stream_end -= 1
-        header = bounded_data[max(0, idx - 512) : idx]
+        win_start = max(0, idx - 4096)
+        dict_start = bounded_data.rfind(b"<<", win_start, idx)
+        header = bounded_data[dict_start:idx] if dict_start != -1 else bounded_data[win_start:idx]
         yield header, bounded_data[data_start:stream_end]
         pos = end_idx + 9
 
 
 _MAX_PDF_DECOMPRESSED_RATIO = 200
 _PDF_HEX_BYTES = frozenset(b"0123456789ABCDEFabcdef \t\r\n\f\x00")
+_PDF_HEX_ESCAPE_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
+_PDF_FILTER_ARRAY_RE = re.compile(rb"/Filter\s*\[([^\]]*)\]")
+_PDF_FILTER_NAME_RE = re.compile(rb"/Filter\s*/([A-Za-z][A-Za-z0-9]*)")
+_PDF_FILTER_TOKEN_RE = re.compile(rb"/([A-Za-z][A-Za-z0-9]*)")
+_PDF_DECOMP_FILTERS = frozenset(
+    {
+        b"FlateDecode",
+        b"Fl",
+        b"LZWDecode",
+        b"LZW",
+        b"RunLengthDecode",
+        b"RL",
+        b"CCITTFaxDecode",
+        b"CCF",
+        b"JBIG2Decode",
+    }
+)
+_PDF_NON_FLATE_DECOMP_FILTERS = frozenset(
+    {
+        b"LZWDecode",
+        b"LZW",
+        b"RunLengthDecode",
+        b"RL",
+        b"CCITTFaxDecode",
+        b"CCF",
+        b"JBIG2Decode",
+    }
+)
 
 
 def _pdf_exceeds_decompression_limits(data: bytes, deadline: float) -> bool:
@@ -953,7 +995,33 @@ def _pdf_exceeds_decompression_limits(data: bytes, deadline: float) -> bool:
         stream_count += 1
         if stream_count > _MAX_PDF_STREAMS:
             return True
-        if b"/FlateDecode" not in header and b"/Fl" not in header:
+        if b"<<" not in header:
+            return True
+        norm_header = _PDF_HEX_ESCAPE_RE.sub(lambda m: bytes([int(m.group(1), 16)]), header)
+        has_flate = False
+        filter_arr_m = _PDF_FILTER_ARRAY_RE.search(norm_header)
+        if filter_arr_m is not None:
+            raw_arr = filter_arr_m.group(1)
+            if b"#" in raw_arr:
+                return True
+            tokens = _PDF_FILTER_TOKEN_RE.findall(raw_arr)
+            decomp_tokens = [tok for tok in tokens if tok in _PDF_DECOMP_FILTERS]
+            if len(decomp_tokens) > 1:
+                return True
+            if any(tok in _PDF_NON_FLATE_DECOMP_FILTERS for tok in tokens):
+                return True
+            has_flate = any(tok in (b"FlateDecode", b"Fl") for tok in tokens)
+        else:
+            filter_name_m = _PDF_FILTER_NAME_RE.search(norm_header)
+            if filter_name_m is not None:
+                tok = filter_name_m.group(1)
+                if tok in _PDF_NON_FLATE_DECOMP_FILTERS:
+                    return True
+                has_flate = tok in (b"FlateDecode", b"Fl")
+            elif b"/Filter" in norm_header:
+                # Malformed or hex-broken /Filter entry: fail closed.
+                return True
+        if not has_flate:
             continue
         rem_budget = min(_MAX_PDF_STREAM_BYTES, _MAX_PDF_TOTAL_DECOMPRESSED_BYTES - total_decompressed)
         if rem_budget <= 0:
@@ -1776,7 +1844,7 @@ def compute_simhash(text: str) -> int:
 
     vec = [0] * 64
     for tok, weight in tf.items():
-        digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+        digest = hashlib.blake2b(tok.encode("utf-8", errors="replace"), digest_size=8).digest()
         h = int.from_bytes(digest, "big")
         for bit in range(64):
             if (h >> bit) & 1:

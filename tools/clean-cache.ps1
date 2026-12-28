@@ -92,6 +92,18 @@ function Remove-DirectorySafe {
     param([string]$DirPath)
     if (Test-Path -LiteralPath $DirPath) {
         try {
+            $dirInfo = Get-Item -LiteralPath $DirPath -Force -ErrorAction Stop
+            if ($dirInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                Write-Warning "Skipping reparse point directory: $DirPath"
+                return $false
+            }
+            $reparseChild = Get-ChildItem -LiteralPath $DirPath -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint } |
+                Select-Object -First 1
+            if ($null -ne $reparseChild) {
+                Write-Warning "Skipping directory containing reparse point ($($reparseChild.FullName)): $DirPath"
+                return $false
+            }
             $items = @(Get-ChildItem -LiteralPath $DirPath -Recurse -File -Force -ErrorAction SilentlyContinue)
             foreach ($it in $items) {
                 $fullPath = [System.IO.Path]::GetFullPath($it.FullName)

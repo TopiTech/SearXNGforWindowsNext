@@ -7,6 +7,7 @@ Usage:
     python tools/test_patches.py
 """
 
+import contextlib
 import importlib.util
 import io
 import ipaddress
@@ -5216,13 +5217,23 @@ class TestUnit4HardeningRegressions(unittest.TestCase):
             # Positive temp proxy file load + mtime/size cache invalidation (F8-01)
             proxy_file = os.path.join(td, "proxies.txt")
             with open(proxy_file, "w", encoding="utf-8-sig") as pfh:
-                pfh.write("http://user:123#456@proxy1.example:8080 # keep userinfo hash\n")
+                pfh.write(
+                    "http://user:123#456@proxy1.example:8080 # keep userinfo hash\n"
+                    "http://user:abc#def@proxy1b.example:8080\n"
+                    "http://user:pass@fragonly.example:8080/path#frag@ignored\n"
+                )
             with mock.patch.dict(
                 os.environ,
                 {"SEARXNG_PROXY_POOL": "", "SEARXNG_PROXY_FILE": proxy_file},
                 clear=False,
             ):
-                self.assertEqual(mod._get_proxy_pool(), ("http://user:123#456@proxy1.example:8080",))
+                self.assertEqual(
+                    mod._get_proxy_pool(),
+                    (
+                        "http://user:123%23456@proxy1.example:8080",
+                        "http://user:abc%23def@proxy1b.example:8080",
+                    ),
+                )
                 with open(proxy_file, "w", encoding="utf-8") as pfh:
                     pfh.write("http://proxy2.example:8080\nhttp://proxy3.example:8080\n")
                 self.assertEqual(
@@ -6643,6 +6654,88 @@ class TestSearchQualityAndAntiBotHardening(unittest.TestCase):
         self.assertEqual(
             apply_patches.patch_config_settings_yml_json_lite_format(out, "settings.yml"), "ALREADY_APPLIED"
         )
+
+    def test_patch_config_settings_yml_json_lite_compact_sequence(self) -> None:
+        import yaml
+
+        yml = "search:\n  formats:\n  - html\n  - json\nserver:\n  port: 8888\n"
+        out = apply_patches.patch_config_settings_yml_json_lite_format(yml, "settings.yml")
+        self.assertNotEqual(out, "ALREADY_APPLIED")
+        parsed = yaml.safe_load(out)
+        self.assertEqual(parsed["search"]["formats"], ["html", "json", "json_lite"])
+        self.assertEqual(parsed["server"]["port"], 8888)
+        self.assertEqual(
+            apply_patches.patch_config_settings_yml_json_lite_format(out, "settings.yml"), "ALREADY_APPLIED"
+        )
+
+        # Already contains json_lite at compact indent
+        already = "search:\n  formats:\n  - html\n  - json_lite\n"
+        self.assertEqual(
+            apply_patches.patch_config_settings_yml_json_lite_format(already, "settings.yml"), "ALREADY_APPLIED"
+        )
+
+    def test_brave_engine_skips_malformed_ipv6_url_and_upgrades_legacy(self) -> None:
+        import typing as t
+
+        src = (
+            "enable_http3 = False  # SXNG Windows\n"
+            "def _parse_results(parse_func, resp):\n"
+            "    results = EngineResults()\n"
+            '    json_resp = {"results": [{"url": "http://[::1"}, {"url": "https://ok.example/page"}]}\n'
+            "    # --- SXNG Brave invalid URL filter ---\n"
+            "    from urllib.parse import urlsplit as _sxng_urlsplit\n"
+            '    json_results: list[dict[str, t.Any]] = json_resp["results"]\n'
+            "    for result in json_results:\n"
+            "        _item = parse_func(result)\n"
+            '        _u = _sxng_urlsplit(str(getattr(_item, "url", "") or "").strip())\n'
+            '        if _u.scheme.lower() in ("http", "https") and _u.hostname:\n'
+            "            results.add(_item)\n"
+            "    return results\n"
+        )
+        upgraded = apply_patches.patch_brave_engine(src, "brave.py")
+        self.assertNotEqual(upgraded, "ALREADY_APPLIED")
+        self.assertEqual(apply_patches.patch_brave_engine(upgraded, "brave.py"), "ALREADY_APPLIED")
+
+        class _ER:
+            def __init__(self) -> None:
+                self.items: list[t.Any] = []
+
+            def add(self, item: t.Any) -> None:
+                self.items.append(item)
+
+        mod = _load_code_module(
+            upgraded,
+            "_test_brave_ipv6_skip",
+            {"EngineResults": _ER, "t": t},
+        )
+        from types import SimpleNamespace
+
+        parsed = mod._parse_results(lambda r: SimpleNamespace(url=r["url"]), None)
+        self.assertEqual([i.url for i in parsed.items], ["https://ok.example/page"])
+
+    def test_ensure_secret_key_main_uses_realpath_for_lock(self) -> None:
+        observed_locks: list[str] = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            key_path = os.path.join(tmpdir, "secret.key")
+            expected_lock = f"{os.path.realpath(os.path.abspath(key_path))}.lock"
+            valid_key = "a" * 64
+
+            @contextlib.contextmanager
+            def _fake_lock(path: str):
+                observed_locks.append(path)
+                yield
+
+            with (
+                mock.patch.object(ensure_secret_key, "SECRET_KEY_PATH", key_path),
+                mock.patch.object(ensure_secret_key, "_file_lock", _fake_lock),
+                mock.patch.object(ensure_secret_key, "_read_key", return_value=valid_key),
+                mock.patch.object(ensure_secret_key, "set_file_permissions", return_value=True),
+                mock.patch.object(ensure_secret_key, "_ensure_settings_file", return_value=True),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                rc = ensure_secret_key.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(observed_locks, [expected_lock])
 
     def test_patch_valkeydb_from_pwd_import_no_name_error(self) -> None:
         src = (

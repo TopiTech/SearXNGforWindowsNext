@@ -2813,6 +2813,77 @@ class TestLayer5SecurityAndCorrectnessRegressions(unittest.TestCase):
                 )
             )
 
+    def test_autonomous_audit_research_timeout_crawl_text_and_mcp_surrogate(self) -> None:
+        import io as _io
+
+        import crawler
+
+        # 1) searxng_client.research_query forwards explicit timeout in JSON payload
+        captured_payloads: list[tuple[str, dict[str, Any], float | None]] = []
+
+        def _fake_post(
+            path: str, payload: dict[str, Any], *, base_url: str | None = None, timeout: float | None = None
+        ):
+            captured_payloads.append((path, dict(payload), timeout))
+            return {"results": []}
+
+        with patch.object(searxng_client, "_post_local_json", side_effect=_fake_post):
+            searxng_client.research_query("python asyncio", timeout=45.0)
+            searxng_client.research_query("python asyncio")
+        self.assertEqual(captured_payloads[0][0], "/api/research")
+        self.assertEqual(captured_payloads[0][1].get("timeout"), 45.0)
+        self.assertEqual(captured_payloads[0][2], 45.0)
+        self.assertNotIn("timeout", captured_payloads[1][1])
+
+        # 2) crawl_site(..., output_format="text") forwards output_format and strips Markdown without raw_html
+        seen_formats: list[str | None] = []
+
+        def _fake_scrape(url: str, *, max_length: int = 8000, timeout: float = 8.0, output_format: str = "markdown"):
+            seen_formats.append(output_format)
+            return {"content": "# Heading\n\nSome **bold** text [link](https://example.com)."}
+
+        with patch.object(crawler, "is_safe_retrieval_url", return_value=True):
+            out = crawler.crawl_site(
+                "https://example.com/start",
+                scrape_func=_fake_scrape,
+                limit=1,
+                output_format="text",
+            )
+        self.assertIn("text", seen_formats)
+        self.assertEqual(len(out["results"]), 1)
+        self.assertNotIn("[link](https://example.com)", out["results"][0]["raw_content"])
+        self.assertIn("link", out["results"][0]["raw_content"])
+        self.assertNotIn("# Heading", out["results"][0]["raw_content"])
+
+        # 3) MCP HTTP handler serializes lone surrogate without UnicodeEncodeError
+        class _FakeConn:
+            def settimeout(self, _t: float | None) -> None:
+                pass
+
+        body = b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
+        statuses: list[int] = []
+        handler_cls = mcp_server._create_mcp_http_handler(use_consolidated=True)
+        fake_handler = object.__new__(handler_cls)
+        fake_handler.path = "/mcp"
+        fake_handler.headers = {
+            "Host": "127.0.0.1:8889",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+        }
+        fake_handler.connection = _FakeConn()
+        fake_handler.client_address = ("127.0.0.1", 54321)
+        fake_handler.rfile = _io.BytesIO(body)
+        fake_handler.wfile = _io.BytesIO()
+        fake_handler.send_response = lambda code, *_a, **_kw: statuses.append(code)
+        fake_handler.send_header = lambda *_a, **_kw: None
+        fake_handler.end_headers = lambda *_a, **_kw: None
+        with patch.object(
+            mcp_server, "process_message", return_value={"jsonrpc": "2.0", "id": 1, "result": {"t": "a\ud800b"}}
+        ):
+            fake_handler.do_POST()
+        self.assertEqual(statuses, [200])
+        self.assertIn(b"a", fake_handler.wfile.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

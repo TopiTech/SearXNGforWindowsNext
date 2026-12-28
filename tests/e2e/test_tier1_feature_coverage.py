@@ -198,7 +198,8 @@ class TestTier1DeepSearchEndpoint(unittest.TestCase):
         resp = self.client.get("/deep_search", params={"q": "python", "count": 2, "max_tokens": 500})
         self.assertEqual(resp.status_code, 200)
         payload = resp.json()
-        self.assertLessEqual(payload.get("estimated_tokens", 0), 1000)
+        self.assertIn("estimated_tokens", payload)
+        self.assertLessEqual(payload["estimated_tokens"], 1000)
 
     def test_deep_search_domain_filtering(self) -> None:
         """Verify include_domains restricts search target."""

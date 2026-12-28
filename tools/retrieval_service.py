@@ -589,6 +589,13 @@ class RetrievalService:
                         pass
                     return
                 try:
+                    if not is_safe_retrieval_url(url, resolve_dns=True):
+                        if not fut.cancelled():
+                            try:
+                                fut.set_result({"content": "", "error": "Blocked unsafe or non-HTTP retrieval URL"})
+                            except concurrent.futures.InvalidStateError, RuntimeError:
+                                pass
+                        return
                     kwargs: dict[str, Any] = {
                         "max_length": scrape_length,
                         "timeout": min(timeout, max(0.05, remaining)),
@@ -623,7 +630,7 @@ class RetrievalService:
             target_url = str(it.get("url") or "").strip()
             if not target_url:
                 continue
-            if not is_safe_retrieval_url(target_url, resolve_dns=True):
+            if not is_safe_retrieval_url(target_url, resolve_dns=False):
                 it["raw_content"] = ""
                 it["is_scraped"] = False
                 it["scrape_error"] = "Blocked unsafe or non-HTTP retrieval URL"
@@ -715,7 +722,7 @@ class RetrievalService:
                 continue
             if exc_domains and any(d == exc or d.endswith("." + exc) for exc in exc_domains):
                 continue
-            if not is_safe_retrieval_url(u, resolve_dns=True):
+            if not is_safe_retrieval_url(u, resolve_dns=False):
                 continue
             norm_u = normalize_url(u) or u
             if norm_u not in spec_map:
@@ -736,6 +743,11 @@ class RetrievalService:
                 if fut.cancelled():
                     return
                 try:
+                    if not is_safe_retrieval_url(target_url, resolve_dns=True):
+                        if not fut.cancelled():
+                            with contextlib.suppress(concurrent.futures.InvalidStateError, RuntimeError):
+                                fut.set_result({"content": "", "error": "Blocked unsafe or non-HTTP retrieval URL"})
+                        return
                     kwargs: dict[str, Any] = {"max_length": scrape_length, "timeout": timeout}
                     if base_url is not None:
                         kwargs["base_url"] = base_url
@@ -865,7 +877,7 @@ class RetrievalService:
             return None
 
         def _dumps_bytes(value: Any) -> int:
-            return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+            return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8", errors="replace"))
 
         sizes = [_dumps_bytes(item) for item in raw_items]
         overhead = _dumps_bytes(payload) - sum(sizes)
@@ -901,7 +913,7 @@ class RetrievalService:
         """
 
         def _payload_bytes() -> int:
-            return len(json.dumps(resp.to_dict(), ensure_ascii=False, default=str).encode("utf-8"))
+            return len(json.dumps(resp.to_dict(), ensure_ascii=False, default=str).encode("utf-8", errors="replace"))
 
         def _add_warning(message: str) -> None:
             if message not in resp.warnings:
@@ -931,7 +943,9 @@ class RetrievalService:
             for item in reversed(resp.results):
                 while item.evidence and curr_bytes > max_bytes:
                     ev = item.evidence.pop()
-                    ev_bytes = len(json.dumps(ev.to_dict(), ensure_ascii=False, default=str).encode("utf-8"))
+                    ev_bytes = len(
+                        json.dumps(ev.to_dict(), ensure_ascii=False, default=str).encode("utf-8", errors="replace")
+                    )
                     curr_bytes -= ev_bytes
                     popped_evidence = True
                 if curr_bytes <= max_bytes:
@@ -1020,6 +1034,17 @@ class RetrievalService:
         safe_topic = topic if isinstance(topic, str) else ""
         safe_category = category if isinstance(category, str) else ""
         safe_country = country if isinstance(country, str) else ""
+        safe_safesearch = kwargs.get("safesearch")
+        if (
+            safe_safesearch is not None
+            and not isinstance(safe_safesearch, (int, str))
+            or isinstance(safe_safesearch, bool)
+        ):
+            safe_safesearch = None
+        elif isinstance(safe_safesearch, str):
+            safe_safesearch = safe_safesearch.strip() or None
+        raw_language = kwargs.get("language")
+        safe_language = raw_language.strip() if isinstance(raw_language, str) else ""
         safe_start_date = self._coerce_pub_date(start_date)
         safe_end_date = self._coerce_pub_date(end_date)
 
@@ -1112,6 +1137,10 @@ class RetrievalService:
                 args["time_range"] = safe_time_range
             if eff_pageno > 1:
                 args["pageno"] = eff_pageno
+            if safe_safesearch is not None:
+                args["safesearch"] = safe_safesearch
+            if safe_language:
+                args["language"] = safe_language
             return args
 
         def _ingest_run_response(q_exec: str, raw_run_res: Any) -> list[dict[str, Any]]:
@@ -1350,7 +1379,13 @@ class RetrievalService:
                     if q_toks and (covered / len(q_toks)) < 0.45:
                         need_round2 = True
                 if need_round2:
-                    # Construct targeted gap query with uncovered query tokens
+                    # Construct targeted gap query with uncovered query tokens while
+                    # preventing quote-stripping from injecting search operators.
+                    safe_gap_base = (
+                        processed_q.clean_text
+                        if QueryProcessor._OPERATOR_TOKEN_RE.search(ranking_query)
+                        else ranking_query
+                    )
                     q_toks_ordered = MultilingualTokenizer.tokenize(ranking_query)
                     seen_toks = set(
                         MultilingualTokenizer.tokenize(
@@ -1361,8 +1396,16 @@ class RetrievalService:
                     gap_suffix = (
                         "解説" if processed_q.language == "ja" else "指南" if processed_q.language == "zh" else "guide"
                     )
-                    gap_q = " ".join(missing_toks[:5]) if len(missing_toks) >= 2 else f"{ranking_query} {gap_suffix}"
-                    if gap_q and gap_q.lower() != ranking_query.lower() and gap_q not in executed_queries:
+                    gap_q_raw = (
+                        " ".join(missing_toks[:5]) if len(missing_toks) >= 2 else f"{safe_gap_base} {gap_suffix}"
+                    )
+                    gap_q = QueryProcessor._quote_unquoted_operators(gap_q_raw.strip())
+                    if (
+                        gap_q
+                        and gap_q.lower() != ranking_query.lower()
+                        and gap_q.lower() != processed_q.clean_text.lower()
+                        and gap_q not in executed_queries
+                    ):
                         executed_queries.append(gap_q)
                         r2_res = self._fetch_query_results_cached(
                             max_age_sec=max_age_sec,

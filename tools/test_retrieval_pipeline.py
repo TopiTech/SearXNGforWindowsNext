@@ -3413,6 +3413,213 @@ class TestLayerBCFixes(unittest.TestCase):
         fallback_doc = '<html><head><meta property="og:title" content="Only Social Title"></head><body>Hi</body></html>'
         self.assertEqual(extract_html_title(fallback_doc), "Only Social Title")
 
+    def test_autonomous_audit_pipeline_and_benchmark_regressions(self) -> None:
+        import sys
+        import threading
+        import time
+        import zlib
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from content_extractor import (
+            _pdf_exceeds_decompression_limits,
+            compute_simhash,
+            html_to_markdown_fallback,
+        )
+        from retrieval_cache import RetrievalCache
+        from retrieval_models import RetrievalResponse, RetrievalResultItem
+
+        deadline = time.monotonic() + 5.0
+        tiny_flate = zlib.compress(b"hello world")
+
+        # 1) PDF pre-scan fails closed on #XX hex-escaped filter, chained filters, >512B header, and LZWDecode
+        hex_pdf = b"%PDF-1.4\n1 0 obj\n<< /Filter /#46lateDecode >>\nstream\n" + tiny_flate + b"\nendstream\n%%EOF"
+        self.assertFalse(_pdf_exceeds_decompression_limits(hex_pdf, deadline))
+        hex_bomb = (
+            b"%PDF-1.4\n1 0 obj\n<< /Filter /#46lateDecode >>\nstream\n"
+            + zlib.compress(b"A" * 2_000_000)
+            + b"\nendstream\n%%EOF"
+        )
+        self.assertTrue(_pdf_exceeds_decompression_limits(hex_bomb, deadline))
+        chained_pdf = (
+            b"%PDF-1.4\n1 0 obj\n<< /Filter [/FlateDecode /FlateDecode] >>\nstream\n"
+            + tiny_flate
+            + b"\nendstream\n%%EOF"
+        )
+        self.assertTrue(_pdf_exceeds_decompression_limits(chained_pdf, deadline))
+        lzw_pdf = b"%PDF-1.4\n1 0 obj\n<< /Filter /LZWDecode >>\nstream\n" + tiny_flate + b"\nendstream\n%%EOF"
+        self.assertTrue(_pdf_exceeds_decompression_limits(lzw_pdf, deadline))
+        padded_pdf = (
+            b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Pad ("
+            + b"x" * 700
+            + b") >>\nstream\n"
+            + zlib.compress(b"B" * 2_000_000)
+            + b"\nendstream\n%%EOF"
+        )
+        self.assertTrue(_pdf_exceeds_decompression_limits(padded_pdf, deadline))
+        missing_dict_pdf = b"%PDF-1.4\n" + b"x" * 4200 + b"\nstream\n" + tiny_flate + b"\nendstream\n%%EOF"
+        self.assertTrue(_pdf_exceeds_decompression_limits(missing_dict_pdf, deadline))
+
+        # 2) Unclosed <pre> closes Markdown fence
+        md = html_to_markdown_fallback("<div>Before</div><pre><code>x = 1\ny = 2")
+        self.assertEqual(md.count("```"), 2)
+
+        # 3) Lone surrogate handling across SimHash, cache key, and budget accounting
+        self.assertIsInstance(compute_simhash("hello \ud800 world"), int)
+        key = RetrievalCache.build_search_key(query="test\ud800q")
+        self.assertEqual(len(key), 64)
+        surr_resp = RetrievalResponse(
+            query=QueryProcessor().parse_and_normalize("test"),
+            mode="fast",
+            results=[
+                RetrievalResultItem(
+                    id="src_01",
+                    url="https://example.com/s",
+                    title="t\ud800",
+                    snippet="s\ud800",
+                    domain="example.com",
+                    score=1.0,
+                )
+            ],
+        )
+        RetrievalService._enforce_max_response_bytes(surr_resp, max_bytes=1024 * 1024)
+        self.assertEqual(len(surr_resp.results), 1)
+        RetrievalService._enforce_max_response_bytes(surr_resp, max_bytes=64)
+        self.assertIsNotNone(surr_resp.warnings)
+
+        # 4) _fetch_pages_concurrent defers resolve_dns=True to worker thread and skips prefetched URLs
+        main_tid = threading.get_ident()
+        dns_threads: list[tuple[str, bool, int]] = []
+
+        def _track_safe(url: str, *, resolve_dns: bool = False, **_kw: Any) -> bool:
+            dns_threads.append((url, resolve_dns, threading.get_ident()))
+            return True
+
+        items_conc = [
+            {"url": "https://example.com/prefetched", "title": "P"},
+            {"url": "https://example.com/live", "title": "L"},
+        ]
+        with patch("retrieval_service.is_safe_retrieval_url", side_effect=_track_safe):
+            svc_conc = RetrievalService(
+                search_func=lambda **_kw: {"results": []},
+                scrape_func=lambda u, **_kw: {"content": f"body for {u}"},
+            )
+            svc_conc._fetch_pages_concurrent(
+                items_conc,
+                max_pages=2,
+                scrape_length=500,
+                timeout=3.0,
+                prefetched_by_url={"https://example.com/prefetched": {"content": "cached body"}},
+            )
+        resolve_true_calls = [c for c in dns_threads if c[1]]
+        self.assertTrue(resolve_true_calls)
+        self.assertTrue(all(tid != main_tid for _, _, tid in resolve_true_calls))
+        self.assertFalse(any(u == "https://example.com/prefetched" for u, _, _ in resolve_true_calls))
+
+        # 5) Round-2 gap query quotes operator literal; safesearch & language are forwarded
+        dispatched_args: list[dict[str, Any]] = []
+
+        def _record_search(**kw: Any) -> dict[str, Any]:
+            dispatched_args.append(dict(kw))
+            return {"results": []}
+
+        svc_gap = RetrievalService(search_func=_record_search, scrape_func=lambda *_a, **_kw: {"content": ""})
+        svc_gap.search('"site:evil.com" raretoken', mode="deep", safesearch=1, language="ja")
+        self.assertTrue(dispatched_args)
+        for call_kw in dispatched_args:
+            self.assertEqual(call_kw.get("safesearch"), 1)
+            self.assertEqual(call_kw.get("language"), "ja")
+            q_sent = str(call_kw.get("query") or "")
+            if "site:evil.com" in q_sent:
+                self.assertIn('"site:evil.com"', q_sent)
+
+        # 6) Stage-4 title rejection falls through to Stage-5 snippet dedup
+        from deduplication import ResultDeduplicator
+
+        shared_snip = (
+            "Python asyncio event loop scheduling tasks coroutines futures callbacks executors streams "
+            "and structured concurrency primitives for reliable high throughput network servers."
+        )
+        deduped = ResultDeduplicator().deduplicate(
+            [
+                {"url": "https://site-a.example/p1", "title": "Python Guide", "content": shared_snip},
+                {"url": "https://site-b.example/p2", "title": "Python Guides", "content": shared_snip},
+            ]
+        )
+        self.assertEqual(len(deduped), 1)
+
+        # 7) RRF preserves order across distinct engines combinations without explicit rank
+        from rank_fusion import ReciprocalRankFusion
+
+        fused_multi = ReciprocalRankFusion().fuse_query_runs(
+            [
+                {
+                    "query": "python",
+                    "results": [
+                        {"url": "https://a.example/1", "title": "A", "engines": ["google", "bing"]},
+                        {"url": "https://b.example/2", "title": "B", "engines": ["google", "ddg"]},
+                        {"url": "https://c.example/3", "title": "C", "engines": ["google"]},
+                    ],
+                }
+            ]
+        )
+        self.assertEqual(fused_multi[0]["engine_ranks"]["google"], 1)
+        self.assertEqual(fused_multi[1]["engine_ranks"]["google"], 2)
+        self.assertEqual(fused_multi[2]["engine_ranks"]["google"], 3)
+
+        # 8) compute_citation_support rejects hallucinated claim with detached citation & bare citation
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from tests.evaluation import run_benchmark
+
+        py_item = RetrievalResultItem(
+            id="src_01",
+            url="https://docs.python.org/3/library/asyncio.html",
+            title="asyncio — Asynchronous I/O",
+            snippet="asyncio is a library to write concurrent code using async/await syntax.",
+            domain="docs.python.org",
+            score=1.0,
+        )
+        score_halluc = run_benchmark.compute_citation_support(
+            "Mars is made of green cheese and unicorns live there. [src_01]",
+            ["src_01"],
+            {"src_01": py_item},
+        )
+        self.assertLess(score_halluc, 0.2)
+        self.assertEqual(run_benchmark.compute_citation_support("[src_01]", ["src_01"], {"src_01": py_item}), 0.0)
+        score_arr = run_benchmark.compute_citation_support(
+            "asyncio writes concurrent code using arr[1] syntax [src_01]",
+            ["src_01"],
+            {"src_01": py_item},
+        )
+        self.assertGreater(score_arr, 0.5)
+
+        # 9) OfflineRetrievalEvaluator recall_at_10 counts both parent and official subdomain
+        ev = run_benchmark.OfflineRetrievalEvaluator(
+            fixtures={
+                "en_q1": {
+                    "search_results": [
+                        {
+                            "url": "https://docs.python.org/3/library/asyncio.html",
+                            "title": "asyncio",
+                            "content": "asyncio library",
+                        },
+                        {"url": "https://python.org/about", "title": "Python", "content": "python org"},
+                    ],
+                    "scraped_pages": {},
+                }
+            },
+            expected={
+                "en_q1": {
+                    "relevant_domains": ["python.org"],
+                    "official_domains": ["docs.python.org"],
+                }
+            },
+        )
+        ev_results = ev.run_evaluation([{"id": "en_q1", "query": "python asyncio"}], mode="fast")
+        self.assertEqual(ev_results[0].recall_at_10, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

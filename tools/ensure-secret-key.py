@@ -648,7 +648,7 @@ def main() -> int:
     if not _ensure_settings_file():
         return 1
 
-    lock_path = f"{os.path.abspath(SECRET_KEY_PATH)}.lock"
+    lock_path = f"{os.path.realpath(os.path.abspath(SECRET_KEY_PATH))}.lock"
     try:
         with _file_lock(lock_path):
             try:

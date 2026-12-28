@@ -541,7 +541,7 @@ class RetrievalCache:
             sort_keys=True,
             ensure_ascii=False,
         )
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return hashlib.sha256(canonical.encode("utf-8", errors="replace")).hexdigest()
 
     def get_search(
         self,
