@@ -314,7 +314,13 @@ try {
         }
         throw
     }
-    Invoke-GitAction -GitArgs @("checkout", "FETCH_HEAD") -WorkingDirectory $tempRoot
+    # Upstream added utils/templates/*:socket files (colon in name). They are
+    # outside the sparse allowlist above, but git's NTFS path validation
+    # (core.protectNTFS, default on Windows) rejects the whole tree at
+    # checkout even for excluded paths. Disable it only for this checkout
+    # in the throwaway staging repo; sparse-checkout still limits writes
+    # to the allowlisted paths, none of which contain NTFS-invalid names.
+    Invoke-GitAction -GitArgs @("-c", "core.protectNTFS=false", "checkout", "FETCH_HEAD") -WorkingDirectory $tempRoot
 
     $commitSha = (git -C $tempRoot rev-parse HEAD)
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commitSha)) {
