@@ -9,6 +9,10 @@ from datetime import datetime
 from searx.result_types import EngineResults, WeatherAnswer
 from searx import weather
 
+if t.TYPE_CHECKING:
+    from searx.extended_types import SXNG_Response
+    from searx.search.processors import OnlineParams
+
 about = {
     "website": "https://wttr.in",
     "wikidata_id": "Q107586666",
@@ -22,8 +26,10 @@ categories = ["weather"]
 
 url = "https://wttr.in/{query}?format=j1&lang={lang}"
 
-# adapted from https://github.com/chubin/wttr.in/blob/master/lib/constants.py
+# adapted from:
+# - https://www.worldweatheronline.com/feed/wwoConditionCodes.txt
 WWO_TO_CONDITION: dict[str, weather.WeatherConditionType] = {
+    # - https://github.com/chubin/wttr.in/blob/master/lib/constants.py
     "113": "clear sky",
     "116": "partly cloudy",
     "119": "cloudy",
@@ -72,14 +78,28 @@ WWO_TO_CONDITION: dict[str, weather.WeatherConditionType] = {
     "389": "heavy rain showers and thunder",
     "392": "snow showers and thunder",
     "395": "heavy snow showers",
+    # - https://github.com/chubin/wttr.in/issues/1329
+    # sadly we don't have icons for dust, smog and sand
+    "125": "fair",  # Haze
+    "128": "fair",  # Dust haze
+    "131": "fog",  # Blowing dust
+    "134": "fog",  # Dust storm
+    "137": "fog",  # Sandstorm
+    "140": "fog",  # Severe sandstorm
+    "146": "fog",  # Smoke
+    "149": "fog",  # Smoky haze
+    "152": "fog",  # Smog
+    "155": "fog",  # Severe smog
+    "158": "fog",  # Saharan dust
+    "161": "fog",  # Dust
 }
 
 
-def request(query, params):
-    params["url"] = url.format(query=quote(query), lang=params["language"])
-    params["raise_for_httperror"] = False
+def request(query: str, params: "OnlineParams") -> None:
 
-    return params
+    lang = (params["searxng_locale"] or "en").split("-")[0]
+    params["url"] = url.format(query=quote(query), lang=lang)
+    params["raise_for_httperror"] = False
 
 
 def _weather_data(location: weather.GeoLocation, data: dict[str, t.Any]):
@@ -100,7 +120,7 @@ def _weather_data(location: weather.GeoLocation, data: dict[str, t.Any]):
     )
 
 
-def response(resp):
+def response(resp: "SXNG_Response"):
     res = EngineResults()
 
     if resp.status_code == 404:
